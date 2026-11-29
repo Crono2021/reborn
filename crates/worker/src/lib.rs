@@ -10,6 +10,7 @@ pub mod coordinated;
 pub mod runner;
 pub mod schedule;
 pub mod secrets;
+pub mod status;
 
 pub use config::{Paths, UsenetProfile, WorkerConfig};
 pub use runner::{WorkerContext, WorkerError};

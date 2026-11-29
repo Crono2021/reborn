@@ -70,7 +70,16 @@ export const api = {
   importCandidate: (indexer: string, guid: string) => req<{ nzb_id: string }>("POST", "/search/import", { indexer, guid }),
   nzbUrl: (id: string) => `/api/v1/admin/nzbs/${encodeURIComponent(id)}`,
   exportUrl: () => `/api/v1/admin/export`,
+  settings: () => req<Settings>("GET", "/settings"),
+  saveSettings: (b: { telegram_bot_token?: string; telegram_chat_id?: string; latest_worker_version?: string }) => req("POST", "/settings", b),
+  telegramTest: () => req("POST", "/telegram/test"),
 };
+
+export interface Settings {
+  telegram_chat_id: string | null;
+  telegram_token_set: boolean;
+  latest_worker_version: string | null;
+}
 
 export interface Stats {
   workers_registered: number;

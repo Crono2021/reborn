@@ -47,6 +47,17 @@ enruta por `dokploy-network`):
 Monta un JSON con la configuración como secreto y define
 `REBORN_INDEXERS_FILE=/run/secrets/indexers`.
 
+## Respaldo de NZB en Telegram (opcional)
+
+En el panel → *Ajustes*: token de un bot (créalo con @BotFather y añádelo al
+grupo) e id del grupo o canal (`-100…` o `@canal`). Cada NZB generado se envía
+también como documento, con nombre, tamaño y SHA-256 de cada archivo. El
+token se guarda en la base de datos del coordinador y el panel nunca lo
+devuelve. El envío es en segundo plano con reintentos y no afecta a la
+finalización del trabajo; los fallos quedan como eventos `telegram_failed`.
+NZB de más de 50 MB (límite de Telegram) se anuncian con un mensaje de texto.
+Requiere salida HTTPS hacia `api.telegram.org`.
+
 ## Copias de seguridad
 
 Datos en el volumen `coordinator-data` (`/data`): `coordinator.db` (SQLite WAL)

@@ -847,12 +847,29 @@ fn is_duplicate_rejection(e: &NntpError) -> bool {
     })
 }
 
+/// Counts an open NNTP connection in [`Progress::connections_open`] for as
+/// long as it lives.
+struct OpenConn(Arc<Progress>);
+
+impl OpenConn {
+    fn new(p: &Arc<Progress>) -> Self {
+        p.connections_open.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(p))
+    }
+}
+
+impl Drop for OpenConn {
+    fn drop(&mut self) {
+        self.0.connections_open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn post_loop(
     ctx: &Ctx,
     jobs: Arc<AsyncMutex<mpsc::Receiver<SegJob>>>,
     ev_tx: mpsc::UnboundedSender<Event>,
 ) -> Result<(), TransferError> {
-    let mut conn: Option<NntpConnection> = None;
+    let mut conn: Option<(NntpConnection, OpenConn)> = None;
     let result = async {
         loop {
             let job = {
@@ -874,7 +891,7 @@ async fn post_loop(
                 }
                 if conn.is_none() {
                     match NntpConnection::connect(&ctx.nntp).await {
-                        Ok(c) => conn = Some(c),
+                        Ok(c) => conn = Some((c, OpenConn::new(&ctx.progress))),
                         Err(e) if e.is_account_problem() => return Err(e.into()),
                         Err(e) if e.is_transient() && attempt + 1 < ctx.cfg.max_post_attempts => {
                             tracing::warn!(error = %e, "NNTP connect failed, retrying");
@@ -885,7 +902,7 @@ async fn post_loop(
                         Err(e) => return Err(e.into()),
                     }
                 }
-                let c = conn.as_mut().expect("connected");
+                let c = &mut conn.as_mut().expect("connected").0;
                 if check_first {
                     match c.stat(&job.message_id).await {
                         Ok(true) => break,
@@ -966,7 +983,7 @@ async fn post_loop(
         }
     }
     .await;
-    if let Some(c) = conn {
+    if let Some((c, _open)) = conn {
         c.quit().await;
     }
     result

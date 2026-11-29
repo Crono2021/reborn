@@ -356,6 +356,8 @@ async fn wrong_announced_size_uses_the_server_size() {
         rec.sha256.as_deref(),
         Some(synthetic::sha256_hex(71, size).as_str())
     );
+    // every NNTP connection was closed and counted back down
+    assert_eq!(obs.totals().connections_open, 0);
     // the coordinator is told the corrected size
     assert_eq!(
         obs.files.lock().unwrap().clone(),

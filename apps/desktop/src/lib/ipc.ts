@@ -10,6 +10,27 @@ export interface Progress {
   segments_confirmed: number;
   segments_skipped: number;
   post_retries: number;
+  connections_open?: number;
+}
+export interface NetworkOverview {
+  jobs_pending: number;
+  jobs_active: number;
+  workers_active: number;
+  files_published_today: number;
+  bytes_published_today: number;
+  latest_worker_version: string | null;
+}
+export type ErrorKind = "source_changed" | "source" | "usenet" | "account" | "coordinator" | "config" | "other";
+export interface RuntimeStatus {
+  last_error: { at: number; kind: ErrorKind; message: string; retrying: boolean } | null;
+  coordinator_last_contact: number | null;
+  coordinator_unreachable_since: number | null;
+  lease_expires_at: number | null;
+  network: NetworkOverview | null;
+  network_at: number | null;
+  premium: boolean | null;
+  premium_until: number | null;
+  premium_checked_at: number | null;
 }
 export interface Overview {
   alldebrid_configured: boolean;
@@ -24,6 +45,14 @@ export interface Overview {
   usage: { downloaded_today: number; uploaded_today: number; active_secs_today: number; break_until: string | null; manual_pause: boolean };
   language: string;
   setup_complete: boolean;
+  bytes_down_total: number;
+  bytes_up_total: number;
+  connections_open: number;
+  connections_max: number;
+  quota: { daily_download_limit: number | null; daily_upload_limit: number | null; max_active_minutes_per_day: number | null };
+  status: RuntimeStatus;
+  app_version: string;
+  update_available: string | null;
 }
 export interface UsenetProfile {
   name: string;

@@ -5,6 +5,7 @@
 pub mod admin_ui;
 pub mod api;
 pub mod store;
+pub mod telegram;
 
 use std::sync::Arc;
 use std::time::Duration;

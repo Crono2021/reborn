@@ -2,6 +2,8 @@
 // normal browser. Never included in production builds.
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 
+let mockBytes = 0;
+
 export function installMocks() {
   mockWindows("main");
   let setup = new URLSearchParams(location.search).has("setup");
@@ -17,10 +19,21 @@ export function installMocks() {
     switch (cmd) {
       case "overview":
         return {
-          alldebrid_configured: !setup, usenet_configured: !setup, keyring_available: true, coordinator_enabled: false, coordinator_url: null,
+          alldebrid_configured: !setup, usenet_configured: !setup, keyring_available: true, coordinator_enabled: true, coordinator_url: "https://coord.example",
           worker_running: false, worker_error: null, worker_job: null, availability: { state: "available" },
           usage: { downloaded_today: 12.4e9, uploaded_today: 12.9e9, active_secs_today: 3600, break_until: null, manual_pause: false },
           language: "es", setup_complete: !setup,
+          bytes_down_total: (mockBytes += 9.2e6), bytes_up_total: mockBytes * 0.97,
+          connections_open: 47, connections_max: 50,
+          quota: { daily_download_limit: 200e9, daily_upload_limit: null, max_active_minutes_per_day: 600 },
+          app_version: "0.1.1", update_available: "0.1.2",
+          status: {
+            last_error: { at: Math.floor(Date.now() / 1000) - 300, kind: "source_changed", message: "source content changed: size is 5210277942, expected 42", retrying: true },
+            coordinator_last_contact: Math.floor(Date.now() / 1000) - 20, coordinator_unreachable_since: null,
+            lease_expires_at: Math.floor(Date.now() / 1000) + 240,
+            network: { jobs_pending: 12, jobs_active: 3, workers_active: 4, files_published_today: 9, bytes_published_today: 41.7e9, latest_worker_version: "0.1.2" },
+            network_at: Math.floor(Date.now() / 1000), premium: true, premium_until: Math.floor(Date.now() / 1000) + 40 * 86400, premium_checked_at: Math.floor(Date.now() / 1000),
+          },
         };
       case "get_config": return cfg;
       case "save_config": return null;

@@ -41,6 +41,7 @@ async fn coordinator() -> Coord {
             trust_proxy: false,
             offline_after_secs: 300,
             recommended: Default::default(),
+            telegram: Default::default(),
         },
     );
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -114,6 +115,7 @@ fn timing() -> LoopTiming {
         idle_poll: Duration::from_millis(100),
         max_idle_poll: Duration::from_millis(200),
         min_heartbeat: Duration::from_millis(50),
+        overview_poll: Duration::from_millis(50),
     }
 }
 
@@ -198,6 +200,19 @@ async fn two_workers_complete_all_jobs_once() {
     }
     let workers = c.store.list_workers(api::now(), 300).unwrap();
     assert_eq!(workers.iter().map(|w| w.jobs_completed).sum::<i64>(), 4);
+
+    // the user-facing status: contact, network figures, no stale lease/error
+    for w in [&w1, &w2] {
+        let s = w.status.snapshot();
+        assert!(s.coordinator_last_contact.is_some());
+        assert!(s.coordinator_unreachable_since.is_none());
+        assert!(s.lease_expires_at.is_none(), "no job in progress");
+        assert!(s.last_error.is_none(), "{:?}", s.last_error);
+        let n = s.network.expect("network figures polled");
+        assert_eq!(n.workers_active, 2);
+    }
+    let n = w1.status.snapshot().network.unwrap();
+    assert!(n.files_published_today >= 1, "{n:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

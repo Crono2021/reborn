@@ -77,6 +77,8 @@ pub struct WorkerContext {
     /// Simultaneous transfers allowed (`limits.max_concurrent_jobs`, default 1).
     pub job_slots: Arc<tokio::sync::Semaphore>,
     pub overrides: Overrides,
+    /// Last error, coordinator contact, network figures (shared on reload).
+    pub status: Arc<crate::status::RuntimeStatus>,
 }
 
 /// Live view of a running job (UI, coordinator heartbeats).
@@ -104,6 +106,7 @@ impl RunObserver {
             t.segments_confirmed += s.segments_confirmed;
             t.segments_skipped += s.segments_skipped;
             t.post_retries += s.post_retries;
+            t.connections_open += s.connections_open;
         }
         t
     }
@@ -153,6 +156,7 @@ impl WorkerContext {
             scheduler: Arc::new(tokio::sync::Mutex::new(scheduler)),
             job_slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             overrides: Overrides::default(),
+            status: Arc::default(),
         })
     }
 
@@ -234,6 +238,25 @@ impl WorkerContext {
         observer: Option<Arc<RunObserver>>,
         max_attempts: u32,
     ) -> Result<JobResult, WorkerError> {
+        let r = self
+            .run_link_inner(link, control, observer, max_attempts)
+            .await;
+        match &r {
+            Ok(_) => self.status.clear_error(),
+            Err(WorkerError::Transfer(TransferError::Cancelled)) => {}
+            Err(_) if control.is_cancelled() => {}
+            Err(e) => self.status.record_worker_error(e, false),
+        }
+        r
+    }
+
+    async fn run_link_inner(
+        &self,
+        link: &str,
+        control: &TransferControl,
+        observer: Option<Arc<RunObserver>>,
+        max_attempts: u32,
+    ) -> Result<JobResult, WorkerError> {
         // Respect the simultaneous-transfer limit (queued until a slot frees).
         if let Some(o) = &observer {
             o.queued.store(true, Ordering::Relaxed);
@@ -301,6 +324,11 @@ impl WorkerContext {
                         // Controlled recovery: start the unfinished files over
                         // with fresh Message-IDs; old ones are kept as orphans.
                         reset_done = true;
+                        self.status.record_error(
+                            crate::status::ErrorKind::SourceChanged,
+                            &format!("source content changed: {why}"),
+                            true,
+                        );
                         tracing::warn!(reason = %why, "source content changed; restarting unfinished files");
                         let job = job_id.clone();
                         let why2 = why.clone();
@@ -354,6 +382,7 @@ impl WorkerContext {
                     Err(e) if e.is_retryable() && attempt + 1 < max_attempts && !control.is_cancelled() => {
                         attempt += 1;
                         tracing::warn!(attempt, error = %e, "transfer interrupted; resuming from checkpoint");
+                        self.status.record_worker_error(&WorkerError::Transfer(e), true);
                         tokio::time::sleep(self.overrides.retry_base * attempt).await;
                     }
                     Err(e) => return Err(e.into()),

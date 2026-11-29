@@ -1,5 +1,5 @@
 import { Button, Card, Input, Label } from "@reborn/ui";
-import { Boxes, LayoutDashboard, ListTodo, LogOut, Search, Server } from "lucide-react";
+import { Boxes, LayoutDashboard, ListTodo, LogOut, Search, Server, Settings as SettingsIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "./lib/api";
@@ -8,9 +8,10 @@ import Catalog from "./pages/Catalog";
 import Dashboard from "./pages/Dashboard";
 import Jobs from "./pages/Jobs";
 import SearchPage from "./pages/Search";
+import SettingsPage from "./pages/Settings";
 import Workers from "./pages/Workers";
 
-type Tab = "dashboard" | "jobs" | "workers" | "catalog" | "search";
+type Tab = "dashboard" | "jobs" | "workers" | "catalog" | "search" | "settings";
 
 function Login({ onDone }: { onDone: () => void }) {
   const { t } = useTranslation();
@@ -67,6 +68,7 @@ export default function App() {
     { id: "workers", icon: Server },
     { id: "catalog", icon: Boxes },
     { id: "search", icon: Search },
+    { id: "settings", icon: SettingsIcon },
   ];
   return (
     <div className="mx-auto max-w-6xl p-3 sm:p-6">
@@ -102,6 +104,7 @@ export default function App() {
       {tab === "workers" && <Workers />}
       {tab === "catalog" && <Catalog />}
       {tab === "search" && <SearchPage />}
+      {tab === "settings" && <SettingsPage />}
     </div>
   );
 }

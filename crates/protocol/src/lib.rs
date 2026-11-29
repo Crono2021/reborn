@@ -157,6 +157,23 @@ pub struct HeartbeatResponse {
     pub stop: Option<StopReason>,
 }
 
+/// Aggregate figures a worker may see about the coordinator's network.
+/// Never contains other workers' names, links or identities.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkOverview {
+    /// Links waiting in the queue (pending or retrying).
+    pub jobs_pending: u64,
+    /// Links being transferred right now.
+    pub jobs_active: u64,
+    /// Collaborators seen recently (not revoked).
+    pub workers_active: u64,
+    /// Files published by the whole network since 00:00 UTC.
+    pub files_published_today: u64,
+    pub bytes_published_today: u64,
+    /// Newest worker version the administrator recommends, if known.
+    pub latest_worker_version: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CompletedFile {
     pub original_name: String,
@@ -189,4 +206,34 @@ pub struct FailRequest {
 pub struct ApiErrorBody {
     pub error: String,
     pub code: String,
+}
+
+/// Parses `MAJOR.MINOR.PATCH` (an optional leading `v` and any `-suffix` are
+/// ignored). `None` if it is not a plain version.
+pub fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+    let v = v.trim().trim_start_matches('v');
+    let core = v.split(['-', '+']).next()?;
+    let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
+    let r = (it.next()??, it.next()??, it.next()??);
+    it.next().is_none().then_some(r)
+}
+
+/// True when `candidate` is a strictly newer version than `current`.
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    matches!((parse_version(candidate), parse_version(current)), (Some(a), Some(b)) if a > b)
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn compares_versions() {
+        assert_eq!(parse_version("v0.1.10"), Some((0, 1, 10)));
+        assert_eq!(parse_version("1.2"), None);
+        assert_eq!(parse_version("1.2.3.4"), None);
+        assert!(is_newer_version("0.1.10", "0.1.9"));
+        assert!(!is_newer_version("0.1.1", "0.1.1"));
+        assert!(!is_newer_version("garbage", "0.1.0"));
+    }
 }

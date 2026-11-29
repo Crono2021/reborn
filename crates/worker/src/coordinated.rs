@@ -125,6 +125,24 @@ impl CoordinatorClient {
             .map(|_| ())
     }
 
+    /// Aggregate network figures (queue, active collaborators, today's totals).
+    pub async fn overview(&self) -> Result<proto::NetworkOverview, CoordError> {
+        let r = self
+            .http
+            .get(format!("{}/api/v1/worker/overview", self.base))
+            .bearer_auth(self.token.expose())
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| CoordError::Http(reborn_core::redact(&e.without_url().to_string())))?;
+        match r.status().as_u16() {
+            200 => r.json().await.map_err(|e| CoordError::Http(e.to_string())),
+            401 | 403 => Err(CoordError::Unauthorized),
+            // Older coordinators do not have this endpoint.
+            s => Err(CoordError::Http(format!("HTTP {s}"))),
+        }
+    }
+
     pub async fn claim(&self) -> Result<proto::ClaimResponse, CoordError> {
         self.post(
             "claim",
@@ -265,6 +283,8 @@ pub struct LoopTiming {
     pub idle_poll: Duration,
     pub max_idle_poll: Duration,
     pub min_heartbeat: Duration,
+    /// How often the network figures are refreshed.
+    pub overview_poll: Duration,
 }
 
 impl Default for LoopTiming {
@@ -273,6 +293,7 @@ impl Default for LoopTiming {
             idle_poll: Duration::from_secs(30),
             max_idle_poll: Duration::from_secs(300),
             min_heartbeat: Duration::from_secs(10),
+            overview_poll: Duration::from_secs(60),
         }
     }
 }
@@ -294,6 +315,12 @@ pub async fn run_loop(
     current: Option<Arc<tokio::sync::Mutex<Option<Arc<RunObserver>>>>>,
 ) -> Result<LoopExit, WorkerError> {
     let to_err = |e: CoordError| WorkerError::Other(e.to_string());
+    let poller = spawn_overview_poller(
+        Arc::clone(&client),
+        Arc::clone(&ctx.status),
+        timing.overview_poll,
+    );
+    let _poller = AbortOnDrop(poller);
     loop {
         if stop.is_cancelled() {
             let _ = client
@@ -308,10 +335,26 @@ pub async fn run_loop(
             continue;
         }
         let claim = match client.claim().await {
-            Ok(c) => c,
-            Err(CoordError::Unauthorized) => return Err(to_err(CoordError::Unauthorized)),
+            Ok(c) => {
+                ctx.status.coordinator_ok();
+                c
+            }
+            Err(CoordError::Unauthorized) => {
+                ctx.status.record_error(
+                    crate::status::ErrorKind::Coordinator,
+                    &CoordError::Unauthorized.to_string(),
+                    false,
+                );
+                return Err(to_err(CoordError::Unauthorized));
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "coordinator unreachable");
+                ctx.status.coordinator_failed();
+                ctx.status.record_error(
+                    crate::status::ErrorKind::Coordinator,
+                    &e.to_string(),
+                    true,
+                );
                 sleep_or_stop(timing.idle_poll, &stop).await;
                 continue;
             }
@@ -338,11 +381,13 @@ pub async fn run_loop(
             Arc::clone(&stop_reason),
             timing,
             stop.clone(),
+            Arc::clone(&ctx.status),
         );
         let result = ctx
             .run_link(&a.link, &control, Some(Arc::clone(&observer)), 5)
             .await;
         hb.abort();
+        ctx.status.set_lease(None);
         if let Some(c) = &current {
             *c.lock().await = None;
         }
@@ -423,6 +468,33 @@ pub async fn run_loop(
     }
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Refreshes the network figures shown to the user (queue, collaborators,
+/// recommended version). Failures are ignored: it is informational only.
+fn spawn_overview_poller(
+    client: Arc<CoordinatorClient>,
+    status: Arc<crate::status::RuntimeStatus>,
+    every: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match client.overview().await {
+                Ok(n) => status.set_network(n),
+                Err(e) => tracing::debug!(error = %e, "network overview unavailable"),
+            }
+            tokio::time::sleep(every).await;
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_heartbeats(
     client: Arc<CoordinatorClient>,
     a: proto::Assignment,
@@ -431,8 +503,10 @@ fn spawn_heartbeats(
     reason: Arc<std::sync::Mutex<Option<proto::StopReason>>>,
     timing: LoopTiming,
     stop: CancellationToken,
+    status: Arc<crate::status::RuntimeStatus>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        status.set_lease(Some(a.lease_expires_at));
         let interval = Duration::from_secs(a.heartbeat_interval_secs).max(timing.min_heartbeat);
         // Lease length as granted by the coordinator; the deadline is tracked
         // on the local monotonic clock (no comparison between machine clocks)
@@ -508,13 +582,18 @@ fn spawn_heartbeats(
                 }
                 // Renewals grant the same lease length from the server's
                 // "now", which is after `sent`: a conservative local deadline.
-                Ok(_) => deadline = sent + lease_len,
+                Ok(r) => {
+                    deadline = sent + lease_len;
+                    status.coordinator_ok();
+                    status.set_lease(Some(r.lease_expires_at));
+                }
                 Err(CoordError::Unauthorized) => {
                     // Token revoked: the coordinator already released the job.
                     lose("worker credentials rejected");
                     return;
                 }
                 Err(e) => {
+                    status.coordinator_failed();
                     if std::time::Instant::now() + interval + margin >= deadline {
                         lose(&e.to_string());
                         return;

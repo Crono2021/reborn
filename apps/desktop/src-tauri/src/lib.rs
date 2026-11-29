@@ -105,6 +105,7 @@ impl App {
         ctx.limits = Arc::clone(&old.limits);
         ctx.scheduler = Arc::clone(&old.scheduler);
         ctx.job_slots = Arc::clone(&old.job_slots); // takes effect on restart
+        ctx.status = Arc::clone(&old.status);
         ctx.scheduler.lock().await.policy = ctx.config.schedule.clone();
         *self.ctx.write().await = Arc::new(ctx);
         Ok(())
@@ -125,7 +126,26 @@ struct Overview {
     usage: serde_json::Value,
     language: String,
     setup_complete: bool,
+    /// Bytes ever moved by this process (the UI derives speeds from deltas).
+    bytes_down_total: u64,
+    bytes_up_total: u64,
+    connections_open: u64,
+    connections_max: usize,
+    quota: Quota,
+    status: reborn_worker::status::StatusSnapshot,
+    app_version: &'static str,
+    update_available: Option<String>,
 }
+
+#[derive(Serialize)]
+struct Quota {
+    daily_download_limit: Option<u64>,
+    daily_upload_limit: Option<u64>,
+    max_active_minutes_per_day: Option<u32>,
+}
+
+/// How often the AllDebrid premium expiry is re-checked.
+const PREMIUM_REFRESH_SECS: i64 = 6 * 3600;
 
 #[tauri::command]
 async fn overview(app: State<'_, Arc<App>>) -> Res<Overview> {
@@ -155,6 +175,30 @@ async fn overview(app: State<'_, Arc<App>>) -> Res<Overview> {
         .await
         .as_ref()
         .map(|o| o.totals());
+    let connections_open = job.map_or(0, |j| j.connections_open)
+        + app
+            .transfers
+            .lock()
+            .await
+            .values()
+            .map(|t| t.observer.totals().connections_open)
+            .sum::<u64>();
+    let status = ctx.status.snapshot();
+    // Refresh the premium expiry in the background, at most every 6 h.
+    let stale = status
+        .premium_checked_at
+        .is_none_or(|t| reborn_core::now_unix() - t > PREMIUM_REFRESH_SECS);
+    if ad && stale {
+        // mark as checked now so concurrent polls do not start more checks
+        ctx.status.set_premium(status.premium.unwrap_or(false), status.premium_until);
+        let c = Arc::clone(&ctx);
+        tauri::async_runtime::spawn(async move {
+            if let Ok(a) = runner::check_alldebrid(&c).await {
+                c.status.set_premium(a.is_premium, a.premium_until);
+            }
+        });
+    }
+    let sched = &ctx.config.schedule;
     Ok(Overview {
         alldebrid_configured: ad,
         usenet_configured: us,
@@ -168,6 +212,18 @@ async fn overview(app: State<'_, Arc<App>>) -> Res<Overview> {
         usage,
         language: ctx.config.language.clone(),
         setup_complete: ad && us,
+        bytes_down_total: ctx.limits.download.total(),
+        bytes_up_total: ctx.limits.upload.total(),
+        connections_open,
+        connections_max: ctx.config.active_profile().map_or(0, |p| p.max_connections),
+        quota: Quota {
+            daily_download_limit: sched.daily_download_limit.map(|b| b.0),
+            daily_upload_limit: sched.daily_upload_limit.map(|b| b.0),
+            max_active_minutes_per_day: sched.max_active_minutes_per_day,
+        },
+        update_available: reborn_worker::status::update_available(status.network.as_ref()),
+        status,
+        app_version: reborn_worker::status::APP_VERSION,
     })
 }
 
@@ -243,6 +299,7 @@ async fn start_transfer(
         c.limits = Arc::clone(&ctx.limits);
         c.scheduler = Arc::clone(&ctx.scheduler);
         c.job_slots = Arc::clone(&ctx.job_slots);
+        c.status = Arc::clone(&ctx.status);
         ctx = Arc::new(c);
     }
     let id = reborn_core::ids::random_name_id();

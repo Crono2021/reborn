@@ -23,6 +23,7 @@ async fn start() -> Srv {
             trust_proxy: false,
             offline_after_secs: 300,
             recommended: Default::default(),
+            telegram: Default::default(),
         },
     );
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

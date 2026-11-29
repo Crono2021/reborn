@@ -31,6 +31,8 @@ pub struct AppConfig {
     pub trust_proxy: bool,
     pub offline_after_secs: i64,
     pub recommended: proto::RecommendedLimits,
+    /// Telegram bot API endpoint for NZB backups (configured in the panel).
+    pub telegram: crate::telegram::TelegramEndpoint,
 }
 
 pub struct AppState {
@@ -45,6 +47,7 @@ pub struct AppState {
     /// Failed logins from all addresses (defence against IP rotation).
     login_failures_global: Mutex<(Instant, u32)>,
     complete_slots: Arc<tokio::sync::Semaphore>,
+    telegram: Option<Arc<crate::telegram::TelegramClient>>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -399,8 +402,91 @@ async fn complete(
     }
     let n = now();
     let dir = st.cfg.nzb_dir.clone();
-    let nzb_id = st.store.run(move |s| s.complete(&id, &r, &dir, n)).await?;
+    let backup = (
+        r.files
+            .iter()
+            .map(|f| crate::telegram::BackupFile {
+                name: f.original_name.clone(),
+                size: f.size,
+                sha256: f.sha256.to_ascii_lowercase(),
+            })
+            .collect::<Vec<_>>(),
+        r.nzb_xml.clone().into_bytes(),
+    );
+    let (nzb_id, newly) = st
+        .store
+        .run(move |s| s.complete_once(&id, &r, &dir, n))
+        .await?;
+    if newly {
+        spawn_telegram_backup(&st, nzb_id.clone(), backup.0, backup.1, n);
+    }
     Ok(Json(serde_json::json!({ "nzb_id": nzb_id })))
+}
+
+/// Telegram settings, if both are configured.
+fn telegram_config(s: &Store) -> Result<Option<crate::telegram::TelegramConfig>, StoreError> {
+    use crate::telegram::{KEY_CHAT, KEY_TOKEN, TelegramConfig};
+    Ok(match (s.setting(KEY_TOKEN)?, s.setting(KEY_CHAT)?) {
+        (Some(t), Some(c)) => Some(TelegramConfig {
+            bot_token: reborn_core::Secret::new(t),
+            chat_id: c,
+        }),
+        _ => None,
+    })
+}
+
+/// Sends the NZB to Telegram in the background; failures are only logged
+/// and recorded as events (the NZB is safe in the coordinator anyway).
+fn spawn_telegram_backup(
+    st: &Shared,
+    nzb_id: String,
+    files: Vec<crate::telegram::BackupFile>,
+    xml: Vec<u8>,
+    published_at: i64,
+) {
+    let Some(client) = st.telegram.clone() else {
+        return;
+    };
+    let store = st.store.clone();
+    tokio::spawn(async move {
+        let cfg = match store.run(telegram_config).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read Telegram settings");
+                return;
+            }
+        };
+        let title = files
+            .first()
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| nzb_id.clone());
+        let caption = crate::telegram::caption(&title, &files, published_at);
+        let r = client.backup_nzb(&cfg, &title, xml, &caption).await;
+        let (kind, detail) = match &r {
+            Ok(()) => ("telegram_sent", nzb_id.clone()),
+            Err(e) => {
+                tracing::warn!(error = %e, nzb = %nzb_id, "Telegram backup failed");
+                ("telegram_failed", format!("{nzb_id}: {e}"))
+            }
+        };
+        let _ = store
+            .run(move |s| {
+                s.log_event(None, kind, Some(&detail), now());
+                Ok(())
+            })
+            .await;
+    });
+}
+
+async fn network_overview(State(st): State<Shared>) -> ApiResult<Json<proto::NetworkOverview>> {
+    let (n, off) = (now(), st.cfg.offline_after_secs);
+    let day_start = n - n.rem_euclid(86_400);
+    Ok(Json(
+        st.store
+            .run(move |s| s.network_overview(n, off, day_start))
+            .await?,
+    ))
 }
 
 async fn fail(
@@ -798,6 +884,103 @@ async fn review(
     Ok(StatusCode::NO_CONTENT)
 }
 
+const KEY_LATEST_VERSION: &str = "latest_worker_version";
+
+#[derive(serde::Serialize)]
+struct SettingsView {
+    telegram_chat_id: Option<String>,
+    /// Whether a bot token is stored (the token itself is never returned).
+    telegram_token_set: bool,
+    latest_worker_version: Option<String>,
+}
+
+async fn get_settings(State(st): State<Shared>) -> ApiResult<Json<SettingsView>> {
+    use crate::telegram::{KEY_CHAT, KEY_TOKEN};
+    Ok(Json(
+        st.store
+            .run(|s| {
+                Ok(SettingsView {
+                    telegram_chat_id: s.setting(KEY_CHAT)?,
+                    telegram_token_set: s.setting(KEY_TOKEN)?.is_some(),
+                    latest_worker_version: s.setting(KEY_LATEST_VERSION)?,
+                })
+            })
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct SettingsBody {
+    /// Absent = keep; empty = remove.
+    telegram_bot_token: Option<String>,
+    telegram_chat_id: Option<String>,
+    latest_worker_version: Option<String>,
+}
+
+async fn save_settings(
+    State(st): State<Shared>,
+    Json(b): Json<SettingsBody>,
+) -> ApiResult<StatusCode> {
+    use crate::telegram::{KEY_CHAT, KEY_TOKEN, valid_bot_token, valid_chat_id};
+    let norm = |v: Option<String>| v.map(|v| v.trim().to_string());
+    let (token, chat, ver) = (
+        norm(b.telegram_bot_token),
+        norm(b.telegram_chat_id),
+        norm(b.latest_worker_version),
+    );
+    if let Some(t) = &token
+        && !t.is_empty()
+        && !valid_bot_token(t)
+    {
+        return Err(bad("invalid Telegram bot token"));
+    }
+    if let Some(c) = &chat
+        && !c.is_empty()
+        && !valid_chat_id(c)
+    {
+        return Err(bad("invalid Telegram chat id"));
+    }
+    if let Some(v) = &ver
+        && !v.is_empty()
+        && proto::parse_version(v).is_none()
+    {
+        return Err(bad("version must look like 0.1.2"));
+    }
+    st.store
+        .run(move |s| {
+            for (k, v) in [
+                (KEY_TOKEN, token),
+                (KEY_CHAT, chat),
+                (KEY_LATEST_VERSION, ver),
+            ] {
+                if let Some(v) = v {
+                    s.set_setting(k, (!v.is_empty()).then_some(v.as_str()))?;
+                }
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Sends a short test message with the stored Telegram settings.
+async fn telegram_test(State(st): State<Shared>) -> ApiResult<StatusCode> {
+    let client = st
+        .telegram
+        .clone()
+        .ok_or_else(|| bad("Telegram client unavailable"))?;
+    let cfg = st
+        .store
+        .run(telegram_config)
+        .await?
+        .ok_or_else(|| bad("configure the bot token and chat id first"))?;
+    client
+        .send_message(&cfg, "✅ reborn: prueba de respaldo de NZB")
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, "telegram", e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn healthz() -> &'static str {
     "ok"
 }
@@ -812,6 +995,7 @@ pub fn router(state: Shared) -> Router {
         .route("/claim", post(claim))
         .route("/heartbeat", post(heartbeat))
         .route("/fail", post(fail))
+        .route("/overview", get(network_overview))
         .route(
             "/complete",
             post(complete).layer(DefaultBodyLimit::max(proto::MAX_NZB_BYTES * 2)),
@@ -846,6 +1030,8 @@ pub fn router(state: Shared) -> Router {
         .route("/search/import", post(import_candidate))
         .route("/catalog/{id}/review", post(review))
         .route("/export", get(export))
+        .route("/settings", get(get_settings).post(save_settings))
+        .route("/telegram/test", post(telegram_test))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             admin_guard,
@@ -878,6 +1064,7 @@ pub fn state_with_indexers(
     cfg: AppConfig,
     indexers: Vec<reborn_indexers::NewznabClient>,
 ) -> Shared {
+    let cfg_telegram = cfg.telegram.clone();
     Arc::new(AppState {
         store,
         cfg,
@@ -887,5 +1074,9 @@ pub fn state_with_indexers(
         login_failures: RateLimiter::new(Duration::from_secs(900), 5),
         login_failures_global: Mutex::new((Instant::now(), 0)),
         complete_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        telegram: crate::telegram::TelegramClient::new(cfg_telegram)
+            .map_err(|e| tracing::error!(error = %e, "Telegram client unavailable"))
+            .ok()
+            .map(Arc::new),
     })
 }

@@ -83,6 +83,8 @@ pub struct Progress {
     pub segments_confirmed: AtomicU64,
     pub segments_skipped: AtomicU64,
     pub post_retries: AtomicU64,
+    /// NNTP connections currently open for this file.
+    pub connections_open: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -95,6 +97,8 @@ pub struct ProgressSnapshot {
     pub segments_confirmed: u64,
     pub segments_skipped: u64,
     pub post_retries: u64,
+    #[serde(default)]
+    pub connections_open: u64,
 }
 
 impl Progress {
@@ -109,6 +113,7 @@ impl Progress {
             segments_confirmed: l(&self.segments_confirmed),
             segments_skipped: l(&self.segments_skipped),
             post_retries: l(&self.post_retries),
+            connections_open: l(&self.connections_open),
         }
     }
 }

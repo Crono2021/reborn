@@ -308,6 +308,12 @@ impl Store {
             .expect("store task panicked")
     }
 
+    /// Records an event not tied to a transaction.
+    pub fn log_event(&self, job: Option<&str>, kind: &str, detail: Option<&str>, now: i64) {
+        let c = self.conn.lock().unwrap();
+        Self::event(&c, now, job, None, kind, detail);
+    }
+
     fn event(
         conn: &Connection,
         now: i64,
@@ -342,6 +348,91 @@ impl Store {
             [if paused { "1" } else { "0" }],
         )?;
         Ok(())
+    }
+
+    /// Free-form setting (`None` if unset).
+    pub fn setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        Ok(
+            c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?,
+        )
+    }
+
+    /// Sets (`Some`) or removes (`None`) a setting.
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<(), StoreError> {
+        let c = self.conn.lock().unwrap();
+        match value {
+            Some(v) => c.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, v],
+            )?,
+            None => c.execute("DELETE FROM settings WHERE key = ?1", [key])?,
+        };
+        Ok(())
+    }
+
+    /// Aggregate figures for workers (no identities). `day_start` is the
+    /// unix time of the current day's 00:00 UTC.
+    pub fn network_overview(
+        &self,
+        now: i64,
+        offline_after: i64,
+        day_start: i64,
+    ) -> Result<reborn_protocol::NetworkOverview, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let q = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<u64, StoreError> {
+            Ok(c.query_row(sql, p, |r| r.get::<_, Option<i64>>(0))?
+                .unwrap_or(0)
+                .max(0) as u64)
+        };
+        let latest = match c
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'latest_worker_version'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(v) => Some(v),
+            None => {
+                let mut st = c.prepare("SELECT app_version FROM workers WHERE revoked = 0")?;
+                let versions = st
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                versions
+                    .into_iter()
+                    .filter_map(|v| reborn_protocol::parse_version(&v).map(|p| (p, v)))
+                    .max_by_key(|(p, _)| *p)
+                    .map(|(_, v)| v)
+            }
+        };
+        Ok(reborn_protocol::NetworkOverview {
+            jobs_pending: q(
+                "SELECT COUNT(*) FROM jobs WHERE state IN ('pending','retrying')",
+                &[],
+            )?,
+            jobs_active: q(
+                "SELECT COUNT(*) FROM jobs WHERE state IN ('assigned','running')",
+                &[],
+            )?,
+            workers_active: q(
+                "SELECT COUNT(*) FROM workers WHERE revoked = 0 AND last_seen > ?1",
+                &[&(now - offline_after)],
+            )?,
+            files_published_today: q(
+                "SELECT COUNT(*) FROM catalog_files WHERE provenance = 'local_generated' AND published_at >= ?1",
+                &[&day_start],
+            )?,
+            bytes_published_today: q(
+                "SELECT SUM(size) FROM catalog_files WHERE provenance = 'local_generated' AND published_at >= ?1",
+                &[&day_start],
+            )?,
+            latest_worker_version: latest,
+        })
     }
 
     // ───────────── links / jobs ─────────────
@@ -787,7 +878,6 @@ impl Store {
 
     /// Stores the NZB and completes the job. Idempotent: repeating the same
     /// completion for an already-completed assignment succeeds.
-    #[allow(clippy::too_many_arguments)]
     pub fn complete(
         &self,
         worker_id: &str,
@@ -795,6 +885,19 @@ impl Store {
         nzb_dir: &Path,
         now: i64,
     ) -> Result<String, StoreError> {
+        self.complete_once(worker_id, req, nzb_dir, now)
+            .map(|(id, _)| id)
+    }
+
+    /// Like [`Store::complete`]; the flag is `true` only for the call that
+    /// actually completed the job (not for an idempotent repeat).
+    pub fn complete_once(
+        &self,
+        worker_id: &str,
+        req: &reborn_protocol::CompleteRequest,
+        nzb_dir: &Path,
+        now: i64,
+    ) -> Result<(String, bool), StoreError> {
         let nzb = reborn_nzb::Nzb::parse(req.nzb_xml.as_bytes())
             .map_err(|e| StoreError::Invalid(format!("NZB: {e}")))?;
         if req.files.len() != nzb.files.len() {
@@ -824,7 +927,7 @@ impl Store {
         if let Some((state, nzb_id)) = &done
             && state == "completed"
         {
-            return Ok(nzb_id.clone());
+            return Ok((nzb_id.clone(), false));
         }
         let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
         let nzb_id = new_id();
@@ -870,7 +973,7 @@ impl Store {
             Some(&nzb_id),
         );
         tx.commit()?;
-        Ok(nzb_id)
+        Ok((nzb_id, true))
     }
 
     pub fn fail(

@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 pub struct RateLimiter {
     rate: AtomicU64,
+    /// Bytes ever requested through this limiter (for speed displays).
+    total: AtomicU64,
     state: Mutex<Bucket>,
 }
 
@@ -30,6 +32,7 @@ impl RateLimiter {
     pub fn new(rate: ByteRate) -> Self {
         Self {
             rate: AtomicU64::new(rate.0),
+            total: AtomicU64::new(0),
             state: Mutex::new(Bucket {
                 tokens: 0.0,
                 last: Instant::now(),
@@ -53,8 +56,14 @@ impl RateLimiter {
         b.tokens = (b.tokens + elapsed * rate).min(rate * BURST_SECS);
     }
 
+    /// Bytes transferred through this limiter since it was created.
+    pub fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+
     /// Waits until `n` bytes may be transferred.
     pub async fn acquire(&self, n: u64) {
+        self.total.fetch_add(n, Ordering::Relaxed);
         let rate = self.rate.load(Ordering::Relaxed);
         if rate == 0 || n == 0 {
             return;

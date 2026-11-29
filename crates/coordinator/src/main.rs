@@ -135,6 +135,7 @@ async fn run() -> Result<(), String> {
             trust_proxy: env_bool("REBORN_TRUST_PROXY", false),
             offline_after_secs: 300,
             recommended: Default::default(),
+            telegram: Default::default(),
         },
         indexers,
     );

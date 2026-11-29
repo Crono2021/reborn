@@ -35,7 +35,7 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 
 ## Pruebas y resultados
 
-- `cargo test --workspace`: **129 pruebas, 0 fallos** (+1 de memoria manual).
+- `cargo test --workspace`: **139 pruebas, 0 fallos** (+1 de memoria manual).
   E2E del motor repetidas 5 veces y del modo coordinado 4 veces sin fallos.
 - `cargo clippy --workspace --all-targets -- -D warnings`: limpio.
 - `cargo deny check`: advisories, bans, licenses, sources OK (tras sustituir
@@ -57,6 +57,15 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   real (2026-11-30) el mismo enlace dio el nombre correcto por las tres vías
   (`reborn probe` muestra ahora las tres), así que el relleno es puntual y no
   se ha podido reproducir.
+- Panel del worker (Inicio): velocidad total, conexiones NNTP abiertas,
+  cola y colaboradores activos de la red, estado de la conexión con el
+  coordinador, último error en lenguaje claro, cuota diaria, caducidad del
+  premium de AllDebrid y aviso de versión nueva. Coordinador: endpoint
+  `GET /api/v1/worker/overview` (solo cifras agregadas) y respaldo de cada NZB
+  en un grupo de Telegram configurable desde el panel. **Simulado** (falso
+  servidor de Telegram, coordinador y worker de prueba) y UI revisada en el
+  navegador con IPC simulado; sin probar con Telegram real ni en la app
+  compilada.
 - Revisión de seguridad independiente: 0 críticos/altos; 6 defectos medios/bajos corregidos con pruebas (ver docs/security.md).
 
 ## Bloqueos (requieren al usuario)

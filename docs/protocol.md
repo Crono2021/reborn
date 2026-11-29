@@ -28,6 +28,14 @@ worker                                   coordinador
 El worker deja de publicar inmediatamente al recibirlo, o cuando no puede
 renovar el lease antes de su caducidad.
 
+`GET /overview` (con el token del worker): cifras agregadas de la red para
+mostrarlas al usuario — enlaces en cola y en curso, colaboradores activos,
+archivos y bytes publicados hoy (UTC) y la versión recomendada del worker
+(la fijada en el panel o, si no, la más nueva que se haya conectado). Nunca
+incluye nombres, enlaces ni identificadores de otros workers. El worker la
+consulta cada minuto; un coordinador antiguo sin este endpoint solo hace que
+no se muestren esas cifras.
+
 ## Estados de un trabajo
 
 `pending → assigned → running → completed` (o `reused`), con `retrying` tras
