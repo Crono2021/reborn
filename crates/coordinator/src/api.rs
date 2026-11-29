@@ -43,7 +43,7 @@ pub struct AppState {
 pub type Shared = Arc<AppState>;
 
 pub fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    reborn_core::now_unix()
 }
 
 /// Fixed-window per-key counter.

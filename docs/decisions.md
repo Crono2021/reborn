@@ -18,3 +18,7 @@
 | D14 | Limitador local de AllDebrid 10 req/s y 500 req/min | Por debajo de los límites publicados (12/s, 600/min) |
 | D15 | Licencia GPL-3.0-or-later | Confirmada con el usuario; compatible con dependencias MIT/Apache/ISC (se verificará con cargo-deny) |
 | D16 | Indexadores opcionales | El usuario no tiene indexador; la deduplicación principal es el catálogo interno |
+| D17 | `jiff` en lugar de `chrono`/`chrono-tz` | cargo-deny marcó ambos como sin mantenimiento (RUSTSEC-2026-0543 y RUSTSEC-2026-0555); jiff incluye zonas IANA y gestión de DST. El resto de crates usa `reborn_core::now_unix()` (std) |
+| D18 | Contraseña de administrador sólo en memoria (SHA-256 con sal aleatoria por proceso, comparación en tiempo constante) | No se persiste ningún hash de la contraseña; la fuerza bruta se limita por IP (5 fallos / 15 min) |
+| D19 | El coordinador escucha en localhost tras un proxy inverso HTTPS | No se implementa TLS propio: el despliegue (Dokploy/Traefik/Caddy) termina TLS; los workers exigen HTTPS salvo loopback |
+| D20 | Prohibidos openssl/native-tls/aws-lc en `deny.toml` | Un único proveedor criptográfico (ring) y compilaciones portables |

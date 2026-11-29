@@ -192,7 +192,7 @@ pub async fn join(
     ctx.config.coordinator.enabled = true;
     ctx.config.coordinator.url = Some(url.trim().to_string());
     ctx.config.coordinator.worker_id = Some(resp.worker_id.clone());
-    ctx.config.coordinator.consent_at = Some(chrono::Utc::now().timestamp());
+    ctx.config.coordinator.consent_at = Some(reborn_core::now_unix());
     Ok(resp.worker_id)
 }
 
@@ -471,7 +471,7 @@ fn spawn_heartbeats(
                 Ok(r) => lease_until = r.lease_expires_at,
                 Err(e) => {
                     // Cannot confirm the lease: stop before it may have expired.
-                    let now = chrono::Utc::now().timestamp();
+                    let now = reborn_core::now_unix();
                     if now + (interval.as_secs() as i64) >= lease_until {
                         tracing::warn!(error = %e, "lease could not be renewed; stopping posts");
                         *reason.lock().unwrap() = Some(proto::StopReason::LeaseLost);

@@ -2,27 +2,56 @@
 //!
 //! All rules are optional. Counters are persisted (JSON, atomic writes) so
 //! they survive restarts, and "today" is computed in the configured IANA
-//! time zone (or the system zone), so day changes and DST are handled by
-//! the zone database rather than by fixed offsets.
+//! time zone (or the system zone) with `jiff`, so day changes and DST come
+//! from the time zone database rather than fixed offsets.
 //!
 //! These are the user's preferences. They do not guarantee that a provider
 //! will never restrict an account (see docs/providers.md).
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
+use jiff::civil::{Date, Time};
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use reborn_core::ByteSize;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Day {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+impl From<jiff::civil::Weekday> for Day {
+    fn from(w: jiff::civil::Weekday) -> Self {
+        use jiff::civil::Weekday::*;
+        match w {
+            Monday => Day::Mon,
+            Tuesday => Day::Tue,
+            Wednesday => Day::Wed,
+            Thursday => Day::Thu,
+            Friday => Day::Fri,
+            Saturday => Day::Sat,
+            Sunday => Day::Sun,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeWindow {
-    /// Local start time (inclusive), e.g. 01:00.
-    pub start: NaiveTime,
+    /// Local start time (inclusive), e.g. "01:00:00".
+    pub start: Time,
     /// Local end time (exclusive). If `end <= start` the window crosses midnight.
-    pub end: NaiveTime,
+    pub end: Time,
 }
 
 impl TimeWindow {
-    pub fn contains(&self, t: NaiveTime) -> bool {
+    pub fn contains(&self, t: Time) -> bool {
         if self.start < self.end {
             t >= self.start && t < self.end
         } else {
@@ -49,7 +78,7 @@ pub struct SchedulePolicy {
     pub allowed_windows: Vec<TimeWindow>,
     /// Empty = every day.
     #[serde(default)]
-    pub allowed_days: Vec<Weekday>,
+    pub allowed_days: Vec<Day>,
     /// IANA zone, e.g. "Europe/Madrid". None = system zone.
     pub timezone: Option<String>,
 }
@@ -57,8 +86,7 @@ pub struct SchedulePolicy {
 impl SchedulePolicy {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(tz) = &self.timezone {
-            tz.parse::<chrono_tz::Tz>()
-                .map_err(|_| format!("unknown time zone '{tz}'"))?;
+            TimeZone::get(tz).map_err(|_| format!("unknown time zone '{tz}'"))?;
         }
         if (self.break_after_bytes.is_some() || self.break_after_active_minutes.is_some())
             && self.break_minutes.unwrap_or(0) == 0
@@ -67,19 +95,26 @@ impl SchedulePolicy {
         }
         Ok(())
     }
+
+    fn zone(&self) -> TimeZone {
+        self.timezone
+            .as_deref()
+            .and_then(|t| TimeZone::get(t).ok())
+            .unwrap_or_else(TimeZone::system)
+    }
 }
 
 /// Persisted usage counters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct UsageCounters {
     /// Local date the daily counters belong to.
-    pub day: Option<NaiveDate>,
+    pub day: Option<Date>,
     pub downloaded_today: u64,
     pub uploaded_today: u64,
     pub active_secs_today: u64,
     pub bytes_since_break: u64,
     pub active_secs_since_break: u64,
-    pub break_until: Option<DateTime<Utc>>,
+    pub break_until: Option<Timestamp>,
     pub manual_pause: bool,
 }
 
@@ -87,10 +122,10 @@ pub struct UsageCounters {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Availability {
     Available,
-    Resting { until: DateTime<Utc> },
+    Resting { until: Timestamp },
     Paused,
-    OutsideSchedule { next_start: Option<DateTime<Utc>> },
-    QuotaReached { resets_at: DateTime<Utc> },
+    OutsideSchedule { next_start: Option<Timestamp> },
+    QuotaReached { resets_at: Timestamp },
 }
 
 impl Availability {
@@ -99,55 +134,13 @@ impl Availability {
     }
 }
 
-/// Converts between UTC instants and local wall-clock in the policy zone.
-#[derive(Clone, Copy)]
-enum Zone {
-    Named(chrono_tz::Tz),
-    System,
-}
-
-impl Zone {
-    fn of(p: &SchedulePolicy) -> Self {
-        p.timezone
-            .as_deref()
-            .and_then(|t| t.parse().ok())
-            .map(Zone::Named)
-            .unwrap_or(Zone::System)
-    }
-    fn local(&self, t: DateTime<Utc>) -> (NaiveDate, NaiveTime, Weekday) {
-        match self {
-            Zone::Named(tz) => {
-                let l = t.with_timezone(tz);
-                (l.date_naive(), l.time(), l.weekday())
-            }
-            Zone::System => {
-                let l = t.with_timezone(&chrono::Local);
-                (l.date_naive(), l.time(), l.weekday())
-            }
-        }
-    }
-    /// First instant of `date` (handles DST gaps by taking the earliest valid time).
-    fn start_of(&self, date: NaiveDate) -> DateTime<Utc> {
-        let naive = date.and_time(NaiveTime::MIN);
-        let pick = |r: chrono::LocalResult<DateTime<Utc>>| r.earliest();
-        let r = match self {
-            Zone::Named(tz) => pick(
-                tz.from_local_datetime(&naive)
-                    .map(|d| d.with_timezone(&Utc)),
-            ),
-            Zone::System => pick(
-                chrono::Local
-                    .from_local_datetime(&naive)
-                    .map(|d| d.with_timezone(&Utc)),
-            ),
-        };
-        r.unwrap_or_else(|| Utc.from_utc_datetime(&naive))
-    }
-}
-
 pub struct Scheduler {
     pub policy: SchedulePolicy,
     pub counters: UsageCounters,
+}
+
+fn plus_minutes(t: Timestamp, m: i64) -> Timestamp {
+    t.checked_add(SignedDuration::from_mins(m)).unwrap_or(t)
 }
 
 impl Scheduler {
@@ -167,9 +160,13 @@ impl Scheduler {
         crate::config::write_private(path, &serde_json::to_vec_pretty(&self.counters).unwrap())
     }
 
+    fn local(&self, t: Timestamp) -> jiff::ZonedDateTime {
+        t.to_zoned_datetime(self.policy.zone())
+    }
+
     /// Resets daily counters when the local date changed.
-    fn roll_day(&mut self, now: DateTime<Utc>) {
-        let (today, _, _) = Zone::of(&self.policy).local(now);
+    fn roll_day(&mut self, now: Timestamp) {
+        let today = self.local(now).date();
         if self.counters.day != Some(today) {
             self.counters.day = Some(today);
             self.counters.downloaded_today = 0;
@@ -178,19 +175,24 @@ impl Scheduler {
         }
     }
 
-    fn in_schedule(&self, t: DateTime<Utc>) -> bool {
-        let (_, time, wd) = Zone::of(&self.policy).local(t);
-        let day_ok = self.policy.allowed_days.is_empty() || self.policy.allowed_days.contains(&wd);
+    fn in_schedule(&self, t: Timestamp) -> bool {
+        let z = self.local(t);
+        let day_ok = self.policy.allowed_days.is_empty()
+            || self.policy.allowed_days.contains(&Day::from(z.weekday()));
         let time_ok = self.policy.allowed_windows.is_empty()
-            || self.policy.allowed_windows.iter().any(|w| w.contains(time));
+            || self
+                .policy
+                .allowed_windows
+                .iter()
+                .any(|w| w.contains(z.time()));
         day_ok && time_ok
     }
 
     /// Next instant (minute resolution, within 8 days) the schedule allows work.
-    fn next_allowed(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    fn next_allowed(&self, now: Timestamp) -> Option<Timestamp> {
         let mut t = now;
         for _ in 0..(8 * 24 * 60) {
-            t += Duration::minutes(1);
+            t = plus_minutes(t, 1);
             if self.in_schedule(t) {
                 return Some(t);
             }
@@ -198,14 +200,16 @@ impl Scheduler {
         None
     }
 
-    fn next_midnight(&self, now: DateTime<Utc>) -> DateTime<Utc> {
-        let z = Zone::of(&self.policy);
-        let (today, _, _) = z.local(now);
-        z.start_of(today.succ_opt().unwrap_or(today))
+    fn next_midnight(&self, now: Timestamp) -> Timestamp {
+        self.local(now)
+            .tomorrow()
+            .and_then(|d| d.start_of_day())
+            .map(|z| z.timestamp())
+            .unwrap_or_else(|_| plus_minutes(now, 24 * 60))
     }
 
     /// Whether the worker may work right now (and if not, why / until when).
-    pub fn availability(&mut self, now: DateTime<Utc>) -> Availability {
+    pub fn availability(&mut self, now: Timestamp) -> Availability {
         self.roll_day(now);
         if self.counters.manual_pause {
             return Availability::Paused;
@@ -241,7 +245,7 @@ impl Scheduler {
     /// Adds traffic and active time; may start a volume/activity break.
     pub fn record_activity(
         &mut self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         downloaded: u64,
         uploaded: u64,
         active_secs: u64,
@@ -267,14 +271,14 @@ impl Scheduler {
         }
     }
 
-    pub fn record_job_finished(&mut self, now: DateTime<Utc>) {
+    pub fn record_job_finished(&mut self, now: Timestamp) {
         if let Some(m) = self.policy.break_after_job_minutes.filter(|m| *m > 0) {
             self.start_break(now, m);
         }
     }
 
-    fn start_break(&mut self, now: DateTime<Utc>, minutes: u32) {
-        let until = now + Duration::minutes(minutes as i64);
+    fn start_break(&mut self, now: Timestamp, minutes: u32) {
+        let until = plus_minutes(now, minutes as i64);
         self.counters.break_until = Some(self.counters.break_until.map_or(until, |u| u.max(until)));
         self.counters.bytes_since_break = 0;
         self.counters.active_secs_since_break = 0;
@@ -294,8 +298,8 @@ impl Scheduler {
 mod tests {
     use super::*;
 
-    fn at(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn at(s: &str) -> Timestamp {
+        s.parse().unwrap()
     }
 
     fn madrid(p: SchedulePolicy) -> SchedulePolicy {
@@ -366,10 +370,9 @@ mod tests {
     fn windows_cross_midnight_and_days() {
         let p = madrid(SchedulePolicy {
             allowed_windows: vec![TimeWindow {
-                start: NaiveTime::from_hms_opt(23, 0, 0).unwrap(),
-                end: NaiveTime::from_hms_opt(7, 0, 0).unwrap(),
+                start: Time::constant(23, 0, 0, 0),
+                end: Time::constant(7, 0, 0, 0),
             }],
-            allowed_days: vec![],
             ..Default::default()
         });
         let mut s = Scheduler::new(p, UsageCounters::default());
@@ -382,7 +385,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let p2 = madrid(SchedulePolicy {
-            allowed_days: vec![Weekday::Sat, Weekday::Sun],
+            allowed_days: vec![Day::Sat, Day::Sun],
             ..Default::default()
         });
         let mut s2 = Scheduler::new(p2, UsageCounters::default());
@@ -442,5 +445,20 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn policy_serializes_readably() {
+        let p = madrid(SchedulePolicy {
+            allowed_windows: vec![TimeWindow {
+                start: Time::constant(1, 0, 0, 0),
+                end: Time::constant(8, 0, 0, 0),
+            }],
+            allowed_days: vec![Day::Mon],
+            ..Default::default()
+        });
+        let j = serde_json::to_string(&p).unwrap();
+        assert!(j.contains("\"01:00:00\"") && j.contains("\"mon\""), "{j}");
+        assert_eq!(serde_json::from_str::<SchedulePolicy>(&j).unwrap(), p);
     }
 }

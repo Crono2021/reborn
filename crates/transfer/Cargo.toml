@@ -23,7 +23,6 @@ tracing = { workspace = true }
 crc32fast = { workspace = true }
 rusqlite = { workspace = true }
 rusqlite_migration = { workspace = true }
-chrono = { workspace = true }
 
 [dev-dependencies]
 reborn-testkit = { workspace = true }

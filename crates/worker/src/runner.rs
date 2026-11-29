@@ -213,7 +213,10 @@ impl WorkerContext {
 
     /// Current availability according to breaks/quotas/schedule.
     pub async fn availability(&self) -> Availability {
-        self.scheduler.lock().await.availability(chrono::Utc::now())
+        self.scheduler
+            .lock()
+            .await
+            .availability(jiff::Timestamp::now())
     }
 
     /// Transfers every file behind `link`. `max_attempts` limits automatic
@@ -288,7 +291,7 @@ impl WorkerContext {
             account(&mut s, &progress, &accounted, tail);
             let outcome = result;
             if outcome.is_ok() {
-                s.record_job_finished(chrono::Utc::now());
+                s.record_job_finished(jiff::Timestamp::now());
             }
             let _ = s.save(&self.paths.counters_file());
             outcome?
@@ -338,7 +341,7 @@ impl WorkerContext {
             let mut paused_by_us = false;
             loop {
                 tokio::time::sleep(tick).await;
-                let now = chrono::Utc::now();
+                let now = jiff::Timestamp::now();
                 let mut s = sched.lock().await;
                 let active = if paused_by_us { 0 } else { tick.as_secs() };
                 account(&mut s, &progress, &accounted, active);
@@ -406,7 +409,7 @@ fn account(
     let (d, u) = totals(progress);
     let mut last = accounted.lock().unwrap();
     s.record_activity(
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         d.saturating_sub(last.0),
         u.saturating_sub(last.1),
         active_secs,

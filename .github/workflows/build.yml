@@ -1,0 +1,42 @@
+# Builds release binaries and checksums for every platform as workflow
+# artifacts. It does NOT publish GitHub Releases (manual, explicit step).
+name: Build artifacts
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  cli:
+    name: CLI + coordinator (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-13, target: x86_64-apple-darwin }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p reborn-cli -p reborn-coordinator
+      - name: Package with checksums
+        shell: bash
+        run: |
+          mkdir dist
+          for b in reborn reborn-coordinator; do
+            f=target/${{ matrix.target }}/release/$b; [ -f "$f.exe" ] && f="$f.exe"
+            cp "$f" dist/
+          done
+          cd dist && (sha256sum * 2>/dev/null || shasum -a 256 *) > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reborn-${{ matrix.target }}
+          path: dist/

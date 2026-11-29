@@ -467,7 +467,7 @@ impl Engine {
 fn build_nzb_file(ctx: &Ctx, segs: &[SegmentRecord]) -> NzbFile {
     NzbFile {
         poster: ctx.cfg.poster.clone(),
-        date: chrono::Utc::now().timestamp(),
+        date: reborn_core::now_unix(),
         subject: naming::subject(
             &ctx.publish_name,
             ctx.file_index,

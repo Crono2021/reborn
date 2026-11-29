@@ -60,7 +60,7 @@ pub async fn transfer_job(
     let manifest = Manifest {
         format: MANIFEST_FORMAT.into(),
         job_id: job_id.to_string(),
-        created_at: chrono::Utc::now().timestamp(),
+        created_at: reborn_core::now_unix(),
         files: outcomes
             .iter()
             .map(|o| ManifestFile {

@@ -132,7 +132,7 @@ pub struct CheckpointStore {
 }
 
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    reborn_core::now_unix()
 }
 
 impl CheckpointStore {

@@ -27,8 +27,42 @@ fn read_secret(name: &str) -> Option<String> {
         .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
 }
 
+/// `reborn-coordinator healthcheck`: GET /healthz on the configured port
+/// (the runtime image has no shell or curl).
+async fn healthcheck() -> i32 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let bind = std::env::var("REBORN_COORD_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let port = bind.rsplit(':').next().unwrap_or("8080");
+    let Ok(Ok(mut s)) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")),
+    )
+    .await
+    else {
+        return 1;
+    };
+    if s.write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .await
+        .is_err()
+    {
+        return 1;
+    }
+    let mut buf = vec![0u8; 256];
+    match tokio::time::timeout(std::time::Duration::from_secs(3), s.read(&mut buf)).await {
+        Ok(Ok(n))
+            if buf[..n].starts_with(b"HTTP/1.1 200") || buf[..n].starts_with(b"HTTP/1.0 200") =>
+        {
+            0
+        }
+        _ => 1,
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        std::process::exit(healthcheck().await);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("REBORN_LOG")
