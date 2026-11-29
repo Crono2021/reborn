@@ -271,13 +271,19 @@ impl WorkerContext {
         let result = async {
             let mut attempt = 0;
             let mut reset_done = false;
+            // Size per file: starts as announced by AllDebrid; may be replaced
+            // by the size the download server reports (see recovery below).
+            let mut sizes: Vec<Option<u64>> = resolved.files.iter().map(|f| f.size).collect();
+            let file_id_of = |i: usize, size: u64| {
+                stable_id(&["file", &job_id, &i.to_string(), &resolved.files[i].name, &size.to_string()])
+            };
             loop {
                 let mut inputs = Vec::with_capacity(count);
                 for (i, f) in resolved.files.iter().enumerate() {
-                    let size = f.size.ok_or_else(|| WorkerError::Other(format!("size of '{}' unknown", f.name)))?;
+                    let size = sizes[i].ok_or_else(|| WorkerError::Other(format!("size of '{}' unknown", f.name)))?;
                     let src: Arc<dyn ByteSource> = Arc::from(provider.open_file(&resolved, i).await?);
                     inputs.push(FileInput {
-                        file_id: stable_id(&["file", &job_id, &i.to_string(), &f.name, &size.to_string()]),
+                        file_id: file_id_of(i, size),
                         job_id: job_id.clone(),
                         file_index: i,
                         file_count: count,
@@ -298,17 +304,52 @@ impl WorkerContext {
                         tracing::warn!(reason = %why, "source content changed; restarting unfinished files");
                         let job = job_id.clone();
                         let why2 = why.clone();
-                        self.store
+                        let complete: std::collections::HashSet<String> = self
+                            .store
                             .run(move |s| {
+                                let mut complete = std::collections::HashSet::new();
                                 for f in s.files_of_job(&job)? {
-                                    if f.status != reborn_transfer::checkpoint::FileStatus::Complete {
+                                    if f.status == reborn_transfer::checkpoint::FileStatus::Complete {
+                                        complete.insert(f.file_id);
+                                    } else {
                                         s.reset_file(&f.file_id, &format!("source changed: {why2}"))?;
                                     }
                                 }
-                                Ok(())
+                                Ok(complete)
                             })
                             .await
                             .map_err(|e| WorkerError::Other(e.to_string()))?;
+                        // The announced size itself may be what is wrong
+                        // (AllDebrid metadata disagreeing with the download
+                        // server). For unfinished files, trust the server: a
+                        // new size gives a new file id, so the file starts
+                        // over cleanly, like the reset above.
+                        let mut changed = false;
+                        for (i, size) in sizes.iter_mut().enumerate() {
+                            if size.is_some_and(|s| complete.contains(&file_id_of(i, s))) {
+                                continue;
+                            }
+                            if let Some(actual) = server_size(&provider, &resolved, i).await
+                                && Some(actual) != *size
+                            {
+                                tracing::warn!(
+                                    file = i + 1,
+                                    announced = ?size,
+                                    actual,
+                                    "announced size differs from the download server; using the server's"
+                                );
+                                *size = Some(actual);
+                                changed = true;
+                            }
+                        }
+                        if changed && let Some(o) = &observer {
+                            *o.files.lock().unwrap() = resolved
+                                .files
+                                .iter()
+                                .zip(&sizes)
+                                .map(|(f, s)| (f.name.clone(), *s))
+                                .collect();
+                        }
                     }
                     Err(e) if e.is_retryable() && attempt + 1 < max_attempts && !control.is_cancelled() => {
                         attempt += 1;
@@ -491,6 +532,19 @@ pub async fn open_source(
     index: usize,
 ) -> Result<Box<dyn ByteSource>, WorkerError> {
     Ok(provider.open_file(link, index).await?)
+}
+
+/// Total size the download server reports for a file (Content-Length or
+/// Content-Range total), or `None` if it cannot be determined. Only the
+/// response headers are read; the body is dropped unread.
+async fn server_size(
+    provider: &AllDebridProvider,
+    link: &reborn_providers::ResolvedLink,
+    index: usize,
+) -> Option<u64> {
+    let src = provider.open_file(link, index).await.ok()?;
+    let opened = src.open(0).await.ok()?;
+    opened.validators.size
 }
 
 /// Validates the AllDebrid key without starting any transfer.

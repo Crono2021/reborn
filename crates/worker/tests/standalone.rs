@@ -322,3 +322,51 @@ async fn changed_source_is_restarted_once_with_fresh_ids() {
     );
     assert_eq!(r.outcome.files[0].record.resets, 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_announced_size_uses_the_server_size() {
+    // AllDebrid metadata says 42 bytes; the download server has the real file.
+    let e = env(NamingMode::Original, Default::default()).await;
+    let size = 650_000;
+    let url = e.origin.add("ws", FileSpec::new(size, 71));
+    e.ad.add_link(
+        "https://hoster.example/ws",
+        MockLink {
+            filename: "ws.bin".into(),
+            size: 42,
+            download_urls: vec![url],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    let obs = Arc::new(runner::RunObserver::default());
+    let r = e
+        .ctx
+        .run_link(
+            "https://hoster.example/ws",
+            &TransferControl::new(),
+            Some(Arc::clone(&obs)),
+            3,
+        )
+        .await
+        .unwrap();
+    let rec = &r.outcome.files[0].record;
+    assert_eq!(rec.size, size);
+    assert_eq!(
+        rec.sha256.as_deref(),
+        Some(synthetic::sha256_hex(71, size).as_str())
+    );
+    // the coordinator is told the corrected size
+    assert_eq!(
+        obs.files.lock().unwrap().clone(),
+        vec![("ws.bin".to_string(), Some(size))]
+    );
+    // the posted file is downloadable and intact
+    let xml = std::fs::read_to_string(&r.nzb_path).unwrap();
+    let nzb = Nzb::parse(xml.as_bytes()).unwrap();
+    let nntp = e.ctx.nntp_config(e.ctx.profile().unwrap()).unwrap();
+    let d = reborn_transfer::verify::download_file(&nntp, &nzb.files[0], None)
+        .await
+        .unwrap();
+    assert_eq!(d.sha256, synthetic::sha256_hex(71, size));
+}
