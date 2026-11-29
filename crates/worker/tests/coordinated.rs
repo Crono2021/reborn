@@ -1,0 +1,270 @@
+use reborn_coordinator::{api, serve, store};
+use reborn_core::{ByteSize, Secret};
+use reborn_providers::net_guard::NetPolicy;
+use reborn_testkit::alldebrid_mock::{AllDebridMock, MOCK_API_KEY, MockLink};
+use reborn_testkit::http_origin::{FileSpec, HttpOrigin};
+use reborn_testkit::nntp_server::{MockNntp, MockNntpConfig};
+use reborn_testkit::synthetic;
+use reborn_worker::coordinated::{self, LoopTiming};
+use reborn_worker::runner::Overrides;
+use reborn_worker::secrets::{MemorySecretStore, SecretStore, names};
+use reborn_worker::*;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+struct Coord {
+    url: String,
+    store: store::Store,
+    _dir: tempfile::TempDir,
+}
+
+async fn coordinator() -> Coord {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store::Store::open(
+        &dir.path().join("c.db"),
+        store::QueueSettings {
+            lease_secs: 30,
+            heartbeat_secs: 1,
+            max_attempts: 3,
+        },
+    )
+    .unwrap();
+    let salt = [1u8; 16];
+    let state = api::state(
+        st.clone(),
+        api::AppConfig {
+            nzb_dir: dir.path().join("nzb"),
+            admin_password_hash: api::hash_password(&salt, "irrelevant-password"),
+            admin_salt: salt,
+            secure_cookies: false,
+            trust_proxy: false,
+            offline_after_secs: 300,
+            recommended: Default::default(),
+        },
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = serve(l, state).await;
+    });
+    Coord {
+        url,
+        store: st,
+        _dir: dir,
+    }
+}
+
+async fn worker(
+    c: &Coord,
+    ad: &AllDebridMock,
+    nntp: &MockNntp,
+    name: &str,
+) -> (Arc<WorkerContext>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = WorkerConfig::default();
+    cfg.usenet_profiles.push(UsenetProfile {
+        name: "main".into(),
+        host: "127.0.0.1".into(),
+        port: nntp.addr.port(),
+        tls: false,
+        username: Some("user".into()),
+        max_connections: 2,
+        newsgroups: vec!["alt.binaries.test".into()],
+        segment_size: ByteSize(100_000),
+        ca_pem: None,
+        poster: "t <t@reborn.invalid>".into(),
+        message_id_domain: "reborn.invalid".into(),
+    });
+    cfg.active_usenet_profile = Some("main".into());
+    cfg.limits.buffer_budget = ByteSize(4 * 1024 * 1024);
+    let secrets = Arc::new(MemorySecretStore::default());
+    secrets
+        .set(names::ALLDEBRID_API_KEY, &Secret::new(MOCK_API_KEY))
+        .unwrap();
+    secrets
+        .set(&names::usenet_password("main"), &Secret::new("pass"))
+        .unwrap();
+    let mut ctx = WorkerContext::open(Paths::under(dir.path()), cfg, secrets).unwrap();
+    ctx.overrides = Overrides {
+        alldebrid_base_url: Some(ad.base_url()),
+        policy: NetPolicy::LOCAL_TESTING,
+        retry_base: Duration::from_millis(10),
+        schedule_tick: Duration::from_millis(100),
+    };
+    let enr = c
+        .store
+        .create_enrollment_token(name, 3600, api::now())
+        .unwrap();
+    // no consent → refused
+    assert!(
+        coordinated::join(&mut ctx, &c.url, &Secret::new(enr.clone()), name, false)
+            .await
+            .is_err()
+    );
+    coordinated::join(&mut ctx, &c.url, &Secret::new(enr), name, true)
+        .await
+        .unwrap();
+    assert!(ctx.secrets.get(names::COORDINATOR_TOKEN).unwrap().is_some());
+    (Arc::new(ctx), dir)
+}
+
+fn timing() -> LoopTiming {
+    LoopTiming {
+        idle_poll: Duration::from_millis(100),
+        max_idle_poll: Duration::from_millis(200),
+        min_heartbeat: Duration::from_millis(50),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_workers_complete_all_jobs_once() {
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let origin = HttpOrigin::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+    let sizes = [250_000u64, 410_000, 99_999, 300_001];
+    let mut links = String::new();
+    for (i, sz) in sizes.iter().enumerate() {
+        let url = origin.add(&format!("f{i}"), FileSpec::new(*sz, 100 + i as u64));
+        let link = format!("https://hoster.example/file{i}");
+        ad.add_link(
+            &link,
+            MockLink {
+                filename: format!("file{i}.bin"),
+                size: *sz,
+                download_urls: vec![url],
+                delayed_polls: 0,
+                error: None,
+            },
+        );
+        links.push_str(&link);
+        links.push('\n');
+    }
+    assert_eq!(
+        c.store.import_links(&links, 0, api::now()).unwrap().added,
+        4
+    );
+
+    let (w1, _d1) = worker(&c, &ad, &nntp, "w1").await;
+    let (w2, _d2) = worker(&c, &ad, &nntp, "w2").await;
+    let stop = CancellationToken::new();
+    let mut handles = vec![];
+    for w in [&w1, &w2] {
+        let client = Arc::new(coordinated::client_for(w).unwrap());
+        handles.push(tokio::spawn(coordinated::run_loop(
+            Arc::clone(w),
+            client,
+            stop.clone(),
+            timing(),
+            None,
+        )));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let st = c.store.stats(api::now(), 300).unwrap();
+        if st.jobs_completed == 4 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "timeout: {st:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop.cancel();
+    for h in handles {
+        assert!(matches!(
+            h.await.unwrap(),
+            Ok(coordinated::LoopExit::Stopped)
+        ));
+    }
+    let expected_articles: u64 = sizes.iter().map(|s| s.div_ceil(100_000)).sum();
+    assert_eq!(
+        nntp.article_count() as u64,
+        expected_articles,
+        "no duplicate publications"
+    );
+    let catalog = c.store.catalog(None, Some("confirmed"), 100).unwrap();
+    assert_eq!(catalog.len(), 4);
+    for row in &catalog {
+        let i: usize = row
+            .original_name
+            .trim_start_matches("file")
+            .trim_end_matches(".bin")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            row.sha256.as_deref(),
+            Some(synthetic::sha256_hex(100 + i as u64, sizes[i]).as_str())
+        );
+    }
+    let workers = c.store.list_workers(api::now(), 300).unwrap();
+    assert_eq!(workers.iter().map(|w| w.jobs_completed).sum::<i64>(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_cancel_stops_worker_posts() {
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let origin = HttpOrigin::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 3_000_000;
+    let mut spec = FileSpec::new(size, 9);
+    spec.throttle_bps = 600_000; // ~5 s
+    let url = origin.add("slow", spec);
+    ad.add_link(
+        "https://hoster.example/slow",
+        MockLink {
+            filename: "slow.bin".into(),
+            size,
+            download_urls: vec![url],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    c.store
+        .import_links("https://hoster.example/slow", 0, api::now())
+        .unwrap();
+    let (w, _d) = worker(&c, &ad, &nntp, "w").await;
+    let stop = CancellationToken::new();
+    let client = Arc::new(coordinated::client_for(&w).unwrap());
+    let h = tokio::spawn(coordinated::run_loop(
+        Arc::clone(&w),
+        client,
+        stop.clone(),
+        timing(),
+        None,
+    ));
+    // wait until running, then cancel from the admin side
+    let job_id = loop {
+        let jobs = c.store.list_jobs(Some("running"), None, 10, 0).unwrap();
+        if let Some(j) = jobs.first() {
+            break j.id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    c.store.cancel_job(&job_id, api::now()).unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await; // > one heartbeat
+    let posted_after_stop = nntp.article_count();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        nntp.article_count(),
+        posted_after_stop,
+        "no posts after the stop was received"
+    );
+    assert!((posted_after_stop as u64) < size.div_ceil(100_000));
+    assert_eq!(c.store.job(&job_id).unwrap().state, "cancelled");
+    stop.cancel();
+    assert!(h.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn leave_forgets_token() {
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+    let (ctx, _d) = worker(&c, &ad, &nntp, "x").await;
+    let mut ctx = Arc::try_unwrap(ctx).ok().unwrap();
+    coordinated::leave(&mut ctx).unwrap();
+    assert!(ctx.secrets.get(names::COORDINATOR_TOKEN).unwrap().is_none());
+    assert!(!ctx.config.coordinator.enabled);
+    assert!(coordinated::client_for(&ctx).is_err());
+}

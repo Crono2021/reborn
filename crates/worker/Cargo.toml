@@ -24,7 +24,13 @@ keyring = { workspace = true }
 directories = { workspace = true }
 sha2 = { workspace = true }
 data-encoding = { workspace = true }
+reborn-protocol = { workspace = true }
+reqwest = { workspace = true }
+url = { workspace = true }
+tokio-util = { workspace = true }
 
 [dev-dependencies]
+reborn-coordinator = { workspace = true }
+reqwest = { workspace = true }
 reborn-testkit = { workspace = true }
 tempfile = { workspace = true }

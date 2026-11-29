@@ -12,7 +12,6 @@ use reborn_worker::{Paths, UsenetProfile, WorkerConfig, WorkerContext, runner};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -63,6 +62,13 @@ enum Cmd {
     Restore { manifest: PathBuf, dir: PathBuf },
     /// Show configuration (no secrets) and current availability.
     Status,
+    /// Collaborate with a coordinator (join / leave).
+    Coordinator {
+        #[command(subcommand)]
+        what: CoordCmd,
+    },
+    /// Run as a coordinated worker: pull jobs until Ctrl-C.
+    Worker,
     /// Change resource limits.
     Limits {
         #[arg(long)]
@@ -72,6 +78,21 @@ enum Cmd {
         #[arg(long)]
         buffer: Option<ByteSize>,
     },
+}
+
+#[derive(Subcommand)]
+enum CoordCmd {
+    /// Join a coordinator with an enrollment token from its administrator.
+    Join {
+        url: String,
+        #[arg(long, default_value = "worker")]
+        name: String,
+        /// Skip the interactive consent question (for unattended setups).
+        #[arg(long)]
+        i_consent: bool,
+    },
+    /// Leave coordinated mode and forget the worker token.
+    Leave,
 }
 
 #[derive(Subcommand)]
@@ -244,6 +265,70 @@ async fn run(cli: Cli) -> Result<(), String> {
                 serde_json::to_string(&ctx.availability().await).unwrap()
             );
         }
+        Cmd::Coordinator {
+            what:
+                CoordCmd::Join {
+                    url,
+                    name,
+                    i_consent,
+                },
+        } => {
+            println!(
+                "Joining a coordinator lets its administrator send you links to transfer with YOUR"
+            );
+            println!(
+                "AllDebrid and Usenet accounts and bandwidth. It never receives your credentials,"
+            );
+            println!(
+                "cannot read your files and cannot raise your limits. You can leave at any time."
+            );
+            let consent = i_consent || {
+                eprint!("Do you agree? [y/N] ");
+                let mut a = String::new();
+                std::io::stdin()
+                    .read_line(&mut a)
+                    .map_err(|e| e.to_string())?;
+                matches!(a.trim(), "y" | "Y" | "s" | "S" | "yes" | "si" | "sí")
+            };
+            if !consent {
+                return Err("consent not given; nothing changed".into());
+            }
+            let token = prompt_secret("Enrollment token")?;
+            let mut ctx =
+                WorkerContext::open(paths.clone(), config, secrets.clone()).map_err(e2s)?;
+            let id = reborn_worker::coordinated::join(&mut ctx, &url, &token, &name, consent)
+                .await
+                .map_err(|e| {
+                    if !secrets.keyring_available() {
+                        format!("{e} (no keyring: set REBORN_COORDINATOR_TOKEN instead)")
+                    } else {
+                        e.to_string()
+                    }
+                })?;
+            ctx.config
+                .save(&paths.config_file)
+                .map_err(|e| e.to_string())?;
+            println!("✓ Registered as worker {id}. Start it with `reborn worker`.");
+        }
+        Cmd::Coordinator {
+            what: CoordCmd::Leave,
+        } => {
+            let mut ctx = WorkerContext::open(paths.clone(), config, secrets).map_err(e2s)?;
+            reborn_worker::coordinated::leave(&mut ctx).map_err(e2s)?;
+            ctx.config
+                .save(&paths.config_file)
+                .map_err(|e| e.to_string())?;
+            println!("✓ Left coordinated mode.");
+        }
+        Cmd::Worker => {
+            let ctx = Arc::new(WorkerContext::open(paths, config, secrets).map_err(e2s)?);
+            let client = Arc::new(reborn_worker::coordinated::client_for(&ctx).map_err(e2s)?);
+            let stop = ctrl_c_token();
+            println!("Worker running. Press Ctrl-C to stop (progress is saved).");
+            reborn_worker::coordinated::run_loop(ctx, client, stop, Default::default(), None)
+                .await
+                .map_err(e2s)?;
+        }
         Cmd::Limits {
             download,
             upload,
@@ -301,10 +386,10 @@ async fn run(cli: Cli) -> Result<(), String> {
                 });
             }
             for link in links {
-                let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
-                let reporter = spawn_reporter(Arc::clone(&progress));
+                let observer = Arc::new(runner::RunObserver::default());
+                let reporter = spawn_reporter(Arc::clone(&observer));
                 let r = ctx
-                    .run_link(&link, &control, Some(progress), attempts)
+                    .run_link(&link, &control, Some(observer), attempts)
                     .await;
                 reporter.abort();
                 eprintln!();
@@ -381,36 +466,39 @@ async fn run(cli: Cli) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_reporter(
-    progress: Arc<std::sync::Mutex<Vec<Arc<reborn_transfer::Progress>>>>,
-) -> tokio::task::JoinHandle<()> {
+fn spawn_reporter(observer: Arc<runner::RunObserver>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last = (0u64, 0u64);
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let v = progress.lock().unwrap().clone();
-            let (mut total, mut done, mut down, mut up) = (0, 0, 0, 0);
-            for p in &v {
-                total += p.total_bytes.load(Ordering::Relaxed);
-                done += p.bytes_confirmed.load(Ordering::Relaxed);
-                down += p.bytes_downloaded.load(Ordering::Relaxed);
-                up += p.bytes_uploaded.load(Ordering::Relaxed);
-            }
-            let pct = if total > 0 {
-                done as f64 * 100.0 / total as f64
+            let t = observer.totals();
+            let pct = if t.total_bytes > 0 {
+                t.bytes_confirmed as f64 * 100.0 / t.total_bytes as f64
             } else {
                 0.0
             };
             eprint!(
                 "\r{pct:5.1}%  {} / {}  ↓ {}  ↑ {}      ",
-                ByteSize(done),
-                ByteSize(total),
-                ByteRate((down - last.0) / 2),
-                ByteRate((up - last.1) / 2)
+                ByteSize(t.bytes_confirmed),
+                ByteSize(t.total_bytes),
+                ByteRate(t.bytes_downloaded.saturating_sub(last.0) / 2),
+                ByteRate(t.bytes_uploaded.saturating_sub(last.1) / 2)
             );
-            last = (down, up);
+            last = (t.bytes_downloaded, t.bytes_uploaded);
         }
     })
+}
+
+fn ctrl_c_token() -> tokio_util::sync::CancellationToken {
+    let t = tokio_util::sync::CancellationToken::new();
+    let t2 = t.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!("\nStopping…");
+            t2.cancel();
+        }
+    });
+    t
 }
 
 #[tokio::main]

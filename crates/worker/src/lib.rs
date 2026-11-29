@@ -6,6 +6,7 @@
 //! * [`runner`]: standalone transfers (link → NZB + private manifest).
 
 pub mod config;
+pub mod coordinated;
 pub mod runner;
 pub mod schedule;
 pub mod secrets;

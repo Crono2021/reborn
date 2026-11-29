@@ -77,6 +77,34 @@ pub struct WorkerContext {
     pub overrides: Overrides,
 }
 
+/// Live view of a running job (UI, coordinator heartbeats).
+#[derive(Default)]
+pub struct RunObserver {
+    pub progress: std::sync::Mutex<Vec<Arc<Progress>>>,
+    /// Provider content id after resolving (e.g. `btih:…`). Not a file hash.
+    pub source_id: std::sync::Mutex<Option<String>>,
+    pub files: std::sync::Mutex<Vec<(String, Option<u64>)>>,
+}
+
+impl RunObserver {
+    pub fn totals(&self) -> reborn_transfer::ProgressSnapshot {
+        let v = self.progress.lock().unwrap();
+        let mut t = reborn_transfer::ProgressSnapshot::default();
+        for p in v.iter() {
+            let s = p.snapshot();
+            t.total_bytes += s.total_bytes;
+            t.total_segments += s.total_segments;
+            t.bytes_downloaded += s.bytes_downloaded;
+            t.bytes_uploaded += s.bytes_uploaded;
+            t.bytes_confirmed += s.bytes_confirmed;
+            t.segments_confirmed += s.segments_confirmed;
+            t.segments_skipped += s.segments_skipped;
+            t.post_retries += s.post_retries;
+        }
+        t
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct JobResult {
     pub job_id: String,
@@ -194,7 +222,7 @@ impl WorkerContext {
         &self,
         link: &str,
         control: &TransferControl,
-        progress_out: Option<Arc<std::sync::Mutex<Vec<Arc<Progress>>>>>,
+        observer: Option<Arc<RunObserver>>,
         max_attempts: u32,
     ) -> Result<JobResult, WorkerError> {
         let provider = self.alldebrid()?;
@@ -206,8 +234,14 @@ impl WorkerContext {
         let count = resolved.files.len();
         let progress: Vec<Arc<Progress>> =
             (0..count).map(|_| Arc::new(Progress::default())).collect();
-        if let Some(p) = &progress_out {
-            *p.lock().unwrap() = progress.clone();
+        if let Some(o) = &observer {
+            *o.progress.lock().unwrap() = progress.clone();
+            *o.source_id.lock().unwrap() = resolved.source_id.clone();
+            *o.files.lock().unwrap() = resolved
+                .files
+                .iter()
+                .map(|f| (f.name.clone(), f.size))
+                .collect();
         }
 
         let accounted = Arc::new(std::sync::Mutex::new((0u64, 0u64)));

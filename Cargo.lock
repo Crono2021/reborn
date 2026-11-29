@@ -1743,6 +1743,7 @@ dependencies = [
  "rpassword",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1908,20 +1909,25 @@ dependencies = [
  "data-encoding",
  "directories",
  "keyring",
+ "reborn-coordinator",
  "reborn-core",
  "reborn-nntp",
  "reborn-nzb",
+ "reborn-protocol",
  "reborn-provider-alldebrid",
  "reborn-providers",
  "reborn-testkit",
  "reborn-transfer",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
+ "url",
 ]
 
 [[package]]

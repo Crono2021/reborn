@@ -1,0 +1,509 @@
+//! Coordinated mode: the worker pulls jobs from a self-hosted coordinator.
+//!
+//! What the coordinator can and cannot do (by construction of the protocol):
+//! * it sends links and *recommended* limits; the worker applies
+//!   `min(local, recommended)`, so a coordinator can only lower limits;
+//! * it never receives AllDebrid/Usenet credentials, download URLs or local
+//!   paths, and has no way to make the worker run commands or read files;
+//! * joining requires the user's explicit consent and can be undone at any
+//!   time ([`leave`]).
+
+use crate::runner::{RunObserver, WorkerContext, WorkerError};
+use crate::schedule::Availability;
+use crate::secrets::names;
+use reborn_core::{ByteRate, Secret};
+use reborn_protocol as proto;
+use reborn_transfer::TransferControl;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CoordError {
+    #[error("coordinator URL must use HTTPS (plain HTTP is only accepted for localhost)")]
+    Insecure,
+    #[error("invalid coordinator URL")]
+    BadUrl,
+    #[error("coordinator rejected the credentials (token revoked or invalid)")]
+    Unauthorized,
+    #[error("coordinator error: {0}")]
+    Http(String),
+    #[error("not joined to a coordinator")]
+    NotJoined,
+    #[error("consent is required to join a coordinator")]
+    NoConsent,
+}
+
+fn validate_url(raw: &str) -> Result<url::Url, CoordError> {
+    let u = url::Url::parse(raw.trim()).map_err(|_| CoordError::BadUrl)?;
+    if !u.username().is_empty() || u.password().is_some() || u.host_str().is_none() {
+        return Err(CoordError::BadUrl);
+    }
+    let loopback = matches!(
+        u.host_str(),
+        Some("localhost") | Some("127.0.0.1") | Some("[::1]")
+    );
+    match u.scheme() {
+        "https" => Ok(u),
+        "http" if loopback => Ok(u),
+        _ => Err(CoordError::Insecure),
+    }
+}
+
+pub struct CoordinatorClient {
+    http: reqwest::Client,
+    base: String,
+    token: Secret,
+}
+
+impl CoordinatorClient {
+    pub fn new(base: &str, token: Secret) -> Result<Self, CoordError> {
+        let u = validate_url(base)?;
+        reborn_core::tls::install_default_provider();
+        let tls =
+            reborn_core::tls::client_config(None).map_err(|e| CoordError::Http(e.to_string()))?;
+        let http = reqwest::Client::builder()
+            .user_agent(reborn_providers::http::USER_AGENT)
+            .tls_backend_preconfigured(Arc::unwrap_or_clone(tls))
+            .https_only(u.scheme() == "https")
+            // A coordinator is usually on the user's LAN/home server: private
+            // addresses are allowed here, but redirects are not followed.
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|e| CoordError::Http(e.to_string()))?;
+        Ok(Self {
+            http,
+            base: u.as_str().trim_end_matches('/').to_string(),
+            token,
+        })
+    }
+
+    async fn post<B: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+        auth: bool,
+    ) -> Result<Option<R>, CoordError> {
+        let mut req = self
+            .http
+            .post(format!("{}/api/v1/worker/{path}", self.base))
+            .json(body);
+        if auth {
+            req = req.bearer_auth(self.token.expose());
+        }
+        let r = req
+            .send()
+            .await
+            .map_err(|e| CoordError::Http(reborn_core::redact(&e.without_url().to_string())))?;
+        match r.status().as_u16() {
+            200 => r
+                .json()
+                .await
+                .map(Some)
+                .map_err(|e| CoordError::Http(e.to_string())),
+            204 => Ok(None),
+            401 | 403 => Err(CoordError::Unauthorized),
+            s => {
+                let body = r.text().await.unwrap_or_default();
+                Err(CoordError::Http(format!(
+                    "HTTP {s}: {}",
+                    reborn_core::redact(&body.chars().take(200).collect::<String>())
+                )))
+            }
+        }
+    }
+
+    pub async fn status(
+        &self,
+        status: proto::WorkerStatus,
+        detail: Option<String>,
+    ) -> Result<(), CoordError> {
+        self.post::<_, serde_json::Value>("status", &proto::StatusRequest { status, detail }, true)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn claim(&self) -> Result<proto::ClaimResponse, CoordError> {
+        self.post(
+            "claim",
+            &proto::ClaimRequest {
+                protocol_version: proto::PROTOCOL_VERSION,
+            },
+            true,
+        )
+        .await?
+        .ok_or_else(|| CoordError::Http("empty claim response".into()))
+    }
+
+    pub async fn heartbeat(
+        &self,
+        req: &proto::HeartbeatRequest,
+    ) -> Result<proto::HeartbeatResponse, CoordError> {
+        self.post("heartbeat", req, true)
+            .await?
+            .ok_or_else(|| CoordError::Http("empty heartbeat response".into()))
+    }
+
+    pub async fn complete(&self, req: &proto::CompleteRequest) -> Result<(), CoordError> {
+        self.post::<_, serde_json::Value>("complete", req, true)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn fail(&self, req: &proto::FailRequest) -> Result<(), CoordError> {
+        self.post::<_, serde_json::Value>("fail", req, true)
+            .await
+            .map(|_| ())
+    }
+}
+
+/// Registers this worker with an enrollment token. Requires explicit consent.
+pub async fn join(
+    ctx: &mut WorkerContext,
+    url: &str,
+    enrollment: &Secret,
+    worker_name: &str,
+    consent: bool,
+) -> Result<String, WorkerError> {
+    if !consent {
+        return Err(WorkerError::Other(CoordError::NoConsent.to_string()));
+    }
+    let client = CoordinatorClient::new(url, Secret::new(""))
+        .map_err(|e| WorkerError::Other(e.to_string()))?;
+    let resp: proto::RegisterResponse = client
+        .post(
+            "register",
+            &proto::RegisterRequest {
+                protocol_version: proto::PROTOCOL_VERSION,
+                enrollment_token: enrollment.expose().to_string(),
+                worker_name: worker_name.to_string(),
+                platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+                app_version: env!("CARGO_PKG_VERSION").into(),
+            },
+            false,
+        )
+        .await
+        .map_err(|e| WorkerError::Other(e.to_string()))?
+        .ok_or_else(|| WorkerError::Other("empty registration response".into()))?;
+    ctx.secrets
+        .set(names::COORDINATOR_TOKEN, &Secret::new(resp.worker_token))?;
+    ctx.config.coordinator.enabled = true;
+    ctx.config.coordinator.url = Some(url.trim().to_string());
+    ctx.config.coordinator.worker_id = Some(resp.worker_id.clone());
+    ctx.config.coordinator.consent_at = Some(chrono::Utc::now().timestamp());
+    Ok(resp.worker_id)
+}
+
+/// Leaves coordinated mode: forgets the token and disables the mode.
+pub fn leave(ctx: &mut WorkerContext) -> Result<(), WorkerError> {
+    ctx.secrets.delete(names::COORDINATOR_TOKEN)?;
+    ctx.config.coordinator = Default::default();
+    Ok(())
+}
+
+pub fn client_for(ctx: &WorkerContext) -> Result<CoordinatorClient, WorkerError> {
+    let c = &ctx.config.coordinator;
+    let url = c
+        .url
+        .as_deref()
+        .filter(|_| c.enabled)
+        .ok_or_else(|| WorkerError::Other(CoordError::NotJoined.to_string()))?;
+    let token = ctx
+        .secrets
+        .get(names::COORDINATOR_TOKEN)?
+        .ok_or_else(|| WorkerError::Other(CoordError::NotJoined.to_string()))?;
+    CoordinatorClient::new(url, token).map_err(|e| WorkerError::Other(e.to_string()))
+}
+
+fn status_of(a: &Availability) -> proto::WorkerStatus {
+    match a {
+        Availability::Available => proto::WorkerStatus::Available,
+        Availability::Resting { .. } => proto::WorkerStatus::Resting,
+        Availability::Paused => proto::WorkerStatus::Paused,
+        Availability::OutsideSchedule { .. } => proto::WorkerStatus::OutsideSchedule,
+        Availability::QuotaReached { .. } => proto::WorkerStatus::QuotaReached,
+    }
+}
+
+/// Applies coordinator recommendations without ever exceeding local limits.
+fn apply_recommended(ctx: &WorkerContext, rec: &proto::RecommendedLimits) {
+    let local = &ctx.config.limits;
+    let d = rec
+        .max_download_bytes_per_sec
+        .map(ByteRate)
+        .unwrap_or(ByteRate::UNLIMITED);
+    let u = rec
+        .max_upload_bytes_per_sec
+        .map(ByteRate)
+        .unwrap_or(ByteRate::UNLIMITED);
+    ctx.limits.download.set_rate(local.download.min_limit(d));
+    ctx.limits.upload.set_rate(local.upload.min_limit(u));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopExit {
+    Stopped,
+}
+
+/// Tunables (tests shorten them).
+#[derive(Debug, Clone, Copy)]
+pub struct LoopTiming {
+    pub idle_poll: Duration,
+    pub max_idle_poll: Duration,
+    pub min_heartbeat: Duration,
+}
+
+impl Default for LoopTiming {
+    fn default() -> Self {
+        Self {
+            idle_poll: Duration::from_secs(30),
+            max_idle_poll: Duration::from_secs(300),
+            min_heartbeat: Duration::from_secs(10),
+        }
+    }
+}
+
+async fn sleep_or_stop(d: Duration, stop: &CancellationToken) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(d) => false,
+        _ = stop.cancelled() => true,
+    }
+}
+
+/// The pull loop. Returns when `stop` is cancelled, or with an error when
+/// the account (AllDebrid/Usenet) or the coordinator token has a problem.
+pub async fn run_loop(
+    ctx: Arc<WorkerContext>,
+    client: Arc<CoordinatorClient>,
+    stop: CancellationToken,
+    timing: LoopTiming,
+    current: Option<Arc<tokio::sync::Mutex<Option<Arc<RunObserver>>>>>,
+) -> Result<LoopExit, WorkerError> {
+    let to_err = |e: CoordError| WorkerError::Other(e.to_string());
+    loop {
+        if stop.is_cancelled() {
+            let _ = client
+                .status(proto::WorkerStatus::Paused, Some("worker stopped".into()))
+                .await;
+            return Ok(LoopExit::Stopped);
+        }
+        let avail = ctx.availability().await;
+        if !avail.is_available() {
+            let _ = client.status(status_of(&avail), None).await;
+            sleep_or_stop(timing.idle_poll, &stop).await;
+            continue;
+        }
+        let claim = match client.claim().await {
+            Ok(c) => c,
+            Err(CoordError::Unauthorized) => return Err(to_err(CoordError::Unauthorized)),
+            Err(e) => {
+                tracing::warn!(error = %e, "coordinator unreachable");
+                sleep_or_stop(timing.idle_poll, &stop).await;
+                continue;
+            }
+        };
+        apply_recommended(&ctx, &claim.recommended_limits);
+        let Some(a) = claim.assignment else {
+            let wait = Duration::from_secs(claim.retry_after_secs)
+                .clamp(timing.idle_poll, timing.max_idle_poll);
+            sleep_or_stop(wait, &stop).await;
+            continue;
+        };
+        tracing::info!(job = %a.job_id, attempt = a.attempt, "assignment received");
+        let control = TransferControl::new();
+        let observer = Arc::new(RunObserver::default());
+        if let Some(c) = &current {
+            *c.lock().await = Some(Arc::clone(&observer));
+        }
+        let stop_reason = Arc::new(std::sync::Mutex::new(None::<proto::StopReason>));
+        let hb = spawn_heartbeats(
+            Arc::clone(&client),
+            a.clone(),
+            Arc::clone(&observer),
+            control.clone(),
+            Arc::clone(&stop_reason),
+            timing,
+            stop.clone(),
+        );
+        let result = ctx
+            .run_link(&a.link, &control, Some(Arc::clone(&observer)), 5)
+            .await;
+        hb.abort();
+        if let Some(c) = &current {
+            *c.lock().await = None;
+        }
+        let reason = *stop_reason.lock().unwrap();
+        match result {
+            Ok(r) => {
+                let req = proto::CompleteRequest {
+                    assignment_id: a.assignment_id.clone(),
+                    lease_token: a.lease_token.clone(),
+                    nzb_xml: r
+                        .outcome
+                        .nzb
+                        .to_xml()
+                        .map_err(|e| WorkerError::Other(e.to_string()))?,
+                    files: r
+                        .outcome
+                        .manifest
+                        .files
+                        .iter()
+                        .map(|f| proto::CompletedFile {
+                            original_name: f.original_name.clone(),
+                            publish_name: f.publish_name.clone(),
+                            size: f.size,
+                            sha256: f.sha256.clone(),
+                        })
+                        .collect(),
+                    source_id: observer.source_id.lock().unwrap().clone(),
+                    bytes_downloaded: observer.totals().bytes_downloaded,
+                    bytes_uploaded: observer.totals().bytes_uploaded,
+                };
+                // Completion is idempotent on the coordinator: retry on network errors.
+                let mut sent = false;
+                for i in 0..5 {
+                    match client.complete(&req).await {
+                        Ok(()) => {
+                            sent = true;
+                            break;
+                        }
+                        Err(CoordError::Unauthorized) => break,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "could not submit result yet");
+                            if sleep_or_stop(timing.min_heartbeat * (i + 1), &stop).await {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !sent {
+                    tracing::warn!(nzb = %r.nzb_path.display(), "result kept locally; coordinator did not accept it");
+                }
+            }
+            Err(e) => {
+                let retryable = !e.is_account_problem();
+                if reason.is_none() {
+                    let _ = client
+                        .fail(&proto::FailRequest {
+                            assignment_id: a.assignment_id.clone(),
+                            lease_token: a.lease_token.clone(),
+                            error: reborn_core::redact(&e.to_string()),
+                            retryable,
+                        })
+                        .await;
+                }
+                if e.is_account_problem() {
+                    let _ = client
+                        .status(
+                            proto::WorkerStatus::ProviderRestricted,
+                            Some(reborn_core::redact(&e.to_string())),
+                        )
+                        .await;
+                    return Err(e);
+                }
+                if reason.is_none() && !stop.is_cancelled() {
+                    tracing::warn!(error = %e, "job failed");
+                }
+            }
+        }
+    }
+}
+
+fn spawn_heartbeats(
+    client: Arc<CoordinatorClient>,
+    a: proto::Assignment,
+    observer: Arc<RunObserver>,
+    control: TransferControl,
+    reason: Arc<std::sync::Mutex<Option<proto::StopReason>>>,
+    timing: LoopTiming,
+    stop: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let interval = Duration::from_secs(a.heartbeat_interval_secs).max(timing.min_heartbeat);
+        let mut lease_until = a.lease_expires_at;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = stop.cancelled() => { control.cancel(); return; }
+            }
+            let t = observer.totals();
+            let resolved =
+                observer
+                    .source_id
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(|sid| proto::ResolvedInfo {
+                        source_id: Some(sid),
+                        files: observer
+                            .files
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(n, s)| proto::ResolvedFile {
+                                name: n.clone(),
+                                size: *s,
+                            })
+                            .collect(),
+                    });
+            let req = proto::HeartbeatRequest {
+                assignment_id: a.assignment_id.clone(),
+                lease_token: a.lease_token.clone(),
+                progress: proto::ProgressReport {
+                    bytes_total: t.total_bytes,
+                    bytes_confirmed: t.bytes_confirmed,
+                    bytes_downloaded: t.bytes_downloaded,
+                    bytes_uploaded: t.bytes_uploaded,
+                    segments_total: t.total_segments,
+                    segments_confirmed: t.segments_confirmed,
+                },
+                resolved,
+            };
+            match client.heartbeat(&req).await {
+                Ok(r) if r.stop.is_some() => {
+                    tracing::info!(reason = ?r.stop, "coordinator asked to stop; no further posts");
+                    *reason.lock().unwrap() = r.stop;
+                    control.cancel();
+                    return;
+                }
+                Ok(r) => lease_until = r.lease_expires_at,
+                Err(e) => {
+                    // Cannot confirm the lease: stop before it may have expired.
+                    let now = chrono::Utc::now().timestamp();
+                    if now + (interval.as_secs() as i64) >= lease_until {
+                        tracing::warn!(error = %e, "lease could not be renewed; stopping posts");
+                        *reason.lock().unwrap() = Some(proto::StopReason::LeaseLost);
+                        control.cancel();
+                        return;
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordinator_url_policy() {
+        assert!(validate_url("https://coord.example.com").is_ok());
+        assert!(validate_url("http://127.0.0.1:8080").is_ok());
+        assert!(matches!(
+            validate_url("http://coord.example.com"),
+            Err(CoordError::Insecure)
+        ));
+        assert!(matches!(
+            validate_url("http://192.168.1.10:8080"),
+            Err(CoordError::Insecure)
+        ));
+        assert!(matches!(
+            validate_url("https://u:p@coord.example.com"),
+            Err(CoordError::BadUrl)
+        ));
+        assert!(matches!(validate_url("ftp://x"), Err(CoordError::Insecure)));
+    }
+}

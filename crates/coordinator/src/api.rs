@@ -149,15 +149,14 @@ fn bad(m: &str) -> ApiError {
 // ───────────── middleware ─────────────
 
 fn client_ip(st: &AppState, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
-    if st.cfg.trust_proxy {
-        if let Some(ip) = headers
+    if st.cfg.trust_proxy
+        && let Some(ip) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(',').next())
             .and_then(|v| v.trim().parse().ok())
-        {
-            return ip;
-        }
+    {
+        return ip;
     }
     peer.ip()
 }

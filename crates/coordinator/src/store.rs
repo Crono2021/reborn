@@ -820,10 +820,10 @@ impl Store {
                 },
             )
             .optional()?;
-        if let Some((state, nzb_id)) = &done {
-            if state == "completed" {
-                return Ok(nzb_id.clone());
-            }
+        if let Some((state, nzb_id)) = &done
+            && state == "completed"
+        {
+            return Ok(nzb_id.clone());
         }
         let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
         let nzb_id = new_id();
