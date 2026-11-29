@@ -54,7 +54,15 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 2. **API key de AllDebrid** + enlace a contenido propio/autorizado.
 3. Indexador Newznab (opcional; el usuario no tiene).
 4. Certificados de firma (Apple Developer ID / Authenticode) para evitar
-   avisos de Gatekeeper/SmartScreen; despliegue en Dokploy; publicación del repo.
+   avisos de Gatekeeper/SmartScreen.
+
+## Despliegue
+
+- Repositorio público en GitHub (2026-11-29).
+- **Coordinador desplegado en Dokploy** (2026-11-29) con `deploy/compose.dokploy.yaml`:
+  contenedor *healthy*, HTTPS con Let's Encrypt, `/healthz` y panel responden 200,
+  login de administración OK (contraseña correcta 200, incorrecta 401).
+  Aún sin workers reales conectados.
 
 ## Pendiente (sin bloqueo)
 

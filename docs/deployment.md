@@ -33,7 +33,11 @@ enruta por `dokploy-network`):
 2. Pestaña *Environment*: `REBORN_ADMIN_PASSWORD=<contraseña larga aleatoria>`
    (obligatoria; el despliegue falla sin ella). No la guardes en el repositorio.
 3. Pestaña *Domains*: tu dominio → servicio `coordinator`, puerto `8080`,
-   HTTPS con Let's Encrypt.
+   HTTPS con Let's Encrypt. Si tu Traefik separa entrypoints públicos (p. ej.
+   `publicweb`/`publicwebsecure`) de los internos, elige el mismo *custom
+   entrypoint* que usan tus otras apps y añade un segundo dominio HTTP en el
+   entrypoint público con el middleware `redirect-to-https@file`; si no,
+   Traefik responde `404 page not found`.
 4. *Deploy*. Dokploy compila la imagen en el servidor (Rust + panel web; la
    primera vez tarda varios minutos).
 5. Comprueba `https://<tu-dominio>/healthz` → `ok`.
