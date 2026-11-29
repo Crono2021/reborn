@@ -72,6 +72,7 @@ export interface TransferView {
   state: "running" | "paused" | "completed" | "failed" | "cancelled";
   error: string | null;
   nzb_path: string | null;
+  warnings: string[];
   progress: Progress;
   started_at: number;
 }

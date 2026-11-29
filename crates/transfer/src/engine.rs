@@ -273,7 +273,7 @@ impl Engine {
             file_index: input.file_index,
             original_name: input.original_name.clone(),
             original_path: input.path.clone(),
-            publish_name: naming::choose_publish_name(self.cfg.naming, &input.original_name),
+            publish_name: String::new(), // chosen below
             size: input.size,
             segment_size: self.cfg.segment_size,
             total_segments: total,
@@ -285,6 +285,27 @@ impl Engine {
             status: FileStatus::InProgress,
             resets: 0,
         };
+        // Random mode: one random id per job, persisted through the first
+        // file record of the job (reused on retries and resumes).
+        let mut candidate = candidate;
+        let job_random_id = {
+            let job = input.job_id.clone();
+            let existing = self.store.run(move |s| s.files_of_job(&job)).await?;
+            existing
+                .iter()
+                .find_map(|f| {
+                    let p = f.publish_name.split(['.', '-']).next().unwrap_or("");
+                    (p.len() == 26).then(|| p.to_string())
+                })
+                .unwrap_or_else(reborn_core::ids::random_name_id)
+        };
+        candidate.publish_name = naming::choose_publish_name(
+            self.cfg.naming,
+            &input.original_name,
+            &job_random_id,
+            input.file_index,
+            input.file_count,
+        );
         let rec = self
             .store
             .run(move |s| s.get_or_create_file(&candidate))

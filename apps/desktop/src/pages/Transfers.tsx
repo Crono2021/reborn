@@ -90,6 +90,7 @@ export default function Transfers() {
               </div>
             )}
             {x.error && <p className="mt-2 text-sm text-red-600">{x.error}</p>}
+            {x.warnings?.includes("random_names_same_type") && <p className="mt-2 text-sm text-amber-700">{t("tr.collision")}</p>}
             {x.nzb_path && <p className="mt-2 truncate font-mono text-xs text-slate-500">{x.nzb_path}</p>}
             <div className="mt-3 flex gap-2">
               {x.state === "running" && (

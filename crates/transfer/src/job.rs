@@ -13,6 +13,8 @@ pub struct JobOutcome {
     /// Maps published names to original names and SHA-256. Private.
     pub manifest: Manifest,
     pub files: Vec<FileOutcome>,
+    /// Machine-readable warnings (e.g. [`crate::naming::COLLISION_WARNING`]).
+    pub warnings: Vec<String>,
 }
 
 /// Transfers the files of a job sequentially. `progress[i]` tracks file `i`.
@@ -33,6 +35,11 @@ pub async fn transfer_job(
         return Err(TransferError::Internal(
             "progress slots must match files".into(),
         ));
+    }
+    let names: Vec<&str> = files.iter().map(|f| f.original_name.as_str()).collect();
+    let mut warnings = vec![];
+    if crate::naming::collision_risk(engine.cfg.naming, &names) {
+        warnings.push(crate::naming::COLLISION_WARNING.to_string());
     }
     let mut outcomes = Vec::with_capacity(files.len());
     for (i, f) in files.into_iter().enumerate() {
@@ -77,5 +84,6 @@ pub async fn transfer_job(
         nzb_state: NzbState::Complete,
         manifest,
         files: outcomes,
+        warnings,
     })
 }

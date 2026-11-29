@@ -22,12 +22,13 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 | 6. Búsqueda | catálogo interno + Newznab **Simulado**; validación real **Bloqueado** (sin indexador, no bloquea el MVP) |
 | 7. Escritorio (Tauri) | **Implementado**: asistente, inicio, transferencias, NZB, colaborar, ajustes, bandeja, es/en; UI verificada en navegador con IPC simulado; `.app` de macOS compilado y arrancado |
 | 8. Panel admin | **Implementado** y verificado en navegador contra el coordinador real local (login, importación, tokens, móvil) |
-| 9. Seguridad/distribución | gitleaks (hook + CI), cargo-deny OK, Dockerfile/compose, workflows de CI y artefactos **Implementado**; imagen Docker **Pendiente** de construir (daemon Docker parado); DMG local falló por permisos de automatización de Finder (CI lo genera) |
+| 9. Seguridad/distribución | gitleaks (hook + CI), cargo-deny OK, workflows de CI **Implementado**; imágenes Docker coordinador/worker **construidas** y coordinador **probado con compose** (healthy, no root, sólo lectura, panel embebido, ~4 MB RAM); DMG local falló por permisos de automatización de Finder (CI lo genera) |
+| Compatibilidad NZB | **Probado con clientes reales** (SABnzbd 5.1.3, NZBGet 26.3) contra NNTP simulado: SHA-256 idéntico en todos los casos; limitación documentada de NZBGet con varios archivos del mismo tipo y nombres aleatorios (docs/compatibility.md) |
 | 10. Validación final | **Bloqueado**: requiere credenciales reales y autorización de publicación |
 
 ## Pruebas y resultados
 
-- `cargo test --workspace`: **119 pruebas, 0 fallos** (+1 de memoria manual).
+- `cargo test --workspace`: **122 pruebas, 0 fallos** (+1 de memoria manual).
   E2E del motor repetidas 5 veces y del modo coordinado 4 veces sin fallos.
 - `cargo clippy --workspace --all-targets -- -D warnings`: limpio.
 - `cargo deny check`: advisories, bans, licenses, sources OK (tras sustituir
@@ -43,14 +44,12 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 1. **Cuenta Usenet con permiso de publicación** + autorización expresa para una
    publicación real de prueba en un grupo autorizado.
 2. **API key de AllDebrid** + enlace a contenido propio/autorizado.
-3. **Docker Desktop en marcha** para construir la imagen y probar SABnzbd.
-4. Indexador Newznab (opcional; el usuario no tiene).
-5. Certificados de firma (Apple Developer ID / Authenticode) para evitar
+3. Indexador Newznab (opcional; el usuario no tiene).
+4. Certificados de firma (Apple Developer ID / Authenticode) para evitar
    avisos de Gatekeeper/SmartScreen; despliegue en Dokploy; publicación del repo.
 
 ## Pendiente (sin bloqueo)
 
-- Prueba de compatibilidad con SABnzbd/NZBGet contra el mock NNTP (Docker).
 - Verificación completa de coincidencias descargando en streaming desde la UI
   del coordinador (hoy: la confirmación exige un SHA-256 verificado manualmente).
 - Actualizaciones automáticas firmadas (estructura de Tauri preparada,

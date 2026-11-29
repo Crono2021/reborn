@@ -108,11 +108,14 @@ también en docs/security.md):
 ## Nombres aleatorios
 
 - `NamingMode::Random`: el nombre publicado (yEnc `name=`, subject, NZB) es un
-  identificador de 128 bits (base32). Se genera una vez por archivo y se
-  persiste en el checkpoint antes del primer segmento ⇒ estable en reintentos
-  y reanudaciones.
+  identificador aleatorio de 128 bits (base32) **por trabajo**, seguido del
+  sufijo de volumen o la extensión (`<id>.part01.rar`, `<id>.mkv`,
+  `<id>-2.mkv`…). Ver docs/compatibility.md.
+- Se genera una vez y se persiste en el checkpoint antes del primer segmento ⇒
+  estable en reintentos y reanudaciones.
 - La correspondencia con el nombre original sólo está en el checkpoint local y
   en el **manifiesto privado** (`*.manifest.json`, ignorado por git).
-- Los clientes NZB estándar descargan el archivo con el nombre aleatorio;
-  `reborn nzb restore` lo renombra tras verificar el SHA-256.
-- El contenido no se modifica ni se cifra.
+- Los clientes NZB descargan con el nombre aleatorio (o lo renombran al del
+  trabajo); `reborn nzb restore` localiza cada archivo por nombre o por tamaño
+  + SHA-256 y lo renombra sólo si el hash coincide.
+- El contenido no se modifica ni se cifra; se expone la extensión, no el nombre.

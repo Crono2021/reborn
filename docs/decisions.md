@@ -27,3 +27,6 @@
 | D23 | Tauri 2.13 (estable) en vez de 3.0-alpha | Requisito del proyecto y estabilidad |
 | D24 | TypeScript 5.9 en vez de 7.0 | Compatibilidad con el ecosistema Vite/React actual |
 | D25 | Modo mock de IPC sólo en desarrollo (`VITE_MOCK=1`) | Previsualizar y probar la UI en navegador sin backend; se elimina del build de producción |
+| D26 | Nombres aleatorios: id por trabajo + sufijo de volumen/extensión (+ índice si hay varios archivos del mismo tipo) | Probado con SABnzbd/NZBGet: ids por archivo sin extensión rompían la extracción de volúmenes RAR y NZBGet sobrescribía archivos al renombrarlos; la extensión revela el tipo, no el nombre |
+| D27 | `restore` localiza archivos por tamaño + SHA-256 si el cliente los renombró | SABnzbd renombra archivos únicos ofuscados al nombre del trabajo |
+| D28 | `/data` precreado con propietario `nonroot` en la imagen | Los volúmenes nuevos heredan el propietario; sin esto el coordinador no podía crear su base de datos (detectado al probar `compose`) |

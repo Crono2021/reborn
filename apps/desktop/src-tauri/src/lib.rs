@@ -43,6 +43,7 @@ struct Transfer {
     state: TState,
     error: Option<String>,
     nzb_path: Option<String>,
+    warnings: Vec<String>,
     started_at: i64,
 }
 
@@ -54,6 +55,7 @@ struct TransferView {
     state: TState,
     error: Option<String>,
     nzb_path: Option<String>,
+    warnings: Vec<String>,
     progress: ProgressSnapshot,
     started_at: i64,
 }
@@ -253,6 +255,7 @@ async fn start_transfer(
             state: TState::Running,
             error: None,
             nzb_path: None,
+            warnings: vec![],
             started_at: reborn_core::now_unix(),
         },
     );
@@ -266,6 +269,7 @@ async fn start_transfer(
                 Ok(res) => {
                     t.state = TState::Completed;
                     t.nzb_path = Some(res.nzb_path.display().to_string());
+                    t.warnings = res.outcome.warnings.clone();
                 }
                 Err(e) if t.control.is_cancelled() => {
                     t.state = TState::Cancelled;
@@ -297,6 +301,7 @@ async fn list_transfers(app: State<'_, Arc<App>>) -> Res<Vec<TransferView>> {
             },
             error: t.error.clone(),
             nzb_path: t.nzb_path.clone(),
+            warnings: t.warnings.clone(),
             progress: t.observer.totals(),
             started_at: t.started_at,
         })

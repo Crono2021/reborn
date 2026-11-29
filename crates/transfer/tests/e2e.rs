@@ -152,7 +152,11 @@ async fn random_names_hide_original_and_manifest_restores() {
     }
     let mf = &out.manifest.files[0];
     assert_eq!(mf.original_name, "Private Name.iso");
-    assert_eq!(mf.publish_name.len(), 26);
+    assert_eq!(mf.publish_name.len(), 26 + ".iso".len());
+    assert!(
+        mf.publish_name.ends_with(".iso"),
+        "extension kept for client compatibility"
+    );
     let nzb = Nzb::parse(xml.as_bytes()).unwrap();
     let d = download_file(&nntp_cfg(&m), &nzb.files[0], None)
         .await

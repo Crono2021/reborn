@@ -102,9 +102,12 @@ impl Drop for MockNntp {
 
 impl MockNntp {
     pub async fn start(cfg: MockNntpConfig) -> MockNntp {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock nntp");
+        Self::start_on("127.0.0.1:0", cfg).await
+    }
+
+    /// Like [`MockNntp::start`] on a specific address (for external clients).
+    pub async fn start_on(bind: &str, cfg: MockNntpConfig) -> MockNntp {
+        let listener = TcpListener::bind(bind).await.expect("bind mock nntp");
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(State::default());
         let (acceptor, ca_pem) = if cfg.tls {
@@ -281,6 +284,45 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 None => "430 no such article".into(),
             }
+        } else if upper.starts_with("ARTICLE ") || upper.starts_with("HEAD ") {
+            let head_only = upper.starts_with("HEAD ");
+            let id = msgid_arg(cmd);
+            let art = st.articles.lock().unwrap().get(&id).cloned();
+            match art {
+                Some(a) if head_only || a.body.is_some() => {
+                    let code = if head_only { 221 } else { 220 };
+                    s.write_all(format!("{code} 0 <{id}>\r\n").as_bytes())
+                        .await?;
+                    for l in a.headers.split("\r\n") {
+                        if l.starts_with('.') {
+                            s.write_all(b".").await?;
+                        }
+                        s.write_all(l.as_bytes()).await?;
+                        s.write_all(b"\r\n").await?;
+                    }
+                    if !head_only {
+                        s.write_all(b"\r\n").await?;
+                        for l in a
+                            .body
+                            .as_deref()
+                            .unwrap_or_default()
+                            .split_inclusive(|&b| b == b'\n')
+                        {
+                            if l.first() == Some(&b'.') {
+                                s.write_all(b".").await?;
+                            }
+                            s.write_all(l).await?;
+                        }
+                    }
+                    ".".into()
+                }
+                _ => "430 no such article".into(),
+            }
+        } else if upper.starts_with("GROUP ") {
+            let g = cmd.split_whitespace().nth(1).unwrap_or("");
+            format!("211 0 0 0 {g}")
+        } else if upper == "DATE" {
+            "111 20261129000000".into()
         } else if upper == "MODE READER" {
             "200 reader mode".into()
         } else {

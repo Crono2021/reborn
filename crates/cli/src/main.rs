@@ -400,6 +400,17 @@ async fn run(cli: Cli) -> Result<(), String> {
                             "  Manifest: {} (private: keeps original names and SHA-256)",
                             r.manifest_path.display()
                         );
+                        if r.outcome
+                            .warnings
+                            .iter()
+                            .any(|w| w == reborn_transfer::naming::COLLISION_WARNING)
+                        {
+                            println!(
+                                "  ⚠ Several files of the same type were published with random names. Some NZB clients\n    \
+                                 (NZBGet 26.x with RenameAfterUnpack=yes) rename them all to the job name and overwrite\n    \
+                                 them. Disable that option before downloading. See docs/compatibility.md."
+                            );
+                        }
                         for f in &r.outcome.files {
                             println!(
                                 "  {}  {}  sha256={}",

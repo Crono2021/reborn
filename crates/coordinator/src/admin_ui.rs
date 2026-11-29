@@ -52,10 +52,11 @@ pub async fn static_or_index(uri: Uri) -> Response {
     if path.starts_with("api/") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if !path.is_empty() && !path.contains("..") {
-        if let Some(r) = file(path) {
-            return r;
-        }
+    if !path.is_empty()
+        && !path.contains("..")
+        && let Some(r) = file(path)
+    {
+        return r;
     }
     index()
 }

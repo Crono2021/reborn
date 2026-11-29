@@ -31,9 +31,9 @@ export function installMocks() {
         const total = 4.7e9;
         const done = Math.min(total, 1.2e9 + el * 40e6);
         return [
-          { id: "a", link: "https://hoster.example/f/1", files: [["Vacaciones 2024.mkv", total]], state: "running", error: null, nzb_path: null, started_at: 2,
+          { id: "a", link: "https://hoster.example/f/1", files: [["Vacaciones 2024.mkv", total]], state: "running", error: null, nzb_path: null, warnings: [], started_at: 2,
             progress: { total_bytes: total, total_segments: 6556, bytes_downloaded: done + 20e6, bytes_uploaded: done * 1.03, bytes_confirmed: done, segments_confirmed: Math.floor(done / 716800), segments_skipped: 0, post_retries: 1 } },
-          { id: "b", link: "magnet:?xt=urn:btih:…", files: [["backup.part1.rar", 1e9], ["backup.part2.rar", 3e8]], state: "completed", error: null, nzb_path: "/Users/demo/reborn/nzb/backup.part1.rar-1a2b3c4d.nzb", started_at: 1,
+          { id: "b", link: "magnet:?xt=urn:btih:…", files: [["backup.part1.rar", 1e9], ["backup.part2.rar", 3e8]], state: "completed", error: null, warnings: ["random_names_same_type"], nzb_path: "/Users/demo/reborn/nzb/backup.part1.rar-1a2b3c4d.nzb", started_at: 1,
             progress: { total_bytes: 1.3e9, total_segments: 1814, bytes_downloaded: 1.3e9, bytes_uploaded: 1.34e9, bytes_confirmed: 1.3e9, segments_confirmed: 1814, segments_skipped: 0, post_retries: 0 } },
         ];
       }

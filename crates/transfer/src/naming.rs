@@ -51,9 +51,64 @@ pub fn sanitize_file_name(name: &str) -> String {
     s
 }
 
+/// Volume/extension suffix kept in random mode so archive sets stay
+/// extractable and clients recognize file types: `.part01.rar`, `.r00`,
+/// `.001`, `.7z.001`, `.zip.001`, `.z01`, `.vol0+1.par2`, `.par2`, or the
+/// plain extension (1-8 alphanumerics). Returns `(suffix, is_volume)`.
+pub fn volume_suffix(original: &str) -> (String, bool) {
+    let name = sanitize_file_name(original).to_ascii_lowercase();
+    let parts: Vec<&str> = name.split('.').collect();
+    if parts.len() < 2 {
+        return (String::new(), false);
+    }
+    let is_num = |s: &str| !s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit());
+    let is_ext =
+        |s: &str| !s.is_empty() && s.len() <= 8 && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    let n = parts.len();
+    let last = parts[n - 1];
+    if !is_ext(last) {
+        return (String::new(), false);
+    }
+    if n >= 3 {
+        let prev = parts[n - 2];
+        // name.part01.rar
+        if last == "rar" && prev.starts_with("part") && is_num(&prev[4..]) {
+            return (format!(".{prev}.{last}"), true);
+        }
+        // name.vol00+01.par2
+        if last == "par2" && prev.starts_with("vol") && prev[3..].split('+').all(is_num) {
+            return (format!(".{prev}.{last}"), true);
+        }
+        // name.7z.001 / name.zip.001 / name.tar.001
+        if is_num(last) && ["7z", "zip", "tar", "rar"].contains(&prev) {
+            return (format!(".{prev}.{last}"), true);
+        }
+    }
+    // name.r00 / name.z01 / name.001
+    let old_volume =
+        (last.len() == 3 && (last.starts_with('r') || last.starts_with('z')) && is_num(&last[1..]))
+            || (is_num(last) && last.len() == 3);
+    if old_volume || last == "par2" {
+        return (format!(".{last}"), true);
+    }
+    (format!(".{last}"), false)
+}
+
 /// Chooses the published name for a new file (persisted by the caller and
 /// reused for every retry/resume).
-pub fn choose_publish_name(mode: NamingMode, original: &str) -> String {
+///
+/// Random mode: `job_id` is a random identifier shared by all files of the
+/// job (so multi-volume archives keep matching names), followed by the
+/// volume suffix / extension; non-volume files of multi-file jobs get an
+/// index so names never collide (some clients rename obfuscated files and
+/// would otherwise overwrite one with another).
+pub fn choose_publish_name(
+    mode: NamingMode,
+    original: &str,
+    job_random_id: &str,
+    file_index: usize,
+    file_count: usize,
+) -> String {
     match mode {
         NamingMode::Original => {
             let s = sanitize_file_name(original);
@@ -63,8 +118,31 @@ pub fn choose_publish_name(mode: NamingMode, original: &str) -> String {
                 s
             }
         }
-        NamingMode::Random => reborn_core::ids::random_name_id(),
+        NamingMode::Random => {
+            let (suffix, volume) = volume_suffix(original);
+            if file_count > 1 && !volume {
+                format!("{job_random_id}-{}{suffix}", file_index + 1)
+            } else {
+                format!("{job_random_id}{suffix}")
+            }
+        }
     }
+}
+
+/// Warning for random-name jobs whose files could collide in NZB clients
+/// that rename obfuscated files to the job name (observed with NZBGet 26.3
+/// and its default `RenameAfterUnpack=yes`; see docs/compatibility.md).
+pub const COLLISION_WARNING: &str = "random_names_same_type";
+
+pub fn collision_risk(mode: NamingMode, originals: &[&str]) -> bool {
+    if mode != NamingMode::Random || originals.len() < 2 {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::new();
+    originals.iter().any(|o| {
+        let (suffix, volume) = volume_suffix(o);
+        !volume && !seen.insert(suffix)
+    })
 }
 
 /// Conventional binary subject: `[i/n] - "name" yEnc (part/total)`.
@@ -131,13 +209,42 @@ mod tests {
 
     #[test]
     fn random_names_never_leak_original() {
-        let n = choose_publish_name(NamingMode::Random, "secret holiday video.mkv");
-        assert!(!n.contains("secret") && !n.contains("mkv"));
-        assert_eq!(n.len(), 26);
-        assert_ne!(
-            n,
-            choose_publish_name(NamingMode::Random, "secret holiday video.mkv")
-        );
+        let id = reborn_core::ids::random_name_id();
+        let n = choose_publish_name(NamingMode::Random, "secret holiday video.mkv", &id, 0, 1);
+        assert!(!n.contains("secret") && !n.contains("holiday"));
+        assert_eq!(n, format!("{id}.mkv"));
+    }
+
+    #[test]
+    fn collision_risk_detection() {
+        let r = NamingMode::Random;
+        assert!(collision_risk(r, &["Episode 1.mkv", "Episode 2.mkv"]));
+        assert!(!collision_risk(
+            r,
+            &["a.part1.rar", "a.part2.rar", "a.vol0+1.par2"]
+        ));
+        assert!(!collision_risk(r, &["a.mkv", "a.srt"]));
+        assert!(!collision_risk(
+            NamingMode::Original,
+            &["Episode 1.mkv", "Episode 2.mkv"]
+        ));
+    }
+
+    #[test]
+    fn random_names_keep_volume_structure() {
+        let id = "abc";
+        let r = |name: &str, i, n| choose_publish_name(NamingMode::Random, name, id, i, n);
+        assert_eq!(r("My.Backup.part01.rar", 0, 3), "abc.part01.rar");
+        assert_eq!(r("My.Backup.part02.rar", 1, 3), "abc.part02.rar");
+        assert_eq!(r("My.Backup.vol00+01.PAR2", 2, 3), "abc.vol00+01.par2");
+        assert_eq!(r("data.r00", 0, 2), "abc.r00");
+        assert_eq!(r("data.7z.001", 0, 2), "abc.7z.001");
+        assert_eq!(r("disk.001", 0, 2), "abc.001");
+        // non-volume files of a set get an index (no collisions)
+        assert_eq!(r("Episode 1.mkv", 0, 2), "abc-1.mkv");
+        assert_eq!(r("Episode 2.mkv", 1, 2), "abc-2.mkv");
+        assert_eq!(r("README", 0, 1), "abc");
+        assert_eq!(r("weird.ext with space", 0, 1), "abc");
     }
 
     #[test]

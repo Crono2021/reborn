@@ -27,6 +27,7 @@ const es = {
     segments: "{{a}} de {{b}} partes publicadas", retries: "{{n}} reintentos",
     states: { running: "Transfiriendo", paused: "En pausa", completed: "Completada", failed: "Error", cancelled: "Cancelada" },
     legal: "Usa sólo contenido que tengas derecho a descargar y redistribuir.",
+    collision: "Varios archivos del mismo tipo se publicaron con nombres aleatorios. Algunos clientes (NZBGet 26 con «RenameAfterUnpack» activado) los renombran todos igual y se sobrescriben: desactiva esa opción antes de descargar.",
   },
   nzb: { title: "NZB generados", open: "Abrir carpeta", empty: "Aún no hay NZB.", manifest: "con manifiesto privado", private: "El manifiesto contiene los nombres originales: no lo compartas." },
   collab: {
@@ -73,6 +74,7 @@ const en: typeof es = {
     segments: "{{a}} of {{b}} parts published", retries: "{{n}} retries",
     states: { running: "Transferring", paused: "Paused", completed: "Completed", failed: "Error", cancelled: "Cancelled" },
     legal: "Only use content you are allowed to download and redistribute.",
+    collision: "Several files of the same type were published with random names. Some clients (NZBGet 26 with “RenameAfterUnpack” enabled) rename them all to the same name and overwrite them: disable that option before downloading.",
   },
   nzb: { title: "Generated NZBs", open: "Open folder", empty: "No NZBs yet.", manifest: "with private manifest", private: "The manifest contains original names: do not share it." },
   collab: {

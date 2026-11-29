@@ -34,6 +34,11 @@ la transferencia continúa donde se quedó sin volver a publicar lo ya publicado
 Tras descargar con cualquier cliente NZB, `reborn restore manifiesto.json carpeta`
 renombra los archivos verificando su integridad. No compartas el manifiesto.
 
+Con nombres aleatorios se conserva la extensión (`.mkv`, `.part1.rar`…) para
+que los clientes y los extractores funcionen. Si usas **NZBGet** y el trabajo
+tiene varios archivos del mismo tipo, desactiva su opción `RenameAfterUnpack`
+antes de descargar (ver [compatibilidad](compatibility.md)).
+
 ## Velocidades y unidades
 
 - `KB/s` y `MB/s` son **bytes** por segundo (1 MB = 1 000 000 bytes).
