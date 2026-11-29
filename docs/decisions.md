@@ -22,3 +22,8 @@
 | D18 | Contraseña de administrador sólo en memoria (SHA-256 con sal aleatoria por proceso, comparación en tiempo constante) | No se persiste ningún hash de la contraseña; la fuerza bruta se limita por IP (5 fallos / 15 min) |
 | D19 | El coordinador escucha en localhost tras un proxy inverso HTTPS | No se implementa TLS propio: el despliegue (Dokploy/Traefik/Caddy) termina TLS; los workers exigen HTTPS salvo loopback |
 | D20 | Prohibidos openssl/native-tls/aws-lc en `deny.toml` | Un único proveedor criptográfico (ring) y compilaciones portables |
+| D21 | Componentes shadcn/ui vendorizados en `packages/ui` (mismas convenciones: cva + tailwind-merge) | Builds sin red y código revisable; evita el generador interactivo |
+| D22 | App Tauri como workspace Cargo independiente | Compilar la GUI requiere librerías WebView que los tests del núcleo y la CI no necesitan |
+| D23 | Tauri 2.13 (estable) en vez de 3.0-alpha | Requisito del proyecto y estabilidad |
+| D24 | TypeScript 5.9 en vez de 7.0 | Compatibilidad con el ecosistema Vite/React actual |
+| D25 | Modo mock de IPC sólo en desarrollo (`VITE_MOCK=1`) | Previsualizar y probar la UI en navegador sin backend; se elimina del build de producción |

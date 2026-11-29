@@ -52,3 +52,15 @@ contiene contenido de archivo fuera del presupuesto.
 
 > Estas cifras son **pruebas simuladas** en local: no miden red real ni
 > proveedores reales.
+
+## Otras verificaciones
+
+| Qué | Cómo | Resultado |
+|---|---|---|
+| Coordinador (lógica) | 50 workers concurrentes en conexiones SQLite independientes, leases, fencing, idempotencia, revocación | OK |
+| Coordinador (HTTP) | sesión + CSRF, fuerza bruta, tamaño de peticiones, path traversal en NZB | OK |
+| Modo coordinado e2e | coordinador real + 2 workers + mocks: 4 trabajos completados una sola vez; cancelación admin detiene publicaciones | OK |
+| Planificador | descansos, cuotas con cambio de día en Europe/Madrid, ventanas que cruzan medianoche, cambio de hora (DST) | OK |
+| Indexadores | Newznab simulado: búsqueda, NZB, API key errónea, límite local, XML hostil, aislamiento de errores | OK |
+| Panel admin | Chrome headless contra coordinador local: login, importación, token de incorporación, vista móvil | OK |
+| App escritorio | UI en Chrome headless con IPC simulado; `.app` macOS compilado y arrancado | OK (DMG: pendiente en CI) |

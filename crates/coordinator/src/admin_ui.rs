@@ -19,12 +19,31 @@ const PLACEHOLDER: &str = r#"<!doctype html><html lang="es"><head><meta charset=
 fn file(path: &str) -> Option<Response> {
     let f = Assets::get(path)?;
     let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let cache = if path.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-store" };
-    Some(([(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, cache.to_string())], f.data).into_response())
+    let cache = if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-store"
+    };
+    Some(
+        (
+            [
+                (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                (header::CACHE_CONTROL, cache.to_string()),
+            ],
+            f.data,
+        )
+            .into_response(),
+    )
 }
 
 pub fn index() -> Response {
-    file("index.html").unwrap_or_else(|| ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], PLACEHOLDER).into_response())
+    file("index.html").unwrap_or_else(|| {
+        (
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            PLACEHOLDER,
+        )
+            .into_response()
+    })
 }
 
 /// Static assets; unknown paths fall back to the SPA entry point.

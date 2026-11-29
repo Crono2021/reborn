@@ -1,5 +1,7 @@
 [workspace]
 resolver = "3"
+# The Tauri app is its own workspace (needs WebView system libraries).
+exclude = ["apps/desktop/src-tauri"]
 members = [
     "crates/core",
     "crates/yenc",

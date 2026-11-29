@@ -1,0 +1,82 @@
+# Despliegue del coordinador
+
+Requisitos: Linux con Docker y un proxy inverso HTTPS (Traefik, Caddy, Nginx;
+Dokploy incluye Traefik). Consumo típico: < 50 MB de RAM; el coordinador nunca
+transporta contenido.
+
+## Instalación
+
+```sh
+git clone <repo> && cd reborn
+mkdir -p secrets
+openssl rand -base64 24 > secrets/admin_password && chmod 600 secrets/admin_password
+docker compose -f deploy/compose.yaml up -d --build
+docker compose -f deploy/compose.yaml ps          # healthcheck "healthy"
+```
+
+El contenedor escucha en `127.0.0.1:8080`. Publica `https://coord.tu-dominio`
+→ `http://127.0.0.1:8080` en tu proxy. Con `REBORN_TRUST_PROXY=true` el
+coordinador usa `X-Forwarded-For` para el *rate limiting* (actívalo sólo detrás
+del proxy). `REBORN_SECURE_COOKIES=true` exige HTTPS para la sesión admin.
+
+Endurecimiento incluido en `compose.yaml`: usuario no root (distroless
+`nonroot`), sistema de archivos de sólo lectura, sin capabilities,
+`no-new-privileges`, límites de memoria y procesos, reinicio automático.
+
+### Dokploy
+
+Crea un servicio *Compose* apuntando a este repositorio con
+`deploy/compose.yaml`, añade el secreto `admin_password` y asigna el dominio en
+Dokploy (Traefik gestiona el certificado). No se ha desplegado en ninguna
+infraestructura real desde este proyecto.
+
+## Indexadores (opcional)
+
+Monta un JSON con la configuración como secreto y define
+`REBORN_INDEXERS_FILE=/run/secrets/indexers`.
+
+## Copias de seguridad
+
+Datos en el volumen `coordinator-data` (`/data`): `coordinator.db` (SQLite WAL)
+y `nzb/`.
+
+```sh
+# copia consistente en caliente (la imagen no tiene shell: se usa un contenedor auxiliar)
+docker run --rm -v reborn_coordinator-data:/data -v "$PWD":/backup alpine \
+  sh -c 'apk add --no-cache sqlite >/dev/null && sqlite3 /data/coordinator.db ".backup /backup/coordinator.db" && tar czf /backup/nzb.tgz -C /data nzb'
+```
+
+Restauración: detén el servicio, copia `coordinator.db` y extrae `nzb.tgz` en
+el volumen, arranca de nuevo.
+
+## Actualización
+
+```sh
+git pull && docker compose -f deploy/compose.yaml up -d --build
+```
+
+Las migraciones de la base de datos se aplican automáticamente al arrancar
+(`rusqlite_migration`). Haz una copia antes de actualizar.
+
+## Recuperación tras reinicios
+
+Las asignaciones activas siguen en la base de datos; los workers renuevan sus
+*leases* al reconectar. Si un worker no vuelve, su *lease* caduca (300 s por
+defecto) y el trabajo vuelve a la cola.
+
+## Worker sin escritorio (NAS/servidor)
+
+```sh
+docker build -f deploy/Dockerfile --target worker -t reborn-worker .
+docker run -d --name reborn-worker -v reborn-worker:/data \
+  -e REBORN_ALLDEBRID_API_KEY_FILE=/run/secrets/ad \
+  -e REBORN_USENET_MAIN_PASSWORD_FILE=/run/secrets/nntp \
+  -e REBORN_COORDINATOR_TOKEN_FILE=/run/secrets/coord \
+  ... reborn-worker
+```
+
+La configuración no secreta (`worker.json`) se crea con `reborn setup usenet`
+y `reborn coordinator join` dentro del volumen.
+
+> Estado: la imagen Docker no se ha podido construir en este equipo porque el
+> daemon de Docker no estaba en ejecución; el build está cubierto en CI.
