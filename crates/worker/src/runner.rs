@@ -74,6 +74,8 @@ pub struct WorkerContext {
     pub limits: Arc<Limits>,
     pub store: CheckpointStore,
     pub scheduler: Arc<tokio::sync::Mutex<Scheduler>>,
+    /// Simultaneous transfers allowed (`limits.max_concurrent_jobs`, default 1).
+    pub job_slots: Arc<tokio::sync::Semaphore>,
     pub overrides: Overrides,
 }
 
@@ -84,6 +86,8 @@ pub struct RunObserver {
     /// Provider content id after resolving (e.g. `btih:…`). Not a file hash.
     pub source_id: std::sync::Mutex<Option<String>>,
     pub files: std::sync::Mutex<Vec<(String, Option<u64>)>>,
+    /// True while waiting for a free transfer slot.
+    pub queued: std::sync::atomic::AtomicBool,
 }
 
 impl RunObserver {
@@ -139,6 +143,7 @@ impl WorkerContext {
             .map_err(|e| WorkerError::Other(e.to_string()))?;
         let limits = Arc::new(Limits::new(config.limits.download, config.limits.upload));
         let scheduler = Scheduler::load(config.schedule.clone(), &paths.counters_file());
+        let slots = config.limits.max_concurrent_jobs.max(1);
         Ok(Self {
             paths,
             config,
@@ -146,6 +151,7 @@ impl WorkerContext {
             limits,
             store,
             scheduler: Arc::new(tokio::sync::Mutex::new(scheduler)),
+            job_slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             overrides: Overrides::default(),
         })
     }
@@ -228,6 +234,17 @@ impl WorkerContext {
         observer: Option<Arc<RunObserver>>,
         max_attempts: u32,
     ) -> Result<JobResult, WorkerError> {
+        // Respect the simultaneous-transfer limit (queued until a slot frees).
+        if let Some(o) = &observer {
+            o.queued.store(true, Ordering::Relaxed);
+        }
+        let _slot = tokio::select! {
+            p = Arc::clone(&self.job_slots).acquire_owned() => p.map_err(|_| WorkerError::Other("worker shutting down".into()))?,
+            _ = control.token().cancelled() => return Err(WorkerError::Transfer(TransferError::Cancelled)),
+        };
+        if let Some(o) = &observer {
+            o.queued.store(false, Ordering::Relaxed);
+        }
         let provider = self.alldebrid()?;
         let engine = self.engine()?;
         let resolved = self

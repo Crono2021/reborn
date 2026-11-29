@@ -28,6 +28,7 @@ type Res<T> = Result<T, String>;
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum TState {
+    Queued,
     Running,
     Paused,
     Completed,
@@ -103,6 +104,7 @@ impl App {
         // keep the same limiter objects so running transfers follow changes
         ctx.limits = Arc::clone(&old.limits);
         ctx.scheduler = Arc::clone(&old.scheduler);
+        ctx.job_slots = Arc::clone(&old.job_slots); // takes effect on restart
         ctx.scheduler.lock().await.policy = ctx.config.schedule.clone();
         *self.ctx.write().await = Arc::new(ctx);
         Ok(())
@@ -240,6 +242,7 @@ async fn start_transfer(
             WorkerContext::open(app.paths.clone(), cfg, app.secrets.clone()).map_err(err)?;
         c.limits = Arc::clone(&ctx.limits);
         c.scheduler = Arc::clone(&ctx.scheduler);
+        c.job_slots = Arc::clone(&ctx.job_slots);
         ctx = Arc::new(c);
     }
     let id = reborn_core::ids::random_name_id();
@@ -294,10 +297,12 @@ async fn list_transfers(app: State<'_, Arc<App>>) -> Res<Vec<TransferView>> {
             id: t.id.clone(),
             link: t.link.clone(),
             files: t.observer.files.lock().unwrap().clone(),
-            state: if matches!(t.state, TState::Running) && t.control.is_paused() {
-                TState::Paused
-            } else {
-                t.state.clone()
+            state: match t.state {
+                TState::Running if t.observer.queued.load(std::sync::atomic::Ordering::Relaxed) => {
+                    TState::Queued
+                }
+                TState::Running if t.control.is_paused() => TState::Paused,
+                ref s => s.clone(),
             },
             error: t.error.clone(),
             nzb_path: t.nzb_path.clone(),

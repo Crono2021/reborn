@@ -69,7 +69,7 @@ export interface TransferView {
   id: string;
   link: string;
   files: [string, number | null][];
-  state: "running" | "paused" | "completed" | "failed" | "cancelled";
+  state: "queued" | "running" | "paused" | "completed" | "failed" | "cancelled";
   error: string | null;
   nzb_path: string | null;
   warnings: string[];

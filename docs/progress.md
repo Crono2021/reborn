@@ -28,7 +28,7 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 
 ## Pruebas y resultados
 
-- `cargo test --workspace`: **122 pruebas, 0 fallos** (+1 de memoria manual).
+- `cargo test --workspace`: **123 pruebas, 0 fallos** (+1 de memoria manual).
   E2E del motor repetidas 5 veces y del modo coordinado 4 veces sin fallos.
 - `cargo clippy --workspace --all-targets -- -D warnings`: limpio.
 - `cargo deny check`: advisories, bans, licenses, sources OK (tras sustituir
@@ -54,6 +54,7 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   del coordinador (hoy: la confirmación exige un SHA-256 verificado manualmente).
 - Actualizaciones automáticas firmadas (estructura de Tauri preparada,
   `createUpdaterArtifacts: false` hasta tener claves de firma).
-- Múltiples transferencias simultáneas por worker (límite configurable existe,
-  el ejecutor usa 1).
+- Modo coordinado con más de una transferencia simultánea (el modo
+  independiente ya respeta `max_concurrent_jobs`, 1 por defecto; el bucle
+  coordinado procesa un trabajo cada vez).
 - Generación PAR2 (fuera del MVP).

@@ -103,7 +103,7 @@ export default function Transfers() {
                   {t("tr.resume")}
                 </Button>
               )}
-              {(x.state === "running" || x.state === "paused") && (
+              {(x.state === "running" || x.state === "paused" || x.state === "queued") && (
                 <Button size="sm" variant="ghost" onClick={() => ipc.control(x.id, "cancel")}>
                   {t("tr.cancel")}
                 </Button>

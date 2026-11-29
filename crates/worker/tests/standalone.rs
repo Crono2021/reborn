@@ -211,3 +211,62 @@ async fn bad_alldebrid_key_stops_worker() {
         .unwrap_err();
     assert!(err.is_account_problem(), "{err:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_transfer_at_a_time_by_default() {
+    let e = env(NamingMode::Original, Default::default()).await;
+    assert_eq!(e.ctx.config.limits.max_concurrent_jobs, 1);
+    for (i, link) in ["https://hoster.example/s1", "https://hoster.example/s2"]
+        .iter()
+        .enumerate()
+    {
+        let mut spec = FileSpec::new(800_000, 50 + i as u64);
+        spec.throttle_bps = 1_000_000;
+        let url = e.origin.add(&format!("s{i}"), spec);
+        e.ad.add_link(
+            link,
+            MockLink {
+                filename: format!("s{i}.bin"),
+                size: 800_000,
+                download_urls: vec![url],
+                delayed_polls: 0,
+                error: None,
+            },
+        );
+    }
+    let ctx = Arc::new(e.ctx);
+    let (o1, o2) = (
+        Arc::new(runner::RunObserver::default()),
+        Arc::new(runner::RunObserver::default()),
+    );
+    let (c1, c2) = (Arc::clone(&ctx), Arc::clone(&ctx));
+    let (p1, p2) = (Arc::clone(&o1), Arc::clone(&o2));
+    let h1 = tokio::spawn(async move {
+        c1.run_link(
+            "https://hoster.example/s1",
+            &TransferControl::new(),
+            Some(p1),
+            3,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let h2 = tokio::spawn(async move {
+        c2.run_link(
+            "https://hoster.example/s2",
+            &TransferControl::new(),
+            Some(p2),
+            3,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        o2.queued.load(std::sync::atomic::Ordering::Relaxed),
+        "second transfer waits for a free slot"
+    );
+    assert_eq!(o2.totals().bytes_downloaded, 0);
+    h1.await.unwrap().unwrap();
+    h2.await.unwrap().unwrap();
+    assert!(!o2.queued.load(std::sync::atomic::Ordering::Relaxed));
+}
