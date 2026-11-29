@@ -35,7 +35,9 @@ requieren validación con el servicio real.
   `magnet/files` aparece como `/v4/` y `/v4.1/` **[verificar]**.
 - **HTTP Range no está documentado** para los servidores de descarga. Se
   detecta en tiempo de ejecución (`Accept-Ranges: bytes`, respuesta `206` con
-  `Content-Range` coherente). **[verificar con cuenta real]**.
+  `Content-Range` coherente). **Verificado con cuenta real (2026-11-29)**: el
+  servidor de descarga anuncia `Accept-Ranges` y ETag y los bytes a mitad de
+  archivo coinciden al reabrir con offset.
 - Caducidad de URLs de descarga: no documentada. Se trata 401/403/404/410
   como «caducada» y se vuelve a llamar a `link/unlock` una vez.
 - El hash de un magnet (info-hash BitTorrent) identifica el torrent, no el

@@ -5,11 +5,17 @@
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
 
-> **Validado real**: autenticación con la API real de AllDebrid (`reborn check`:
-> cuenta premium reconocida) y su respuesta de error (`AUTH_BAD_APIKEY`).
-> Todo lo demás de la transferencia usa servicios simulados. Pendiente de
-> validar con AllDebrid real: resolución y descarga en streaming
-> (`reborn probe <enlace>`), a falta de un enlace a contenido propio.
+> **Validado real (AllDebrid, 2026-11-29)** — sin publicar nada en Usenet:
+> - Autenticación con la API (`reborn check`): cuenta premium reconocida; error
+>   `AUTH_BAD_APIKEY` con clave ficticia procesado correctamente.
+> - Resolución de un enlace de hoster (1fichier) con nombre y tamaño (5,47 GB).
+> - Descarga en streaming a memoria (`reborn probe`): 512 MB a ~29 MB/s y
+>   100 MB a ~35 MB/s con un aumento de RSS de sólo 2–3 MB.
+> - **HTTP Range real**: el servidor de descarga anuncia `Accept-Ranges` y ETag,
+>   y reabrir a mitad devuelve exactamente los mismos bytes (reanudación posible).
+>
+> Pendiente de validación real: publicación NNTP (sin cuenta Usenet con
+> permiso de publicación) y el ciclo completo AllDebrid → Usenet → NZB.
 
 ## Resumen por fase
 

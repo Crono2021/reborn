@@ -68,6 +68,9 @@ enum Cmd {
         /// Download every file completely (default: first 512 MB of each).
         #[arg(long)]
         full: bool,
+        /// Download at most this many MB per file (ignored with --full).
+        #[arg(long, default_value_t = 512)]
+        limit_mb: u64,
     },
     /// Show configuration (no secrets) and current availability.
     Status,
@@ -263,9 +266,13 @@ async fn run(cli: Cli) -> Result<(), String> {
                 Err(e) => println!("Usenet:    ✗ {e}"),
             }
         }
-        Cmd::Probe { link, full } => {
+        Cmd::Probe {
+            link,
+            full,
+            limit_mb,
+        } => {
             let ctx = WorkerContext::open(paths, config, secrets).map_err(e2s)?;
-            probe(&ctx, &link, full).await?;
+            probe(&ctx, &link, full, limit_mb).await?;
         }
         Cmd::Status => {
             println!("Config file: {}", paths.config_file.display());
@@ -513,7 +520,7 @@ fn spawn_reporter(observer: Arc<runner::RunObserver>) -> tokio::task::JoinHandle
     })
 }
 
-async fn probe(ctx: &WorkerContext, link: &str, full: bool) -> Result<(), String> {
+async fn probe(ctx: &WorkerContext, link: &str, full: bool, limit_mb: u64) -> Result<(), String> {
     use futures::StreamExt;
     use reborn_core::ResumableSha256;
     use reborn_worker::runner::WorkerError;
@@ -527,7 +534,11 @@ async fn probe(ctx: &WorkerContext, link: &str, full: bool) -> Result<(), String
         resolved.files.len(),
         resolved.source_id.as_deref().unwrap_or("-")
     );
-    let cap: u64 = if full { u64::MAX } else { 512 * 1_000_000 };
+    let cap: u64 = if full {
+        u64::MAX
+    } else {
+        limit_mb.max(1) * 1_000_000
+    };
     let rss = || {
         memory_stats::memory_stats()
             .map(|m| m.physical_mem as u64)
@@ -557,7 +568,8 @@ async fn probe(ctx: &WorkerContext, link: &str, full: bool) -> Result<(), String
         let mut peak = 0u64;
         let mut mid_bytes: Option<Vec<u8>> = None;
         let size = f.size.unwrap_or(0);
-        let mid = size / 2;
+        // Range check point: inside the part we download.
+        let mid = (size / 2).min(cap / 2);
         let mut pos = 0u64;
         while pos < cap {
             let Some(chunk) = opened.stream.next().await else {
