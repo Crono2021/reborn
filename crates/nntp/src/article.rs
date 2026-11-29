@@ -15,8 +15,13 @@ pub enum ArticleError {
 }
 
 /// Rejects anything that could terminate a header line or inject a new one.
+#[allow(clippy::result_unit_err)]
 pub fn validate_header_value(v: &str) -> Result<(), ()> {
-    if v.len() > 998 || v.chars().any(|c| c.is_control()) { Err(()) } else { Ok(()) }
+    if v.len() > 998 || v.chars().any(|c| c.is_control()) {
+        Err(())
+    } else {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -45,7 +50,9 @@ impl Article {
             let ok = !g.is_empty()
                 && g.split('.').all(|c| {
                     !c.is_empty()
-                        && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-_".contains(&b))
+                        && c.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-_".contains(&b)
+                        })
                 });
             if !ok {
                 return Err(ArticleError::InvalidGroup);
@@ -54,7 +61,9 @@ impl Article {
         let id_ok = !message_id.is_empty()
             && message_id.len() <= 250
             && message_id.matches('@').count() == 1
-            && message_id.bytes().all(|b| (0x21..0x7f).contains(&b) && b != b'<' && b != b'>');
+            && message_id
+                .bytes()
+                .all(|b| (0x21..0x7f).contains(&b) && b != b'<' && b != b'>');
         if !id_ok {
             return Err(ArticleError::InvalidMessageId);
         }
@@ -63,7 +72,11 @@ impl Article {
             newsgroups.join(",")
         )
         .into_bytes();
-        Ok(Self { header_block, body, message_id: message_id.to_string() })
+        Ok(Self {
+            header_block,
+            body,
+            message_id: message_id.to_string(),
+        })
     }
 
     /// Total article size in bytes as transmitted (before dot-stuffing).
@@ -76,7 +89,10 @@ impl Article {
         w.write_all(&self.header_block).await?;
         let mut rest = &self.body[..];
         while !rest.is_empty() {
-            let end = rest.iter().position(|&b| b == b'\n').map_or(rest.len(), |i| i + 1);
+            let end = rest
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(rest.len(), |i| i + 1);
             let line = &rest[..end];
             if line.first() == Some(&b'.') {
                 w.write_all(b".").await?;
@@ -113,17 +129,35 @@ mod tests {
             Article::new("a", &["alt.test,alt.other".into()], "s", "a@b", vec![]).unwrap_err(),
             ArticleError::InvalidGroup
         );
-        assert_eq!(Article::new("a", &groups(), "s", "a>@b", vec![]).unwrap_err(), ArticleError::InvalidMessageId);
-        assert_eq!(Article::new("a", &[], "s", "a@b", vec![]).unwrap_err(), ArticleError::NoGroups);
+        assert_eq!(
+            Article::new("a", &groups(), "s", "a>@b", vec![]).unwrap_err(),
+            ArticleError::InvalidMessageId
+        );
+        assert_eq!(
+            Article::new("a", &[], "s", "a@b", vec![]).unwrap_err(),
+            ArticleError::NoGroups
+        );
     }
 
     #[tokio::test]
     async fn dot_stuffing() {
-        let a = Article::new("p <p@x>", &groups(), "s", "id@x", b".start\r\nmid\r\n..two\r\n".to_vec()).unwrap();
+        let a = Article::new(
+            "p <p@x>",
+            &groups(),
+            "s",
+            "id@x",
+            b".start\r\nmid\r\n..two\r\n".to_vec(),
+        )
+        .unwrap();
         let mut out = Vec::new();
         a.write_dot_stuffed(&mut out).await.unwrap();
         let s = String::from_utf8(out).unwrap();
-        assert!(s.ends_with("\r\n\r\n..start\r\nmid\r\n...two\r\n.\r\n"), "{s:?}");
-        assert!(s.starts_with("From: p <p@x>\r\nNewsgroups: alt.binaries.test\r\nSubject: s\r\nMessage-ID: <id@x>\r\n"));
+        assert!(
+            s.ends_with("\r\n\r\n..start\r\nmid\r\n...two\r\n.\r\n"),
+            "{s:?}"
+        );
+        assert!(s.starts_with(
+            "From: p <p@x>\r\nNewsgroups: alt.binaries.test\r\nSubject: s\r\nMessage-ID: <id@x>\r\n"
+        ));
     }
 }

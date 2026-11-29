@@ -94,7 +94,9 @@ fn invalid(msg: impl Into<String>) -> NzbError {
 pub fn validate_message_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 250
-        && id.bytes().all(|b| (0x21..0x7f).contains(&b) && b != b'<' && b != b'>')
+        && id
+            .bytes()
+            .all(|b| (0x21..0x7f).contains(&b) && b != b'<' && b != b'>')
         && id.matches('@').count() == 1
         && !id.starts_with('@')
         && !id.ends_with('@')
@@ -106,7 +108,8 @@ pub fn validate_group(g: &str) -> bool {
         && g.len() <= 255
         && g.split('.').all(|c| {
             !c.is_empty()
-                && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-_".contains(&b))
+                && c.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-_".contains(&b))
         })
 }
 
@@ -142,11 +145,21 @@ impl Nzb {
                     )));
                 }
             }
-            if let Some(s) = f.segments.iter().find(|s| !validate_message_id(&s.message_id)) {
-                return Err(invalid(format!("file {fi}: invalid message-id in segment {}", s.number)));
+            if let Some(s) = f
+                .segments
+                .iter()
+                .find(|s| !validate_message_id(&s.message_id))
+            {
+                return Err(invalid(format!(
+                    "file {fi}: invalid message-id in segment {}",
+                    s.number
+                )));
             }
-            if f.subject.chars().any(|c| c.is_control()) || f.poster.chars().any(|c| c.is_control()) {
-                return Err(invalid(format!("file {fi}: control characters in subject/poster")));
+            if f.subject.chars().any(|c| c.is_control()) || f.poster.chars().any(|c| c.is_control())
+            {
+                return Err(invalid(format!(
+                    "file {fi}: control characters in subject/poster"
+                )));
             }
         }
         Ok(())
@@ -154,13 +167,23 @@ impl Nzb {
 
     /// Total article bytes of all segments.
     pub fn total_bytes(&self) -> u64 {
-        self.files.iter().flat_map(|f| &f.segments).map(|s| s.bytes).sum()
+        self.files
+            .iter()
+            .flat_map(|f| &f.segments)
+            .map(|s| s.bytes)
+            .sum()
     }
 
     /// Serializes to NZB 1.1 XML. Validates first.
     pub fn to_xml(&self) -> Result<String, NzbError> {
         self.validate()?;
-        let mut x = String::with_capacity(256 + self.files.iter().map(|f| f.segments.len() * 96).sum::<usize>());
+        let mut x = String::with_capacity(
+            256 + self
+                .files
+                .iter()
+                .map(|f| f.segments.len() * 96)
+                .sum::<usize>(),
+        );
         x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         x.push_str("<!DOCTYPE nzb PUBLIC \"-//newzBin//DTD NZB 1.1//EN\" \"http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd\">\n");
         let _ = writeln!(x, "<nzb xmlns=\"{NZB_NAMESPACE}\">");
@@ -267,11 +290,12 @@ impl Nzb {
                             let number = attr(&e, "number")?
                                 .and_then(|v| v.parse().ok())
                                 .ok_or_else(|| invalid("segment without valid number"))?;
-                            let bytes = attr(&e, "bytes")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-                            if let Some(f) = &cur_file {
-                                if f.segments.len() >= MAX_SEGMENTS_PER_FILE {
-                                    return Err(invalid("too many segments"));
-                                }
+                            let bytes =
+                                attr(&e, "bytes")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+                            if let Some(f) = &cur_file
+                                && f.segments.len() >= MAX_SEGMENTS_PER_FILE
+                            {
+                                return Err(invalid("too many segments"));
                             }
                             cur_seg = Some((number, bytes));
                             ctx = Ctx::Segment;
@@ -308,16 +332,28 @@ impl Nzb {
                     let name = e.local_name().as_ref().to_string();
                     match name.as_str() {
                         "group" => {
-                            let f = cur_file.as_mut().ok_or_else(|| invalid("<group> outside <file>"))?;
+                            let f = cur_file
+                                .as_mut()
+                                .ok_or_else(|| invalid("<group> outside <file>"))?;
                             f.groups.push(text.trim().to_string());
                             ctx = Ctx::None;
                         }
                         "segment" => {
-                            let f = cur_file.as_mut().ok_or_else(|| invalid("<segment> outside <file>"))?;
-                            let (number, bytes) = cur_seg.take().ok_or_else(|| invalid("bad segment"))?;
+                            let f = cur_file
+                                .as_mut()
+                                .ok_or_else(|| invalid("<segment> outside <file>"))?;
+                            let (number, bytes) =
+                                cur_seg.take().ok_or_else(|| invalid("bad segment"))?;
                             let id = text.trim();
-                            let id = id.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(id);
-                            f.segments.push(Segment { number, bytes, message_id: id.to_string() });
+                            let id = id
+                                .strip_prefix('<')
+                                .and_then(|s| s.strip_suffix('>'))
+                                .unwrap_or(id);
+                            f.segments.push(Segment {
+                                number,
+                                bytes,
+                                message_id: id.to_string(),
+                            });
                             ctx = Ctx::None;
                         }
                         "meta" => {
@@ -327,7 +363,11 @@ impl Nzb {
                             ctx = Ctx::None;
                         }
                         "file" => {
-                            nzb.files.push(cur_file.take().ok_or_else(|| invalid("unbalanced </file>"))?);
+                            nzb.files.push(
+                                cur_file
+                                    .take()
+                                    .ok_or_else(|| invalid("unbalanced </file>"))?,
+                            );
                         }
                         _ => {}
                     }
@@ -353,10 +393,12 @@ fn attr(e: &BytesStart<'_>, key: &str) -> Result<Option<String>, NzbError> {
     for a in e.attributes() {
         let a = a.map_err(|err| NzbError::Xml(err.to_string()))?;
         if a.key.local_name().as_ref() == key {
-            let v = a.normalized_value(quick_xml::XmlVersion::Implicit1_0).map_err(|err| match err {
-                quick_xml::Error::Escape(esc) => NzbError::UnknownEntity(esc.to_string()),
-                other => NzbError::Xml(other.to_string()),
-            })?;
+            let v = a
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map_err(|err| match err {
+                    quick_xml::Error::Escape(esc) => NzbError::UnknownEntity(esc.to_string()),
+                    other => NzbError::Xml(other.to_string()),
+                })?;
             if v.len() > 4096 {
                 return Err(invalid("attribute too long"));
             }
@@ -416,8 +458,16 @@ mod tests {
                 subject: "[1/1] \"a \"quoted\" name.bin\" yEnc (1/2)".into(),
                 groups: vec!["alt.binaries.test".into()],
                 segments: vec![
-                    Segment { number: 2, bytes: 500, message_id: "b@x.invalid".into() },
-                    Segment { number: 1, bytes: 700, message_id: "a@x.invalid".into() },
+                    Segment {
+                        number: 2,
+                        bytes: 500,
+                        message_id: "b@x.invalid".into(),
+                    },
+                    Segment {
+                        number: 1,
+                        bytes: 700,
+                        message_id: "a@x.invalid".into(),
+                    },
                 ],
             }],
         }
@@ -445,7 +495,8 @@ mod tests {
 <groups><group>alt.test</group></groups><segments><segment bytes="1" number="1">a@b</segment></segments></file></nzb>"#;
         assert!(matches!(Nzb::parse(xxe), Err(NzbError::ForbiddenDtd)));
 
-        let undeclared = br#"<nzb><file poster="p" date="1" subject="s"><groups><group>alt.test</group></groups>
+        let undeclared =
+            br#"<nzb><file poster="p" date="1" subject="s"><groups><group>alt.test</group></groups>
 <segments><segment bytes="1" number="1">a&foo;@b</segment></segments></file></nzb>"#;
         assert!(Nzb::parse(undeclared).is_err());
     }
@@ -455,10 +506,12 @@ mod tests {
         let gap = br#"<nzb><file poster="p" date="1" subject="s"><groups><group>alt.test</group></groups>
 <segments><segment bytes="1" number="1">a@b</segment><segment bytes="1" number="3">c@d</segment></segments></file></nzb>"#;
         assert!(matches!(Nzb::parse(gap), Err(NzbError::Invalid(_))));
-        let badid = br#"<nzb><file poster="p" date="1" subject="s"><groups><group>alt.test</group></groups>
+        let badid =
+            br#"<nzb><file poster="p" date="1" subject="s"><groups><group>alt.test</group></groups>
 <segments><segment bytes="1" number="1">no at sign</segment></segments></file></nzb>"#;
         assert!(Nzb::parse(badid).is_err());
-        let badgroup = br#"<nzb><file poster="p" date="1" subject="s"><groups><group>Alt Test</group></groups>
+        let badgroup =
+            br#"<nzb><file poster="p" date="1" subject="s"><groups><group>Alt Test</group></groups>
 <segments><segment bytes="1" number="1">a@b</segment></segments></file></nzb>"#;
         assert!(Nzb::parse(badgroup).is_err());
         assert!(Nzb::parse(b"<notnzb/>").is_err());
@@ -468,7 +521,10 @@ mod tests {
     #[test]
     fn size_limit() {
         let big = vec![b' '; 100];
-        assert!(matches!(Nzb::parse_with_limit(&big, 10), Err(NzbError::TooLarge(100))));
+        assert!(matches!(
+            Nzb::parse_with_limit(&big, 10),
+            Err(NzbError::TooLarge(100))
+        ));
     }
 
     #[test]

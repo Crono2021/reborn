@@ -64,7 +64,9 @@ impl Drop for HttpOrigin {
 impl HttpOrigin {
     pub async fn start() -> HttpOrigin {
         let state = Arc::new(OriginState::default());
-        let app = Router::new().route("/files/{name}", get(serve)).with_state(Arc::clone(&state));
+        let app = Router::new()
+            .route("/files/{name}", get(serve))
+            .with_state(Arc::clone(&state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
@@ -74,7 +76,11 @@ impl HttpOrigin {
     }
 
     pub fn add(&self, name: &str, spec: FileSpec) -> String {
-        self.state.files.lock().unwrap().insert(name.to_string(), spec);
+        self.state
+            .files
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), spec);
         self.url(name)
     }
 
@@ -94,15 +100,25 @@ fn parse_range(h: &HeaderMap, size: u64) -> Option<(u64, u64)> {
     let spec = v.strip_prefix("bytes=")?;
     let (a, b) = spec.split_once('-')?;
     let start: u64 = a.parse().ok()?;
-    let end: u64 = if b.is_empty() { size.checked_sub(1)? } else { b.parse::<u64>().ok()?.min(size - 1) };
+    let end: u64 = if b.is_empty() {
+        size.checked_sub(1)?
+    } else {
+        b.parse::<u64>().ok()?.min(size - 1)
+    };
     (start <= end && end < size).then_some((start, end))
 }
 
-async fn serve(State(st): State<Arc<OriginState>>, Path(name): Path<String>, headers: HeaderMap) -> Response {
+async fn serve(
+    State(st): State<Arc<OriginState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     st.requests.fetch_add(1, Ordering::Relaxed);
     let spec = {
         let mut files = st.files.lock().unwrap();
-        let Some(spec) = files.get_mut(&name) else { return StatusCode::NOT_FOUND.into_response() };
+        let Some(spec) = files.get_mut(&name) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
         let snapshot = spec.clone();
         if spec.failures_remaining > 0 {
             spec.failures_remaining -= 1;
@@ -115,12 +131,17 @@ async fn serve(State(st): State<Arc<OriginState>>, Path(name): Path<String>, hea
             (StatusCode::PARTIAL_CONTENT, s, e + 1)
         }
         (true, None) if headers.contains_key(header::RANGE) => {
-            return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{}", spec.size))])
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{}", spec.size))],
+            )
                 .into_response();
         }
         _ => (StatusCode::OK, 0, spec.size),
     };
-    let fail_at = (spec.failures_remaining > 0).then_some(spec.fail_after_bytes).flatten();
+    let fail_at = (spec.failures_remaining > 0)
+        .then_some(spec.fail_after_bytes)
+        .flatten();
     let st2 = Arc::clone(&st);
     let (seed, throttle_bps) = (spec.seed, spec.throttle_bps);
     let stream = futures::stream::unfold(start, move |pos| {
@@ -129,29 +150,38 @@ async fn serve(State(st): State<Arc<OriginState>>, Path(name): Path<String>, hea
             if pos >= end {
                 return None;
             }
-            if let Some(f) = fail_at {
-                if pos >= start + f {
-                    return Some((Err(std::io::Error::other("injected disconnect")), end));
-                }
+            if let Some(f) = fail_at
+                && pos >= start + f
+            {
+                return Some((Err(std::io::Error::other("injected disconnect")), end));
             }
             let mut n = ((end - pos) as usize).min(64 * 1024);
             if let Some(f) = fail_at {
                 n = n.min((start + f - pos) as usize).max(1);
             }
             if throttle_bps > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs_f64(n as f64 / throttle_bps as f64)).await;
+                tokio::time::sleep(std::time::Duration::from_secs_f64(
+                    n as f64 / throttle_bps as f64,
+                ))
+                .await;
             }
             let mut buf = vec![0u8; n];
             synthetic::fill(seed, pos, &mut buf);
             st.bytes_served.fetch_add(n as u64, Ordering::Relaxed);
-            Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), pos + n as u64))
+            Some((
+                Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                pos + n as u64,
+            ))
         }
     });
     let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = status;
     let h = resp.headers_mut();
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(end - start));
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
     if spec.range_support {
         h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     }

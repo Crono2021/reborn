@@ -7,6 +7,7 @@
 //! * [`http_origin`]: HTTP server streaming synthetic files with optional
 //!   Range support, ETag, mid-stream disconnects and throttling.
 
+pub mod alldebrid_mock;
 pub mod http_origin;
 pub mod nntp_server;
 pub mod synthetic;

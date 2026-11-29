@@ -1,0 +1,20 @@
+# Decisiones técnicas
+
+| # | Decisión | Motivo |
+|---|---|---|
+| D1 | Rust 1.100.1 vía rustup, fijado en `rust-toolchain.toml` | El Rust 1.86 de Homebrew es demasiado antiguo para las dependencias actuales y Tauri 2 |
+| D2 | yEnc y NNTP propios | Crates existentes sin mantenimiento; necesitamos control exacto de reintentos, `STAT` y errores ambiguos; specs pequeñas y muy probadas |
+| D3 | Message-ID generado y persistido **antes** del POST | Permite reconciliar con `STAT` y reutilizar el ID en reintentos (los servidores rechazan duplicados) |
+| D4 | SHA-256 reanudable sobre `sha2::block_api::compress256` | Restaurar el hash en la frontera del checkpoint sin re-leer el archivo, usando la compresión auditada de `sha2` |
+| D5 | TLS: rustls + `ring` + rustls-platform-verifier; reqwest con `rustls-no-provider` | Un solo proveedor criptográfico portable (evita aws-lc-rs/NASM en Windows); confianza del SO; ninguna opción para aceptar certificados inválidos |
+| D6 | NNTP en texto plano sólo hacia loopback salvo opción explícita | Evita enviar credenciales sin cifrar por descuido |
+| D7 | Presupuesto de memoria como semáforo de bytes (crudo + peor caso codificado) | Backpressure real y límite independiente del tamaño de archivo |
+| D8 | Checkpoint avanza sólo sobre el prefijo contiguo confirmado | Estado de hash coherente; los segmentos fuera de orden se verifican por CRC32 al reanudar |
+| D9 | Sin Range ⇒ re-lectura desde 0 sin re-publicar | Recuperación segura cuando el origen no permite reanudar a mitad |
+| D10 | Cambio de origen ⇒ error + `reset_file` con huérfanos registrados | No mezclar contenido antiguo y nuevo en un mismo NZB |
+| D11 | SQLite (rusqlite bundled, WAL) + rusqlite_migration | Sin servidor, ligero, apto para NAS |
+| D12 | Nombres aleatorios: 128 bits base32 + manifiesto privado JSON | Compatible con yEnc/NZB y clientes estándar; restauración verificada por SHA-256 |
+| D13 | Protección SSRF en tres capas (URL, DNS, redirecciones) | Las URLs vienen de terceros |
+| D14 | Limitador local de AllDebrid 10 req/s y 500 req/min | Por debajo de los límites publicados (12/s, 600/min) |
+| D15 | Licencia GPL-3.0-or-later | Confirmada con el usuario; compatible con dependencias MIT/Apache/ISC (se verificará con cargo-deny) |
+| D16 | Indexadores opcionales | El usuario no tiene indexador; la deduplicación principal es el catálogo interno |

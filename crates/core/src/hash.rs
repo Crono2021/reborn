@@ -43,7 +43,12 @@ impl Default for ResumableSha256 {
 
 impl ResumableSha256 {
     pub fn new() -> Self {
-        Self { state: IV, block: [0; 64], block_len: 0, total_len: 0 }
+        Self {
+            state: IV,
+            block: [0; 64],
+            block_len: 0,
+            total_len: 0,
+        }
     }
 
     /// Bytes hashed so far.
@@ -80,12 +85,16 @@ impl ResumableSha256 {
         let bit_len = self.total_len.wrapping_mul(8);
         let mut pad = [0u8; 128];
         pad[0] = 0x80;
-        let pad_len = if self.block_len < 56 { 56 - self.block_len } else { 120 - self.block_len };
+        let pad_len = if self.block_len < 56 {
+            56 - self.block_len
+        } else {
+            120 - self.block_len
+        };
         self.update(&pad[..pad_len]);
         self.update(&bit_len.to_be_bytes());
         debug_assert_eq!(self.block_len, 0);
         let mut out = [0u8; 32];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
             chunk.copy_from_slice(&word.to_be_bytes());
         }
         out
@@ -104,13 +113,20 @@ impl ResumableSha256 {
     }
 
     pub fn restore(s: &Sha256State) -> Result<Self, CorruptHashState> {
-        let pending = data_encoding::HEXLOWER.decode(s.pending_hex.as_bytes()).map_err(|_| CorruptHashState)?;
+        let pending = data_encoding::HEXLOWER
+            .decode(s.pending_hex.as_bytes())
+            .map_err(|_| CorruptHashState)?;
         if pending.len() >= 64 || (s.total_len % 64) as usize != pending.len() {
             return Err(CorruptHashState);
         }
         let mut block = [0u8; 64];
         block[..pending.len()].copy_from_slice(&pending);
-        Ok(Self { state: s.state, block, block_len: pending.len(), total_len: s.total_len })
+        Ok(Self {
+            state: s.state,
+            block,
+            block_len: pending.len(),
+            total_len: s.total_len,
+        })
     }
 }
 
@@ -121,7 +137,9 @@ mod tests {
 
     #[test]
     fn matches_reference_for_many_lengths_and_chunkings() {
-        let data: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let data: Vec<u8> = (0..5000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
         for len in [0usize, 1, 55, 56, 63, 64, 65, 119, 120, 128, 1000, 4999] {
             let expected = sha2::Sha256::digest(&data[..len]);
             for chunk in [1usize, 7, 64, 100, 5000] {
@@ -129,7 +147,11 @@ mod tests {
                 for c in data[..len].chunks(chunk) {
                     h.update(c);
                 }
-                assert_eq!(h.finalize().as_slice(), expected.as_slice(), "len={len} chunk={chunk}");
+                assert_eq!(
+                    h.finalize().as_slice(),
+                    expected.as_slice(),
+                    "len={len} chunk={chunk}"
+                );
             }
         }
     }

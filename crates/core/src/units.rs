@@ -15,7 +15,9 @@ use std::str::FromStr;
 pub struct ParseUnitError(pub String);
 
 /// Bytes per second. `ByteRate(0)` = unlimited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(transparent)]
 pub struct ByteRate(pub u64);
 
@@ -114,7 +116,9 @@ impl fmt::Display for ByteRate {
 }
 
 /// Byte count.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(transparent)]
 pub struct ByteSize(pub u64);
 
@@ -146,7 +150,11 @@ impl fmt::Display for ByteSize {
             v /= 1000.0;
             i += 1;
         }
-        if i == 0 { write!(f, "{} B", self.0) } else { write!(f, "{v:.2} {}", UNITS[i]) }
+        if i == 0 {
+            write!(f, "{} B", self.0)
+        } else {
+            write!(f, "{v:.2} {}", UNITS[i])
+        }
     }
 }
 
@@ -158,12 +166,21 @@ mod tests {
     fn parses_rates_distinguishing_bits_and_bytes() {
         assert_eq!("10 MB/s".parse::<ByteRate>().unwrap(), ByteRate(10_000_000));
         assert_eq!("500 KB/s".parse::<ByteRate>().unwrap(), ByteRate(500_000));
-        assert_eq!("100 Mbps".parse::<ByteRate>().unwrap(), ByteRate(12_500_000));
-        assert_eq!("100Mbit/s".parse::<ByteRate>().unwrap(), ByteRate(12_500_000));
+        assert_eq!(
+            "100 Mbps".parse::<ByteRate>().unwrap(),
+            ByteRate(12_500_000)
+        );
+        assert_eq!(
+            "100Mbit/s".parse::<ByteRate>().unwrap(),
+            ByteRate(12_500_000)
+        );
         assert_eq!("8 kbps".parse::<ByteRate>().unwrap(), ByteRate(1_000));
         assert_eq!("1 MiB/s".parse::<ByteRate>().unwrap(), ByteRate(1_048_576));
         assert_eq!("1,5 MB/s".parse::<ByteRate>().unwrap(), ByteRate(1_500_000));
-        assert_eq!("unlimited".parse::<ByteRate>().unwrap(), ByteRate::UNLIMITED);
+        assert_eq!(
+            "unlimited".parse::<ByteRate>().unwrap(),
+            ByteRate::UNLIMITED
+        );
         assert!("10 MB".parse::<ByteRate>().is_err(), "a size is not a rate");
         assert!("fast".parse::<ByteRate>().is_err());
         assert!("-1 MB/s".parse::<ByteRate>().is_err());
@@ -179,7 +196,10 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!("64 MiB".parse::<ByteSize>().unwrap(), ByteSize(64 * 1024 * 1024));
+        assert_eq!(
+            "64 MiB".parse::<ByteSize>().unwrap(),
+            ByteSize(64 * 1024 * 1024)
+        );
         assert_eq!("2 GB".parse::<ByteSize>().unwrap(), ByteSize(2_000_000_000));
         assert!("2 Gb".parse::<ByteSize>().is_err());
         assert_eq!(ByteSize(1_500_000).to_string(), "1.50 MB");

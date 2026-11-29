@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use reborn_core::Secret;
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE, RETRY_AFTER};
+use reqwest::header::{
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE, RETRY_AFTER,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct HttpClientOptions {
@@ -15,7 +17,9 @@ pub struct HttpClientOptions {
 
 impl Default for HttpClientOptions {
     fn default() -> Self {
-        Self { policy: NetPolicy::STRICT }
+        Self {
+            policy: NetPolicy::STRICT,
+        }
     }
 }
 
@@ -31,12 +35,17 @@ pub struct HttpByteSource {
 
 impl HttpByteSource {
     pub fn new(url: Secret, opts: HttpClientOptions) -> Result<Self, SourceError> {
-        let client = guarded_client(opts.policy, USER_AGENT).map_err(|e| SourceError::Unexpected(e.to_string()))?;
+        let client = guarded_client(opts.policy, USER_AGENT)
+            .map_err(|e| SourceError::Unexpected(e.to_string()))?;
         Ok(Self::with_client(client, url, opts.policy))
     }
 
     pub fn with_client(client: reqwest::Client, url: Secret, policy: NetPolicy) -> Self {
-        Self { client, url, policy }
+        Self {
+            client,
+            url,
+            policy,
+        }
     }
 }
 
@@ -49,13 +58,19 @@ fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
     let rest = v.trim().strip_prefix("bytes ")?;
     let (range, total) = rest.split_once('/')?;
     let (a, b) = range.split_once('-')?;
-    let total = if total == "*" { None } else { Some(total.parse().ok()?) };
+    let total = if total == "*" {
+        None
+    } else {
+        Some(total.parse().ok()?)
+    };
     Some((a.parse().ok()?, b.parse().ok()?, total))
 }
 
 pub fn retry_after_secs(h: &reqwest::header::HeaderMap) -> Option<u64> {
     // Only the delta-seconds form; HTTP-date is rare from APIs and ignored.
-    header_str(h, RETRY_AFTER).and_then(|v| v.trim().parse().ok()).map(|s: u64| s.min(3600))
+    header_str(h, RETRY_AFTER)
+        .and_then(|v| v.trim().parse().ok())
+        .map(|s: u64| s.min(3600))
 }
 
 fn net_err(e: reqwest::Error) -> SourceError {
@@ -66,7 +81,8 @@ fn net_err(e: reqwest::Error) -> SourceError {
 #[async_trait]
 impl ByteSource for HttpByteSource {
     async fn open(&self, offset: u64) -> Result<OpenedStream, SourceError> {
-        let url = url::Url::parse(self.url.expose()).map_err(|_| SourceError::Unexpected("invalid URL".into()))?;
+        let url = url::Url::parse(self.url.expose())
+            .map_err(|_| SourceError::Unexpected("invalid URL".into()))?;
         check_url(&url, self.policy).map_err(|e| SourceError::Blocked(e.to_string()))?;
         let mut req = self.client.get(url);
         if offset > 0 {
@@ -80,7 +96,8 @@ impl ByteSource for HttpByteSource {
             etag: header_str(&h, ETAG).filter(|e| !e.starts_with("W/")),
             last_modified: header_str(&h, LAST_MODIFIED),
         };
-        let accept_ranges = header_str(&h, ACCEPT_RANGES).is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+        let accept_ranges =
+            header_str(&h, ACCEPT_RANGES).is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
         let (start_offset, range_supported) = match status {
             StatusCode::OK => {
                 validators.size = header_str(&h, CONTENT_LENGTH).and_then(|v| v.parse().ok());
@@ -90,9 +107,13 @@ impl ByteSource for HttpByteSource {
                 let (a, _b, total) = header_str(&h, CONTENT_RANGE)
                     .as_deref()
                     .and_then(parse_content_range)
-                    .ok_or_else(|| SourceError::Unexpected("206 without valid Content-Range".into()))?;
+                    .ok_or_else(|| {
+                        SourceError::Unexpected("206 without valid Content-Range".into())
+                    })?;
                 if a != offset {
-                    return Err(SourceError::Unexpected(format!("server returned range starting at {a}, asked {offset}")));
+                    return Err(SourceError::Unexpected(format!(
+                        "server returned range starting at {a}, asked {offset}"
+                    )));
                 }
                 validators.size = total;
                 (a, true)
@@ -100,20 +121,34 @@ impl ByteSource for HttpByteSource {
             StatusCode::RANGE_NOT_SATISFIABLE => {
                 return Err(SourceError::Changed);
             }
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE => {
+            StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::GONE => {
                 return Err(SourceError::Expired);
             }
             StatusCode::TOO_MANY_REQUESTS => {
-                return Err(SourceError::RateLimited { retry_after_secs: retry_after_secs(&h) });
+                return Err(SourceError::RateLimited {
+                    retry_after_secs: retry_after_secs(&h),
+                });
             }
             StatusCode::SERVICE_UNAVAILABLE => {
-                return Err(SourceError::RateLimited { retry_after_secs: retry_after_secs(&h) });
+                return Err(SourceError::RateLimited {
+                    retry_after_secs: retry_after_secs(&h),
+                });
             }
-            s if s.is_server_error() => return Err(SourceError::Temporary(format!("HTTP {}", s.as_u16()))),
+            s if s.is_server_error() => {
+                return Err(SourceError::Temporary(format!("HTTP {}", s.as_u16())));
+            }
             s => return Err(SourceError::Unexpected(format!("HTTP {}", s.as_u16()))),
         };
         let stream = resp.bytes_stream().map(|r| r.map_err(net_err)).boxed();
-        Ok(OpenedStream { stream, start_offset, validators, range_supported })
+        Ok(OpenedStream {
+            stream,
+            start_offset,
+            validators,
+            range_supported,
+        })
     }
 }
 
@@ -132,7 +167,13 @@ mod tests {
     }
 
     fn local(url: String) -> HttpByteSource {
-        HttpByteSource::new(Secret::new(url), HttpClientOptions { policy: NetPolicy::LOCAL_TESTING }).unwrap()
+        HttpByteSource::new(
+            Secret::new(url),
+            HttpClientOptions {
+                policy: NetPolicy::LOCAL_TESTING,
+            },
+        )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -147,7 +188,10 @@ mod tests {
         let part = src.open(123_456).await.unwrap();
         assert_eq!(part.start_offset, 123_456);
         assert_eq!(part.validators.size, Some(300_000));
-        assert_eq!(read_all(part).await, synthetic::bytes(1, 123_456, 300_000 - 123_456));
+        assert_eq!(
+            read_all(part).await,
+            synthetic::bytes(1, 123_456, 300_000 - 123_456)
+        );
     }
 
     #[tokio::test]
@@ -165,10 +209,12 @@ mod tests {
     async fn strict_policy_blocks_local_targets() {
         let o = HttpOrigin::start().await;
         let url = o.add("c.bin", FileSpec::new(10, 3));
-        let strict = HttpByteSource::new(Secret::new(url.clone()), HttpClientOptions::default()).unwrap();
+        let strict =
+            HttpByteSource::new(Secret::new(url.clone()), HttpClientOptions::default()).unwrap();
         assert!(matches!(strict.open(0).await, Err(SourceError::Blocked(_))));
         let https_local = url.replace("http://", "https://");
-        let strict = HttpByteSource::new(Secret::new(https_local), HttpClientOptions::default()).unwrap();
+        let strict =
+            HttpByteSource::new(Secret::new(https_local), HttpClientOptions::default()).unwrap();
         assert!(matches!(strict.open(0).await, Err(SourceError::Blocked(_))));
     }
 
@@ -181,7 +227,10 @@ mod tests {
 
     #[test]
     fn content_range_parsing() {
-        assert_eq!(parse_content_range("bytes 10-19/100"), Some((10, 19, Some(100))));
+        assert_eq!(
+            parse_content_range("bytes 10-19/100"),
+            Some((10, 19, Some(100)))
+        );
         assert_eq!(parse_content_range("bytes 0-0/*"), Some((0, 0, None)));
         assert_eq!(parse_content_range("items 1-2/3"), None);
     }

@@ -1,0 +1,118 @@
+# Arquitectura
+
+## Visión general
+
+```
+┌──────────────── Worker (escritorio / CLI / Docker) ────────────────┐
+│  credenciales (llavero del SO)   límites · descansos · cuotas      │
+│                                                                    │
+│  AllDebrid API ──▶ ByteSource (HTTP streaming, Range si existe)    │
+│                       │                                            │
+│                       ▼   buffers acotados (presupuesto, 64 MB)    │
+│                 Motor de transferencia                             │
+│        lector ─▶ cola ─▶ N publicadores (yEnc + POST/STAT)         │
+│          │ SHA-256/CRC32         │                                 │
+│          └─▶ checkpoints SQLite ◀┘ (sólo metadatos)                │
+│                       │                                            │
+│                       ▼                                            │
+│                NZB + manifiesto privado                            │
+└───────────────┬────────────────────────────────────────────────────┘
+                │ HTTPS, modelo pull (el worker pregunta)
+                ▼
+┌────────────── Coordinador (Axum + SQLite WAL, autohospedado) ──────┐
+│ cola · leases · catálogo · NZB · indexadores · estadísticas · panel │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+El contenido de los archivos **nunca** pasa por el coordinador ni se escribe
+en disco: fluye de AllDebrid al proveedor Usenet a través de la RAM del
+worker.
+
+## Crates
+
+| Crate | Responsabilidad |
+|---|---|
+| `core` | `Secret` y redacción de logs, unidades (KB/s, MB/s, Mbps), IDs aleatorios CSPRNG, SHA-256 reanudable, configuración TLS común |
+| `yenc` | codificación/decodificación yEnc 1.3 multiparte, CRC32 |
+| `nzb` | modelo NZB 1.1, escritor, parser endurecido |
+| `nntp` | cliente NNTP asíncrono (TLS obligatorio salvo loopback), artículos con protección contra inyección de cabeceras |
+| `providers` | traits `SourceProvider` / `ByteSource`, `HttpByteSource`, protección SSRF |
+| `provider-alldebrid` | cliente API v4, normalización de enlaces, magnets, enlaces diferidos |
+| `transfer` | motor de streaming, checkpoints, limitadores, pausa/cancelación, nombres aleatorios, verificación y restauración |
+| `testkit` | mocks: NNTP, origen HTTP sintético, API AllDebrid |
+| `cli` | binario `reborn` |
+| *(fases siguientes)* `protocol`, `worker`, `coordinator`, `indexers`, `apps/desktop`, `apps/admin` |
+
+Extensiones futuras (Real-Debrid, Premiumize, WebDAV, HTTP directo, archivos
+locales) implementan `SourceProvider`/`ByteSource`; el motor no cambia. PAR2
+se añadiría como una etapa adicional que consume los mismos segmentos.
+
+## Motor de transferencia
+
+1. **Lector**: abre el origen en el offset de reanudación, lee exactamente
+   `segment_size` bytes por segmento (700 KiB por defecto), actualiza SHA-256 y
+   CRC32 del archivo, calcula el CRC32 del segmento y **persiste el Message-ID
+   planificado antes de publicar**. Antes de leer cada segmento adquiere del
+   semáforo de memoria su coste (bytes crudos + peor caso codificado). Si el
+   presupuesto está agotado, el lector se bloquea y deja de leer del socket:
+   *backpressure* hasta el servidor de origen.
+2. **Publicadores** (N = conexiones NNTP): codifican yEnc, aplican el limitador
+   global de subida y publican. Ante un resultado ambiguo (conexión perdida tras
+   enviar el artículo) reconectan y hacen `STAT` del Message-ID antes de
+   re-publicar.
+3. **Colector**: recibe confirmaciones fuera de orden y avanza el
+   «prefijo contiguo confirmado» `k`, guardando junto a él el estado SHA-256 y
+   CRC32 que cubre exactamente los bytes `0..k`.
+4. **Finalización**: sólo si los `total` segmentos están confirmados se marca
+   el archivo como completo y se genera el NZB.
+
+Memoria: medida en `tests/memory.rs` (ver docs/testing.md). El heap vivo está
+acotado por el presupuesto; sólo crecen metadatos proporcionales al número de
+segmentos (entrada de NZB ≈ 100 B por segmento ≈ 0,15 MB por GB).
+
+### Reanudación
+
+| Situación | Estrategia |
+|---|---|
+| Origen con Range | reabre en el segmento `k-1`, compara su CRC32 con el publicado (detecta cambios), restaura SHA-256/CRC32 en la frontera `k` y continúa |
+| Origen sin Range | vuelve a leer desde 0 y **no re-publica**: verifica el CRC32 de cada segmento ya confirmado y recalcula los hashes |
+| Segmentos posteriores ya confirmados (fuera de orden) | verificación de CRC32 y se omiten |
+| Segmentos `planned` (resultado desconocido) | `STAT` del Message-ID guardado; si existe se confirma, si no se publica con **el mismo** Message-ID |
+| El contenido cambió (tamaño, ETag, Last-Modified o CRC32 distinto) | error `SourceChanged`; recuperación controlada con `reset_file`: los IDs antiguos pasan a `orphan_segments` y el archivo se rehace con IDs nuevos |
+| URL de descarga caducada | se pide una nueva a AllDebrid (`link/unlock`) y se reanuda |
+
+### Garantías de publicación (y sus límites)
+
+NNTP no ofrece transacciones con el coordinador ni con el checkpoint local, por
+lo que **no se garantiza exactly-once**. Lo que sí se garantiza:
+
+- *Como mucho un artículo por Message-ID*: el ID se persiste antes del POST y
+  se reutiliza en cada reintento; los servidores rechazan IDs duplicados (y el
+  motor trata ese rechazo como confirmación).
+- Un artículo publicado cuya confirmación se perdió (desconexión tras el `240`
+  o caída antes de persistir) se reconcilia con `STAT` al reanudar.
+
+Casos residuales en los que puede haber duplicados o huérfanos (documentados
+también en docs/security.md):
+
+1. El servidor acepta el artículo pero `STAT` todavía no lo ve (propagación
+   interna del proveedor) y el reintento llega a otro servidor del clúster que
+   no detecta el duplicado.
+2. `reset_file` tras un cambio del origen: los artículos antiguos quedan en
+   Usenet como huérfanos (registrados en `orphan_segments`).
+3. Dos workers con el mismo trabajo si un lease expira mientras el primero
+   sigue publicando: el coordinador lo minimiza (fencing por token; el worker
+   deja de publicar al perder el lease), pero el primer worker puede completar
+   un POST en curso.
+
+## Nombres aleatorios
+
+- `NamingMode::Random`: el nombre publicado (yEnc `name=`, subject, NZB) es un
+  identificador de 128 bits (base32). Se genera una vez por archivo y se
+  persiste en el checkpoint antes del primer segmento ⇒ estable en reintentos
+  y reanudaciones.
+- La correspondencia con el nombre original sólo está en el checkpoint local y
+  en el **manifiesto privado** (`*.manifest.json`, ignorado por git).
+- Los clientes NZB estándar descargan el archivo con el nombre aleatorio;
+  `reborn nzb restore` lo renombra tras verificar el SHA-256.
+- El contenido no se modifica ni se cifra.

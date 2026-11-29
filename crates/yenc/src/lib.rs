@@ -81,7 +81,11 @@ pub fn encode_part(data: &[u8], h: &PartHeader<'_>, out: &mut Vec<u8>) -> Result
     if h.part == 0 || h.total == 0 || h.part > h.total {
         return Err(YencError::MalformedHeader("part/total"));
     }
-    let line_len = if h.line_len == 0 { DEFAULT_LINE_LEN } else { h.line_len };
+    let line_len = if h.line_len == 0 {
+        DEFAULT_LINE_LEN
+    } else {
+        h.line_len
+    };
     let crc = crc32fast::hash(data);
     out.reserve(encoded_len_bound(data.len(), line_len));
 
@@ -102,7 +106,13 @@ pub fn encode_part(data: &[u8], h: &PartHeader<'_>, out: &mut Vec<u8>) -> Result
     encode_data(data, line_len, out);
 
     hdr.clear();
-    let _ = write!(hdr, "=yend size={} part={} pcrc32={:08x}", data.len(), h.part, crc);
+    let _ = write!(
+        hdr,
+        "=yend size={} part={} pcrc32={:08x}",
+        data.len(),
+        h.part,
+        crc
+    );
     if let Some(fc) = h.file_crc32 {
         let _ = write!(hdr, " crc32={fc:08x}");
     }
@@ -168,7 +178,12 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
             if key == "name" {
                 return Some(rest.trim_end_matches(['\r', '\n']));
             }
-            return Some(rest.split(' ').next().unwrap_or("").trim_end_matches(['\r', '\n']));
+            return Some(
+                rest.split(' ')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(['\r', '\n']),
+            );
         }
         search = rest;
     }
@@ -187,7 +202,9 @@ fn hex32(line: &str, key: &str) -> Option<u32> {
 /// (a leading `..` is nevertheless tolerated and treated as `.`).
 /// Verifies the part CRC32 and size when present.
 pub fn decode_part(body: &[u8]) -> Result<DecodedPart, YencError> {
-    let mut lines = body.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let mut lines = body
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
 
     let begin = loop {
         match lines.next() {
@@ -196,7 +213,9 @@ pub fn decode_part(body: &[u8]) -> Result<DecodedPart, YencError> {
             None => return Err(YencError::MissingBegin),
         }
     };
-    let name = field(&begin, "name").ok_or(YencError::MalformedHeader("name"))?.to_string();
+    let name = field(&begin, "name")
+        .ok_or(YencError::MalformedHeader("name"))?
+        .to_string();
     let file_size: u64 = num(&begin, "size").ok_or(YencError::MalformedHeader("size"))?;
     let part: Option<u32> = num(&begin, "part");
     let total: Option<u32> = num(&begin, "total");
@@ -210,7 +229,9 @@ pub fn decode_part(body: &[u8]) -> Result<DecodedPart, YencError> {
         }
         let l = String::from_utf8_lossy(l);
         let b: u64 = num(&l, "begin").ok_or(YencError::MalformedHeader("begin"))?;
-        offset = b.checked_sub(1).ok_or(YencError::MalformedHeader("begin"))?;
+        offset = b
+            .checked_sub(1)
+            .ok_or(YencError::MalformedHeader("begin"))?;
     }
 
     let end_line = loop {
@@ -234,21 +255,40 @@ pub fn decode_part(body: &[u8]) -> Result<DecodedPart, YencError> {
     };
 
     let declared: Option<u64> = num(&end_line, "size");
-    if let Some(d) = declared {
-        if d != data.len() as u64 {
-            return Err(YencError::SizeMismatch { decoded: data.len() as u64, declared: d });
-        }
+    if let Some(d) = declared
+        && d != data.len() as u64
+    {
+        return Err(YencError::SizeMismatch {
+            decoded: data.len() as u64,
+            declared: d,
+        });
     }
     let pcrc32 = hex32(&end_line, "pcrc32");
     let file_crc32 = hex32(&end_line, "crc32");
     let actual = crc32fast::hash(&data);
-    let expected = if part.is_some() { pcrc32 } else { pcrc32.or(file_crc32) };
-    if let Some(e) = expected {
-        if e != actual {
-            return Err(YencError::CrcMismatch { expected: e, actual });
-        }
+    let expected = if part.is_some() {
+        pcrc32
+    } else {
+        pcrc32.or(file_crc32)
+    };
+    if let Some(e) = expected
+        && e != actual
+    {
+        return Err(YencError::CrcMismatch {
+            expected: e,
+            actual,
+        });
     }
-    Ok(DecodedPart { name, part, total, file_size, offset, data, pcrc32, file_crc32 })
+    Ok(DecodedPart {
+        name,
+        part,
+        total,
+        file_size,
+        offset,
+        data,
+        pcrc32,
+        file_crc32,
+    })
 }
 
 #[cfg(test)]
@@ -336,14 +376,20 @@ mod tests {
         encode_part(&data, &hdr("x", 1000), &mut out).unwrap();
         let pos = out.iter().position(|&b| b == 43).unwrap(); // 1+42
         out[pos] = 44;
-        assert!(matches!(decode_part(&out), Err(YencError::CrcMismatch { .. })));
+        assert!(matches!(
+            decode_part(&out),
+            Err(YencError::CrcMismatch { .. })
+        ));
     }
 
     #[test]
     fn rejects_header_injection_in_name() {
         let mut out = Vec::new();
         for bad in ["a\r\n=yend", "", " lead", "tab\tname", "nul\0"] {
-            assert_eq!(encode_part(b"x", &hdr(bad, 1), &mut out), Err(YencError::InvalidName));
+            assert_eq!(
+                encode_part(b"x", &hdr(bad, 1), &mut out),
+                Err(YencError::InvalidName)
+            );
         }
     }
 

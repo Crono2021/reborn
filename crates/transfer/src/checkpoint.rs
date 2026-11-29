@@ -1,0 +1,541 @@
+//! Local checkpoint store (SQLite, WAL).
+//!
+//! Persists only metadata: file records, planned/confirmed segments with
+//! their Message-IDs, and the hash state at the last contiguous confirmed
+//! segment boundary. File content is never written to disk.
+//!
+//! Invariants:
+//! * A segment's Message-ID is written (status `planned`) **before** it is
+//!   posted, so after any crash we know which IDs may exist on the server.
+//! * `confirmed_contiguous = k` means segments `0..k` are confirmed and
+//!   `sha_state` / `crc_state` describe exactly the bytes of those segments.
+//! * Segments are never deleted; if the source changed, rows are moved to
+//!   `orphan_segments` (they may still exist on Usenet).
+
+use reborn_core::Sha256State;
+use reborn_providers::Validators;
+use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite_migration::{M, Migrations};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE files (
+    file_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    file_index INTEGER NOT NULL,
+    original_name TEXT NOT NULL,
+    original_path TEXT NOT NULL DEFAULT '[]',
+    publish_name TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    segment_size INTEGER NOT NULL,
+    total_segments INTEGER NOT NULL,
+    validators TEXT,
+    confirmed_contiguous INTEGER NOT NULL DEFAULT 0,
+    sha_state TEXT,
+    crc_state INTEGER,
+    sha256 TEXT,
+    status TEXT NOT NULL CHECK (status IN ('in_progress','complete','failed')),
+    resets INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX files_job ON files(job_id);
+CREATE TABLE segments (
+    file_id TEXT NOT NULL REFERENCES files(file_id),
+    idx INTEGER NOT NULL,
+    message_id TEXT NOT NULL UNIQUE,
+    offset INTEGER NOT NULL,
+    len INTEGER NOT NULL,
+    crc32 INTEGER NOT NULL,
+    article_bytes INTEGER,
+    status TEXT NOT NULL CHECK (status IN ('planned','confirmed')),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (file_id, idx)
+);
+CREATE TABLE orphan_segments (
+    file_id TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+"#];
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("migration error: {0}")]
+    Migration(#[from] rusqlite_migration::Error),
+    #[error("corrupt record: {0}")]
+    Corrupt(String),
+    #[error("conflicting record: {0}")]
+    Conflict(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRecord {
+    pub file_id: String,
+    pub job_id: String,
+    pub file_index: usize,
+    pub original_name: String,
+    pub original_path: Vec<String>,
+    pub publish_name: String,
+    pub size: u64,
+    pub segment_size: u64,
+    pub total_segments: u64,
+    pub validators: Option<Validators>,
+    pub confirmed_contiguous: u64,
+    pub sha_state: Option<Sha256State>,
+    pub crc_state: Option<u32>,
+    pub sha256: Option<String>,
+    pub status: FileStatus,
+    pub resets: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileStatus {
+    InProgress,
+    Complete,
+    Failed,
+}
+
+impl FileStatus {
+    fn parse(s: &str) -> Result<Self, StoreError> {
+        Ok(match s {
+            "in_progress" => FileStatus::InProgress,
+            "complete" => FileStatus::Complete,
+            "failed" => FileStatus::Failed,
+            o => return Err(StoreError::Corrupt(format!("status {o}"))),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentRecord {
+    pub idx: u64,
+    pub message_id: String,
+    pub offset: u64,
+    pub len: u64,
+    pub crc32: u32,
+    pub article_bytes: Option<u64>,
+    pub confirmed: bool,
+}
+
+/// Thread-safe handle. Methods are synchronous; async callers should use
+/// [`CheckpointStore::run`] to execute them off the async runtime threads.
+#[derive(Clone)]
+pub struct CheckpointStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+impl CheckpointStore {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: Connection) -> Result<Self, StoreError> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        let migrations = Migrations::new(MIGRATIONS.iter().map(|m| M::up(m)).collect());
+        migrations.to_latest(&mut conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Runs a store operation on the blocking thread pool.
+    pub async fn run<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&CheckpointStore) -> Result<R, StoreError> + Send + 'static,
+    ) -> Result<R, StoreError> {
+        let s = self.clone();
+        tokio::task::spawn_blocking(move || f(&s))
+            .await
+            .expect("checkpoint task panicked")
+    }
+
+    /// Inserts the record if absent and returns the stored one. An existing
+    /// record keeps its publish name (identifiers persist across retries).
+    pub fn get_or_create_file(&self, rec: &FileRecord) -> Result<FileRecord, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let t = now();
+        conn.execute(
+            "INSERT INTO files (file_id, job_id, file_index, original_name, original_path, publish_name, size,
+                segment_size, total_segments, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'in_progress', ?10, ?10)
+             ON CONFLICT(file_id) DO NOTHING",
+            params![
+                rec.file_id,
+                rec.job_id,
+                rec.file_index as i64,
+                rec.original_name,
+                serde_json::to_string(&rec.original_path).unwrap(),
+                rec.publish_name,
+                rec.size as i64,
+                rec.segment_size as i64,
+                rec.total_segments as i64,
+                t
+            ],
+        )?;
+        let stored = Self::load_file(&conn, &rec.file_id)?
+            .ok_or_else(|| StoreError::Corrupt("file vanished".into()))?;
+        if stored.size != rec.size || stored.segment_size != rec.segment_size {
+            return Err(StoreError::Conflict(format!(
+                "file {} already recorded with size {} / segment {}",
+                rec.file_id, stored.size, stored.segment_size
+            )));
+        }
+        Ok(stored)
+    }
+
+    pub fn file(&self, file_id: &str) -> Result<Option<FileRecord>, StoreError> {
+        Self::load_file(&self.conn.lock().unwrap(), file_id)
+    }
+
+    pub fn files_of_job(&self, job_id: &str) -> Result<Vec<FileRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut st =
+            conn.prepare("SELECT file_id FROM files WHERE job_id = ?1 ORDER BY file_index")?;
+        let ids: Vec<String> = st
+            .query_map([job_id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        ids.iter()
+            .filter_map(|id| Self::load_file(&conn, id).transpose())
+            .collect()
+    }
+
+    fn load_file(conn: &Connection, file_id: &str) -> Result<Option<FileRecord>, StoreError> {
+        let row = conn
+            .query_row(
+                "SELECT file_id, job_id, file_index, original_name, original_path, publish_name, size, segment_size,
+                        total_segments, validators, confirmed_contiguous, sha_state, crc_state, sha256, status, resets
+                 FROM files WHERE file_id = ?1",
+                [file_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, Option<i64>>(12)?,
+                        r.get::<_, Option<String>>(13)?,
+                        r.get::<_, String>(14)?,
+                        r.get::<_, i64>(15)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some(r) = row else { return Ok(None) };
+        let corrupt = |w: &str| StoreError::Corrupt(w.to_string());
+        Ok(Some(FileRecord {
+            file_id: r.0,
+            job_id: r.1,
+            file_index: r.2 as usize,
+            original_name: r.3,
+            original_path: serde_json::from_str(&r.4).map_err(|_| corrupt("original_path"))?,
+            publish_name: r.5,
+            size: r.6 as u64,
+            segment_size: r.7 as u64,
+            total_segments: r.8 as u64,
+            validators: r
+                .9
+                .map(|v| serde_json::from_str(&v))
+                .transpose()
+                .map_err(|_| corrupt("validators"))?,
+            confirmed_contiguous: r.10 as u64,
+            sha_state: r
+                .11
+                .map(|v| serde_json::from_str(&v))
+                .transpose()
+                .map_err(|_| corrupt("sha_state"))?,
+            crc_state: r.12.map(|c| c as u32),
+            sha256: r.13,
+            status: FileStatus::parse(&r.14)?,
+            resets: r.15 as u32,
+        }))
+    }
+
+    pub fn set_validators(&self, file_id: &str, v: &Validators) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE files SET validators = ?2, updated_at = ?3 WHERE file_id = ?1",
+            params![file_id, serde_json::to_string(v).unwrap(), now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn segment(&self, file_id: &str, idx: u64) -> Result<Option<SegmentRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT idx, message_id, offset, len, crc32, article_bytes, status FROM segments
+                 WHERE file_id = ?1 AND idx = ?2",
+                params![file_id, idx as i64],
+                seg_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn segments(&self, file_id: &str) -> Result<Vec<SegmentRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut st = conn.prepare(
+            "SELECT idx, message_id, offset, len, crc32, article_bytes, status FROM segments
+             WHERE file_id = ?1 ORDER BY idx",
+        )?;
+        Ok(st
+            .query_map([file_id], seg_from_row)?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// Records the Message-ID a segment will be posted under. Idempotent:
+    /// if the segment is already planned, the existing row is returned.
+    pub fn plan_segment(
+        &self,
+        file_id: &str,
+        seg: &SegmentRecord,
+    ) -> Result<SegmentRecord, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO segments (file_id, idx, message_id, offset, len, crc32, status, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'planned', ?7) ON CONFLICT(file_id, idx) DO NOTHING",
+            params![file_id, seg.idx as i64, seg.message_id, seg.offset as i64, seg.len as i64, seg.crc32 as i64, now()],
+        )?;
+        conn.query_row(
+            "SELECT idx, message_id, offset, len, crc32, article_bytes, status FROM segments
+             WHERE file_id = ?1 AND idx = ?2",
+            params![file_id, seg.idx as i64],
+            seg_from_row,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn confirm_segment(
+        &self,
+        file_id: &str,
+        idx: u64,
+        article_bytes: u64,
+    ) -> Result<(), StoreError> {
+        let n = self.conn.lock().unwrap().execute(
+            "UPDATE segments SET status = 'confirmed', article_bytes = ?3, updated_at = ?4
+             WHERE file_id = ?1 AND idx = ?2",
+            params![file_id, idx as i64, article_bytes as i64, now()],
+        )?;
+        if n != 1 {
+            return Err(StoreError::Corrupt(format!(
+                "confirming unknown segment {idx}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Records that segments `0..contiguous` are confirmed and stores the
+    /// hash states covering exactly those bytes.
+    pub fn advance_checkpoint(
+        &self,
+        file_id: &str,
+        contiguous: u64,
+        sha: &Sha256State,
+        crc: u32,
+    ) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE files SET confirmed_contiguous = ?2, sha_state = ?3, crc_state = ?4, updated_at = ?5
+             WHERE file_id = ?1 AND confirmed_contiguous <= ?2",
+            params![file_id, contiguous as i64, serde_json::to_string(sha).unwrap(), crc as i64, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn complete_file(&self, file_id: &str, sha256: &str) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let (total, confirmed): (i64, i64) = tx.query_row(
+            "SELECT total_segments, (SELECT COUNT(*) FROM segments WHERE file_id = ?1 AND status = 'confirmed')
+             FROM files WHERE file_id = ?1",
+            [file_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if total != confirmed {
+            return Err(StoreError::Conflict(format!(
+                "only {confirmed}/{total} segments confirmed"
+            )));
+        }
+        tx.execute(
+            "UPDATE files SET status = 'complete', sha256 = ?2, confirmed_contiguous = total_segments, updated_at = ?3
+             WHERE file_id = ?1",
+            params![file_id, sha256, now()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn fail_file(&self, file_id: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE files SET status = 'failed', updated_at = ?2 WHERE file_id = ?1",
+            params![file_id, now()],
+        )?;
+        Ok(())
+    }
+
+    /// The source changed (or cannot be resumed safely): keep the old
+    /// Message-IDs as orphans and start the file over with fresh IDs.
+    /// Returns the number of orphaned segments.
+    pub fn reset_file(&self, file_id: &str, reason: &str) -> Result<u64, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let t = now();
+        let n = tx.execute(
+            "INSERT INTO orphan_segments (file_id, idx, message_id, status, reason, created_at)
+             SELECT file_id, idx, message_id, status, ?2, ?3 FROM segments WHERE file_id = ?1",
+            params![file_id, reason, t],
+        )?;
+        tx.execute("DELETE FROM segments WHERE file_id = ?1", [file_id])?;
+        tx.execute(
+            "UPDATE files SET confirmed_contiguous = 0, sha_state = NULL, crc_state = NULL, sha256 = NULL,
+                validators = NULL, status = 'in_progress', resets = resets + 1, updated_at = ?2 WHERE file_id = ?1",
+            params![file_id, t],
+        )?;
+        tx.commit()?;
+        Ok(n as u64)
+    }
+
+    pub fn orphan_message_ids(&self, file_id: &str) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut st = conn.prepare("SELECT message_id FROM orphan_segments WHERE file_id = ?1")?;
+        Ok(st
+            .query_map([file_id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+}
+
+fn seg_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SegmentRecord> {
+    Ok(SegmentRecord {
+        idx: r.get::<_, i64>(0)? as u64,
+        message_id: r.get(1)?,
+        offset: r.get::<_, i64>(2)? as u64,
+        len: r.get::<_, i64>(3)? as u64,
+        crc32: r.get::<_, i64>(4)? as u32,
+        article_bytes: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+        confirmed: r.get::<_, String>(6)? == "confirmed",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec() -> FileRecord {
+        FileRecord {
+            file_id: "f1".into(),
+            job_id: "j1".into(),
+            file_index: 0,
+            original_name: "a.bin".into(),
+            original_path: vec![],
+            publish_name: "pub1".into(),
+            size: 2000,
+            segment_size: 1000,
+            total_segments: 2,
+            validators: None,
+            confirmed_contiguous: 0,
+            sha_state: None,
+            crc_state: None,
+            sha256: None,
+            status: FileStatus::InProgress,
+            resets: 0,
+        }
+    }
+
+    fn seg(idx: u64, id: &str) -> SegmentRecord {
+        SegmentRecord {
+            idx,
+            message_id: id.into(),
+            offset: idx * 1000,
+            len: 1000,
+            crc32: 7,
+            article_bytes: None,
+            confirmed: false,
+        }
+    }
+
+    #[test]
+    fn publish_name_and_message_ids_persist() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        let a = s.get_or_create_file(&rec()).unwrap();
+        let mut again = rec();
+        again.publish_name = "different".into();
+        let b = s.get_or_create_file(&again).unwrap();
+        assert_eq!(a.publish_name, "pub1");
+        assert_eq!(b.publish_name, "pub1", "publish name must survive retries");
+
+        let p = s.plan_segment("f1", &seg(0, "m0@x")).unwrap();
+        let p2 = s.plan_segment("f1", &seg(0, "other@x")).unwrap();
+        assert_eq!(p.message_id, "m0@x");
+        assert_eq!(p2.message_id, "m0@x", "message-id must survive retries");
+    }
+
+    #[test]
+    fn completion_requires_all_segments() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        s.get_or_create_file(&rec()).unwrap();
+        s.plan_segment("f1", &seg(0, "m0@x")).unwrap();
+        s.plan_segment("f1", &seg(1, "m1@x")).unwrap();
+        s.confirm_segment("f1", 0, 1100).unwrap();
+        assert!(s.complete_file("f1", "abc").is_err());
+        s.confirm_segment("f1", 1, 1100).unwrap();
+        s.complete_file("f1", "abc").unwrap();
+        assert_eq!(s.file("f1").unwrap().unwrap().status, FileStatus::Complete);
+    }
+
+    #[test]
+    fn reset_orphans_segments() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        s.get_or_create_file(&rec()).unwrap();
+        s.plan_segment("f1", &seg(0, "m0@x")).unwrap();
+        s.confirm_segment("f1", 0, 1).unwrap();
+        assert_eq!(s.reset_file("f1", "source changed").unwrap(), 1);
+        assert!(s.segments("f1").unwrap().is_empty());
+        assert_eq!(
+            s.orphan_message_ids("f1").unwrap(),
+            vec!["m0@x".to_string()]
+        );
+        assert_eq!(s.file("f1").unwrap().unwrap().resets, 1);
+    }
+
+    #[test]
+    fn persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cp.db");
+        {
+            let s = CheckpointStore::open(&p).unwrap();
+            s.get_or_create_file(&rec()).unwrap();
+            s.plan_segment("f1", &seg(0, "m0@x")).unwrap();
+            let sha = reborn_core::ResumableSha256::new().snapshot();
+            s.advance_checkpoint("f1", 1, &sha, 99).unwrap();
+        }
+        let s = CheckpointStore::open(&p).unwrap();
+        let f = s.file("f1").unwrap().unwrap();
+        assert_eq!(f.confirmed_contiguous, 1);
+        assert_eq!(f.crc_state, Some(99));
+        assert_eq!(s.segment("f1", 0).unwrap().unwrap().message_id, "m0@x");
+    }
+}

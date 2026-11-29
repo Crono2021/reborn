@@ -67,8 +67,18 @@ impl<'de> serde::Deserialize<'de> for Secret {
 
 /// Query-string / form keys whose values are always considered secret.
 const SECRET_KEYS: &[&str] = &[
-    "apikey", "api_key", "key", "token", "password", "pass", "secret", "auth", "access_token",
-    "lease_token", "sig", "signature",
+    "apikey",
+    "api_key",
+    "key",
+    "token",
+    "password",
+    "pass",
+    "secret",
+    "auth",
+    "access_token",
+    "lease_token",
+    "sig",
+    "signature",
 ];
 
 /// Removes secrets from free-form text before logging.
@@ -92,9 +102,13 @@ pub fn redact(text: &str) -> String {
         let mut search_from = 0;
         loop {
             let lower = out.to_ascii_lowercase();
-            let Some(rel) = lower[search_from..].find(marker) else { break };
+            let Some(rel) = lower[search_from..].find(marker) else {
+                break;
+            };
             let start = search_from + rel + marker.len();
-            let end = out[start..].find([' ', '\r', '\n']).map_or(out.len(), |e| start + e);
+            let end = out[start..]
+                .find([' ', '\r', '\n'])
+                .map_or(out.len(), |e| start + e);
             out.replace_range(start..end, PLACEHOLDER);
             search_from = start + PLACEHOLDER.len();
         }
@@ -105,7 +119,10 @@ pub fn redact(text: &str) -> String {
 fn redact_token(token: &str) -> String {
     if let Some(scheme_end) = token.find("://") {
         let scheme = &token[..scheme_end];
-        if scheme.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-') {
+        if scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-')
+        {
             return redact_url(token);
         }
     }
@@ -119,7 +136,11 @@ fn redact_url(raw: &str) -> String {
             let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
             let has_path = u.path() != "/" && !u.path().is_empty();
             let has_query = u.query().is_some();
-            let suffix = if has_path || has_query { "/[REDACTED]" } else { "" };
+            let suffix = if has_path || has_query {
+                "/[REDACTED]"
+            } else {
+                ""
+            };
             format!("{}://{host}{port}{suffix}", u.scheme())
         }
         Err(_) => "[REDACTED-URL]".to_string(),
@@ -134,7 +155,11 @@ fn redact_pairs(token: &str) -> String {
         }
         match part.split_once('=') {
             Some((k, _)) => {
-                let key = k.rsplit(['?', ';', ',']).next().unwrap_or(k).to_ascii_lowercase();
+                let key = k
+                    .rsplit(['?', ';', ','])
+                    .next()
+                    .unwrap_or(k)
+                    .to_ascii_lowercase();
                 let key = key.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
                 if SECRET_KEYS.contains(&key) {
                     out.push_str(k);

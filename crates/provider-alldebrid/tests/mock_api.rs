@@ -1,0 +1,316 @@
+use futures::StreamExt;
+use reborn_core::Secret;
+use reborn_provider_alldebrid::{AllDebridConfig, AllDebridProvider};
+use reborn_providers::net_guard::NetPolicy;
+use reborn_providers::{SourceError, SourceProvider};
+use reborn_testkit::alldebrid_mock::{AllDebridMock, MOCK_API_KEY, MockLink, MockMagnet};
+use reborn_testkit::http_origin::{FileSpec, HttpOrigin};
+use reborn_testkit::synthetic;
+use serde_json::json;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+fn provider(mock: &AllDebridMock, key: &str) -> AllDebridProvider {
+    let mut cfg = AllDebridConfig::new(Secret::new(key));
+    cfg.base_url = mock.base_url();
+    cfg.policy = NetPolicy::LOCAL_TESTING;
+    cfg.delayed_poll_interval = Duration::from_millis(20);
+    AllDebridProvider::new(cfg).unwrap()
+}
+
+async fn read_all(
+    p: &AllDebridProvider,
+    link: &reborn_providers::ResolvedLink,
+    i: usize,
+) -> Vec<u8> {
+    let src = p.open_file(link, i).await.unwrap();
+    let mut o = src.open(0).await.unwrap();
+    let mut v = vec![];
+    while let Some(c) = o.stream.next().await {
+        v.extend_from_slice(&c.unwrap());
+    }
+    v
+}
+
+#[tokio::test]
+async fn validates_api_key() {
+    let m = AllDebridMock::start().await;
+    let acc = provider(&m, MOCK_API_KEY).client().account().await.unwrap();
+    assert!(acc.is_premium);
+    assert_eq!(
+        acc.premium_until,
+        Some(1_999_999_999),
+        "string premiumUntil is accepted"
+    );
+    let e = provider(&m, "wrong-key")
+        .client()
+        .account()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, SourceError::Auth(_)) && e.is_account_problem(),
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn account_restrictions_stop_the_worker() {
+    let m = AllDebridMock::start().await;
+    *m.state.account_error.lock().unwrap() = Some("AUTH_BLOCKED".into());
+    let e = provider(&m, MOCK_API_KEY)
+        .client()
+        .account()
+        .await
+        .unwrap_err();
+    assert!(matches!(e, SourceError::AccountRestricted(_)) && e.is_account_problem());
+    *m.state.account_error.lock().unwrap() = Some("MUST_BE_PREMIUM".into());
+    assert!(
+        provider(&m, MOCK_API_KEY)
+            .client()
+            .account()
+            .await
+            .unwrap_err()
+            .is_account_problem()
+    );
+}
+
+#[tokio::test]
+async fn resolves_hoster_link_and_streams() {
+    let m = AllDebridMock::start().await;
+    let o = HttpOrigin::start().await;
+    let url = o.add("dl1", FileSpec::new(50_000, 5));
+    m.add_link(
+        "https://hoster.example/f/1",
+        MockLink {
+            filename: "Doc.pdf".into(),
+            size: 50_000,
+            download_urls: vec![url],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    let p = provider(&m, MOCK_API_KEY);
+    let r = p
+        .resolve("https://www.hoster.example/f/1?utm_source=x")
+        .await;
+    // infos is called with the original link; our mock only knows the canonical one
+    assert!(r.is_err());
+    let r = p.resolve("https://hoster.example/f/1").await.unwrap();
+    assert_eq!(r.files.len(), 1);
+    assert_eq!(r.files[0].name, "Doc.pdf");
+    assert_eq!(r.files[0].size, Some(50_000));
+    assert_eq!(r.normalized_link, "https://hoster.example/f/1");
+    assert_eq!(r.source_id, None);
+    assert_eq!(read_all(&p, &r, 0).await, synthetic::bytes(5, 0, 50_000));
+}
+
+#[tokio::test]
+async fn delayed_links_are_polled() {
+    let m = AllDebridMock::start().await;
+    let o = HttpOrigin::start().await;
+    let url = o.add("dl2", FileSpec::new(1000, 6));
+    m.add_link(
+        "https://h.example/d",
+        MockLink {
+            filename: "a".into(),
+            size: 1000,
+            download_urls: vec![url],
+            delayed_polls: 3,
+            error: None,
+        },
+    );
+    let p = provider(&m, MOCK_API_KEY);
+    let r = p.resolve("https://h.example/d").await.unwrap();
+    assert_eq!(read_all(&p, &r, 0).await, synthetic::bytes(6, 0, 1000));
+}
+
+#[tokio::test]
+async fn expired_download_url_is_refreshed() {
+    let m = AllDebridMock::start().await;
+    let o = HttpOrigin::start().await;
+    let good = o.add("dl3", FileSpec::new(2000, 7));
+    let expired = o.url("expired-token"); // 404 → Expired
+    m.add_link(
+        "https://h.example/e",
+        MockLink {
+            filename: "e".into(),
+            size: 2000,
+            download_urls: vec![expired, good],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    let p = provider(&m, MOCK_API_KEY);
+    let r = p.resolve("https://h.example/e").await.unwrap();
+    assert_eq!(read_all(&p, &r, 0).await, synthetic::bytes(7, 0, 2000));
+    assert_eq!(m.unlock_count("https://h.example/e"), 2);
+}
+
+#[tokio::test]
+async fn redirectors_expand_to_multiple_files() {
+    let m = AllDebridMock::start().await;
+    m.add_link(
+        "https://h.example/p1",
+        MockLink {
+            filename: "set.part1.rar".into(),
+            size: 10,
+            download_urls: vec![],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    m.add_link(
+        "https://h.example/p2",
+        MockLink {
+            filename: "set.part2.rar".into(),
+            size: 20,
+            download_urls: vec![],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    m.add_redirector(
+        "https://folder.example/x",
+        vec!["https://h.example/p1".into(), "https://h.example/p2".into()],
+    );
+    let r = provider(&m, MOCK_API_KEY)
+        .resolve("https://folder.example/x")
+        .await
+        .unwrap();
+    let names: Vec<_> = r.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, vec!["set.part1.rar", "set.part2.rar"]);
+}
+
+#[tokio::test]
+async fn link_errors_are_mapped() {
+    let m = AllDebridMock::start().await;
+    m.add_link(
+        "https://h.example/down",
+        MockLink {
+            filename: "x".into(),
+            size: 1,
+            download_urls: vec![],
+            delayed_polls: 0,
+            error: Some("LINK_DOWN".into()),
+        },
+    );
+    let p = provider(&m, MOCK_API_KEY);
+    assert!(matches!(
+        p.resolve("https://h.example/down").await,
+        Err(SourceError::Unavailable(_))
+    ));
+    assert!(matches!(
+        p.resolve("https://unknown.example/z").await,
+        Err(SourceError::Unsupported(_))
+    ));
+    assert!(matches!(
+        p.resolve("not a link").await,
+        Err(SourceError::Unsupported(_))
+    ));
+}
+
+#[tokio::test]
+async fn magnet_with_folders() {
+    let m = AllDebridMock::start().await;
+    let o = HttpOrigin::start().await;
+    let u1 = o.add("m1", FileSpec::new(300, 1));
+    m.add_link(
+        "https://ad.example/l/a",
+        MockLink {
+            filename: "a.mkv".into(),
+            size: 300,
+            download_urls: vec![u1],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    let hash = "c12fe1c06bba254a9dc9f519b335aa7c1367a88a";
+    m.add_magnet(MockMagnet {
+        id: 42,
+        hash: hash.into(),
+        name: "Pack".into(),
+        size: 400,
+        status_code: 4,
+        files: json!([
+            {"n": "Pack", "e": [
+                {"n": "a.mkv", "s": 300, "l": "https://ad.example/l/a"},
+                {"n": "Subs", "e": [{"n": "a.srt", "s": 100, "l": "https://ad.example/l/b"}]}
+            ]}
+        ]),
+    });
+    let p = provider(&m, MOCK_API_KEY);
+    let r = p
+        .resolve(&format!(
+            "magnet:?xt=urn:btih:{}&dn=Pack",
+            hash.to_uppercase()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.source_id.as_deref(), Some(&*format!("btih:{hash}")));
+    assert_eq!(r.files.len(), 2);
+    assert_eq!(r.files[0].path, vec!["Pack".to_string()]);
+    assert_eq!(
+        r.files[1].path,
+        vec!["Pack".to_string(), "Subs".to_string()]
+    );
+    assert_eq!(r.files[1].size, Some(100));
+    assert_eq!(read_all(&p, &r, 0).await, synthetic::bytes(1, 0, 300));
+}
+
+#[tokio::test]
+async fn magnet_not_ready_is_temporary() {
+    let m = AllDebridMock::start().await;
+    m.add_magnet(MockMagnet {
+        id: 7,
+        hash: "aa".repeat(20),
+        name: "x".into(),
+        size: 1,
+        status_code: 1,
+        files: json!([]),
+    });
+    let e = provider(&m, MOCK_API_KEY)
+        .resolve(&"aa".repeat(20))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, SourceError::Temporary(_)) && e.is_transient(),
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_and_invalid_responses() {
+    let m = AllDebridMock::start().await;
+    let p = provider(&m, MOCK_API_KEY);
+    m.state.force_429.store(1, Ordering::SeqCst);
+    let e = p.client().account().await.unwrap_err();
+    assert!(
+        matches!(
+            e,
+            SourceError::RateLimited {
+                retry_after_secs: Some(1)
+            }
+        ),
+        "{e:?}"
+    );
+    m.state.invalid_json_next.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        p.client().account().await,
+        Err(SourceError::Unexpected(_))
+    ));
+    assert!(p.client().account().await.is_ok());
+}
+
+#[tokio::test]
+async fn api_key_never_in_url_and_strict_policy_blocks_mock() {
+    // With the production policy, a plain-HTTP local API endpoint is refused.
+    let m = AllDebridMock::start().await;
+    let mut cfg = AllDebridConfig::new(Secret::new(MOCK_API_KEY));
+    cfg.base_url = m.base_url();
+    assert!(matches!(
+        AllDebridProvider::new(cfg),
+        Err(SourceError::Blocked(_))
+    ));
+    let dbg = format!("{:?}", AllDebridConfig::new(Secret::new("supersecret")));
+    assert!(!dbg.contains("supersecret"));
+}

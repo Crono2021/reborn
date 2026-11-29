@@ -71,11 +71,17 @@ pub enum SourceError {
 
 impl SourceError {
     pub fn is_transient(&self) -> bool {
-        matches!(self, SourceError::RateLimited { .. } | SourceError::Temporary(_) | SourceError::Network(_))
+        matches!(
+            self,
+            SourceError::RateLimited { .. } | SourceError::Temporary(_) | SourceError::Network(_)
+        )
     }
     /// The worker must stop and tell the user.
     pub fn is_account_problem(&self) -> bool {
-        matches!(self, SourceError::Auth(_) | SourceError::AccountRestricted(_))
+        matches!(
+            self,
+            SourceError::Auth(_) | SourceError::AccountRestricted(_)
+        )
     }
 }
 
@@ -98,7 +104,9 @@ impl Validators {
                 _ => true,
             }
         }
-        same(&self.size, &other.size) && same(&self.etag, &other.etag) && same(&self.last_modified, &other.last_modified)
+        same(&self.size, &other.size)
+            && same(&self.etag, &other.etag)
+            && same(&self.last_modified, &other.last_modified)
     }
 }
 
@@ -129,5 +137,9 @@ pub trait SourceProvider: Send + Sync {
     /// Returns a streamable source for one file of a resolved link. Download
     /// URLs may be short-lived, so this is called right before transferring
     /// (and again after expiry).
-    async fn open_file(&self, link: &ResolvedLink, file_index: usize) -> Result<Box<dyn ByteSource>, SourceError>;
+    async fn open_file(
+        &self,
+        link: &ResolvedLink,
+        file_index: usize,
+    ) -> Result<Box<dyn ByteSource>, SourceError>;
 }

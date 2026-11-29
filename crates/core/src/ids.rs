@@ -14,7 +14,9 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
 /// Used for obfuscated file names: only `[a-z2-7]`, safe in yEnc headers,
 /// NZB subjects and every filesystem.
 pub fn random_name_id() -> String {
-    BASE32_NOPAD.encode(&random_bytes::<16>()).to_ascii_lowercase()
+    BASE32_NOPAD
+        .encode(&random_bytes::<16>())
+        .to_ascii_lowercase()
 }
 
 /// 256-bit random token, lowercase hex (64 chars). Used for worker tokens,
@@ -30,7 +32,13 @@ pub fn random_token() -> String {
 /// (validated here) so it cannot inject header syntax.
 pub fn new_message_id(domain: &str) -> Result<String, InvalidDomain> {
     validate_domain(domain)?;
-    Ok(format!("{}@{}", BASE32_NOPAD.encode(&random_bytes::<16>()).to_ascii_lowercase(), domain))
+    Ok(format!(
+        "{}@{}",
+        BASE32_NOPAD
+            .encode(&random_bytes::<16>())
+            .to_ascii_lowercase(),
+        domain
+    ))
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -60,7 +68,10 @@ mod tests {
         for _ in 0..10_000 {
             let id = random_name_id();
             assert_eq!(id.len(), 26);
-            assert!(id.chars().all(|c| c.is_ascii_lowercase() || ('2'..='7').contains(&c)));
+            assert!(
+                id.chars()
+                    .all(|c| c.is_ascii_lowercase() || ('2'..='7').contains(&c))
+            );
             assert!(seen.insert(id));
         }
         assert_eq!(random_token().len(), 64);

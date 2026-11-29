@@ -1,0 +1,21 @@
+//! Streaming transfer engine.
+//!
+//! Flow: `ByteSource` (HTTP stream) → bounded RAM buffers → segments →
+//! yEnc → NNTP POST → NZB. Only metadata (checkpoints, Message-IDs, hash
+//! states, NZB) is persisted; file content never touches the disk.
+
+pub mod checkpoint;
+pub mod control;
+pub mod engine;
+pub mod job;
+pub mod limiter;
+pub mod naming;
+pub mod restore;
+pub mod verify;
+
+pub use checkpoint::CheckpointStore;
+pub use control::{Progress, ProgressSnapshot, TransferControl};
+pub use engine::{Engine, EngineConfig, FileInput, FileOutcome, TransferError};
+pub use job::{JobOutcome, transfer_job};
+pub use limiter::{Limits, RateLimiter};
+pub use naming::NamingMode;

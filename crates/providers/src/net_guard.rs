@@ -23,9 +23,15 @@ pub struct NetPolicy {
 
 impl NetPolicy {
     /// Production default: HTTPS only, public addresses only.
-    pub const STRICT: NetPolicy = NetPolicy { allow_http: false, allow_private: false };
+    pub const STRICT: NetPolicy = NetPolicy {
+        allow_http: false,
+        allow_private: false,
+    };
     /// For tests against local mock servers.
-    pub const LOCAL_TESTING: NetPolicy = NetPolicy { allow_http: true, allow_private: true };
+    pub const LOCAL_TESTING: NetPolicy = NetPolicy {
+        allow_http: true,
+        allow_private: true,
+    };
 }
 
 /// True for addresses that are safe to contact from a user's machine.
@@ -93,8 +99,12 @@ pub fn check_url(url: &Url, policy: NetPolicy) -> Result<(), GuardError> {
     if !policy.allow_private {
         match host {
             url::Host::Ipv4(ip) if !is_public_v4(ip) => return Err(GuardError::PrivateAddress),
-            url::Host::Ipv6(ip) if !is_public_ip(IpAddr::V6(ip)) => return Err(GuardError::PrivateAddress),
-            url::Host::Domain(d) if d.eq_ignore_ascii_case("localhost") || d.ends_with(".localhost") => {
+            url::Host::Ipv6(ip) if !is_public_ip(IpAddr::V6(ip)) => {
+                return Err(GuardError::PrivateAddress);
+            }
+            url::Host::Domain(d)
+                if d.eq_ignore_ascii_case("localhost") || d.ends_with(".localhost") =>
+            {
                 return Err(GuardError::PrivateAddress);
             }
             _ => {}
@@ -115,11 +125,15 @@ impl reqwest::dns::Resolve for GuardedResolver {
         let policy = self.policy;
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let allowed: Vec<SocketAddr> =
-                addrs.into_iter().filter(|a| policy.allow_private || is_public_ip(a.ip())).collect();
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let allowed: Vec<SocketAddr> = addrs
+                .into_iter()
+                .filter(|a| policy.allow_private || is_public_ip(a.ip()))
+                .collect();
             if allowed.is_empty() {
-                return Err(Box::new(GuardError::PrivateAddress) as Box<dyn std::error::Error + Send + Sync>);
+                return Err(Box::new(GuardError::PrivateAddress)
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
         })
@@ -133,7 +147,10 @@ pub fn redirect_policy(policy: NetPolicy) -> reqwest::redirect::Policy {
         if attempt.previous().len() >= 5 {
             return attempt.error("too many redirects");
         }
-        let downgrade = attempt.previous().last().is_some_and(|p| p.scheme() == "https")
+        let downgrade = attempt
+            .previous()
+            .last()
+            .is_some_and(|p| p.scheme() == "https")
             && attempt.url().scheme() == "http";
         if downgrade {
             return attempt.error(GuardError::Downgrade);
@@ -146,7 +163,10 @@ pub fn redirect_policy(policy: NetPolicy) -> reqwest::redirect::Policy {
 }
 
 /// A reqwest client with TLS validation, guarded DNS and redirects.
-pub fn guarded_client(policy: NetPolicy, user_agent: &str) -> Result<reqwest::Client, reqwest::Error> {
+pub fn guarded_client(
+    policy: NetPolicy,
+    user_agent: &str,
+) -> Result<reqwest::Client, reqwest::Error> {
     reborn_core::tls::install_default_provider();
     let tls = reborn_core::tls::client_config(None).expect("TLS config");
     reqwest::Client::builder()
@@ -168,13 +188,28 @@ mod tests {
     #[test]
     fn classifies_addresses() {
         for bad in [
-            "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "0.0.0.0", "100.64.0.1",
-            "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "::ffff:192.168.0.1", "64:ff9b::a00:1", "255.255.255.255",
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.0.1",
+            "64:ff9b::a00:1",
+            "255.255.255.255",
         ] {
             assert!(!is_public_ip(bad.parse().unwrap()), "{bad} must be blocked");
         }
         for good in ["1.1.1.1", "93.184.216.34", "2606:4700:4700::1111"] {
-            assert!(is_public_ip(good.parse().unwrap()), "{good} must be allowed");
+            assert!(
+                is_public_ip(good.parse().unwrap()),
+                "{good} must be allowed"
+            );
         }
     }
 
@@ -183,16 +218,43 @@ mod tests {
         let s = NetPolicy::STRICT;
         let u = |x: &str| Url::parse(x).unwrap();
         assert!(check_url(&u("https://example.com/a"), s).is_ok());
-        assert_eq!(check_url(&u("http://example.com/a"), s), Err(GuardError::Scheme("http".into())));
-        assert_eq!(check_url(&u("file:///etc/passwd"), s), Err(GuardError::Scheme("file".into())));
-        assert_eq!(check_url(&u("https://127.0.0.1/"), s), Err(GuardError::PrivateAddress));
-        assert_eq!(check_url(&u("https://[::1]/"), s), Err(GuardError::PrivateAddress));
-        assert_eq!(check_url(&u("https://localhost/"), s), Err(GuardError::PrivateAddress));
-        assert_eq!(check_url(&u("https://169.254.169.254/latest"), s), Err(GuardError::PrivateAddress));
-        assert_eq!(check_url(&u("https://user:pw@example.com/"), s), Err(GuardError::Credentials));
+        assert_eq!(
+            check_url(&u("http://example.com/a"), s),
+            Err(GuardError::Scheme("http".into()))
+        );
+        assert_eq!(
+            check_url(&u("file:///etc/passwd"), s),
+            Err(GuardError::Scheme("file".into()))
+        );
+        assert_eq!(
+            check_url(&u("https://127.0.0.1/"), s),
+            Err(GuardError::PrivateAddress)
+        );
+        assert_eq!(
+            check_url(&u("https://[::1]/"), s),
+            Err(GuardError::PrivateAddress)
+        );
+        assert_eq!(
+            check_url(&u("https://localhost/"), s),
+            Err(GuardError::PrivateAddress)
+        );
+        assert_eq!(
+            check_url(&u("https://169.254.169.254/latest"), s),
+            Err(GuardError::PrivateAddress)
+        );
+        assert_eq!(
+            check_url(&u("https://user:pw@example.com/"), s),
+            Err(GuardError::Credentials)
+        );
         // decimal / hex IP encodings are normalized by the URL parser
-        assert_eq!(check_url(&u("https://2130706433/"), s), Err(GuardError::PrivateAddress));
-        assert_eq!(check_url(&u("https://0x7f000001/"), s), Err(GuardError::PrivateAddress));
+        assert_eq!(
+            check_url(&u("https://2130706433/"), s),
+            Err(GuardError::PrivateAddress)
+        );
+        assert_eq!(
+            check_url(&u("https://0x7f000001/"), s),
+            Err(GuardError::PrivateAddress)
+        );
         assert!(check_url(&u("http://127.0.0.1:8080/"), NetPolicy::LOCAL_TESTING).is_ok());
     }
 }

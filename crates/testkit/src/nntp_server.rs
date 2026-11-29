@@ -102,22 +102,29 @@ impl Drop for MockNntp {
 
 impl MockNntp {
     pub async fn start(cfg: MockNntpConfig) -> MockNntp {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock nntp");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock nntp");
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(State::default());
         let (acceptor, ca_pem) = if cfg.tls {
             let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
             let pem = ck.cert.pem();
-            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-                ck.signing_key.serialize_der(),
-            ));
-            let server = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![ck.cert.der().clone()], key)
-                .unwrap();
-            (Some(tokio_rustls::TlsAcceptor::from(Arc::new(server))), Some(pem))
+            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()),
+            );
+            let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![ck.cert.der().clone()], key)
+            .unwrap();
+            (
+                Some(tokio_rustls::TlsAcceptor::from(Arc::new(server))),
+                Some(pem),
+            )
         } else {
             (None, None)
         };
@@ -125,14 +132,17 @@ impl MockNntp {
         let cfg = Arc::new(cfg);
         let task = tokio::spawn(async move {
             loop {
-                let Ok((sock, _)) = listener.accept().await else { break };
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
                 let st = Arc::clone(&st);
                 let cfg = Arc::clone(&cfg);
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
                     let active = st.connections_active.fetch_add(1, Ordering::SeqCst) + 1;
                     st.connections_total.fetch_add(1, Ordering::SeqCst);
-                    st.max_concurrent_connections.fetch_max(active, Ordering::SeqCst);
+                    st.max_concurrent_connections
+                        .fetch_max(active, Ordering::SeqCst);
                     match acceptor {
                         Some(acc) => {
                             if let Ok(tls) = acc.accept(sock).await {
@@ -147,7 +157,12 @@ impl MockNntp {
                 });
             }
         });
-        MockNntp { addr, state, ca_pem, task }
+        MockNntp {
+            addr,
+            state,
+            ca_pem,
+            task,
+        }
     }
 
     pub fn push_faults(&self, faults: impl IntoIterator<Item = Option<Fault>>) {
@@ -177,7 +192,8 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
         s.write_all(b"502 too many connections\r\n").await?;
         return s.flush().await;
     }
-    s.write_all(format!("{} mock server ready\r\n", cfg.greeting).as_bytes()).await?;
+    s.write_all(format!("{} mock server ready\r\n", cfg.greeting).as_bytes())
+        .await?;
     s.flush().await?;
     let mut authed = cfg.credentials.is_none();
     let mut pending_user: Option<String> = None;
@@ -228,7 +244,8 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                 s.write_all(b"340 send article\r\n").await?;
                 s.flush().await?;
                 let raw = read_dot_block(&mut s).await?;
-                st.bytes_received.fetch_add(raw.len() as u64, Ordering::Relaxed);
+                st.bytes_received
+                    .fetch_add(raw.len() as u64, Ordering::Relaxed);
                 st.posts_received.fetch_add(1, Ordering::SeqCst);
                 let fault = st.faults.lock().unwrap().pop_front().flatten();
                 match fault {
@@ -276,10 +293,17 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 fn msgid_arg(cmd: &str) -> String {
-    cmd.split_whitespace().nth(1).unwrap_or("").trim_start_matches('<').trim_end_matches('>').to_string()
+    cmd.split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .to_string()
 }
 
-async fn read_dot_block<S: AsyncRead + AsyncWrite + Unpin>(s: &mut BufStream<S>) -> std::io::Result<Vec<u8>> {
+async fn read_dot_block<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut BufStream<S>,
+) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut l = Vec::new();
     loop {
@@ -303,7 +327,12 @@ fn store(cfg: &MockNntpConfig, st: &State, raw: Vec<u8>) -> String {
     let Some(id) = headers
         .lines()
         .find_map(|h| h.strip_prefix("Message-ID: "))
-        .map(|v| v.trim().trim_start_matches('<').trim_end_matches('>').to_string())
+        .map(|v| {
+            v.trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_string()
+        })
     else {
         return "441 missing Message-ID".into();
     };
@@ -314,7 +343,11 @@ fn store(cfg: &MockNntpConfig, st: &State, raw: Vec<u8>) -> String {
     }
     let decoded = reborn_yenc::decode_part(&body);
     let (crc, off, len) = match &decoded {
-        Ok(d) => (Some(crc32fast::hash(&d.data)), Some(d.offset), Some(d.data.len() as u64)),
+        Ok(d) => (
+            Some(crc32fast::hash(&d.data)),
+            Some(d.offset),
+            Some(d.data.len() as u64),
+        ),
         Err(_) => (None, None, None),
     };
     if cfg.store == StoreMode::VerifyOnly && decoded.is_err() {
@@ -328,7 +361,11 @@ fn store(cfg: &MockNntpConfig, st: &State, raw: Vec<u8>) -> String {
     arts.insert(
         id,
         StoredArticle {
-            headers,
+            headers: if cfg.store == StoreMode::Full {
+                headers
+            } else {
+                String::new()
+            },
             body: (cfg.store == StoreMode::Full).then_some(body),
             part_crc32: crc,
             part_offset: off,

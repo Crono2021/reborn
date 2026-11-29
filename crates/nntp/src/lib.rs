@@ -86,7 +86,9 @@ impl NntpConfig {
     fn is_loopback(&self) -> bool {
         let h = self.host.trim_start_matches('[').trim_end_matches(']');
         h.eq_ignore_ascii_case("localhost")
-            || h.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+            || h.parse::<std::net::IpAddr>()
+                .map(|ip| ip.is_loopback())
+                .unwrap_or(false)
     }
 }
 
@@ -125,7 +127,10 @@ impl NntpError {
     pub fn is_transient(&self) -> bool {
         matches!(
             self,
-            NntpError::Io(_) | NntpError::Timeout | NntpError::ServiceUnavailable { code: 400, .. } | NntpError::AmbiguousPost
+            NntpError::Io(_)
+                | NntpError::Timeout
+                | NntpError::ServiceUnavailable { code: 400, .. }
+                | NntpError::AmbiguousPost
         ) || matches!(self, NntpError::PostRejected { code: 441, msg } if is_rate_limit_msg(msg))
     }
 
@@ -133,7 +138,9 @@ impl NntpError {
     pub fn is_account_problem(&self) -> bool {
         matches!(
             self,
-            NntpError::AuthFailed { .. } | NntpError::PostingNotPermitted | NntpError::ServiceUnavailable { code: 502, .. }
+            NntpError::AuthFailed { .. }
+                | NntpError::PostingNotPermitted
+                | NntpError::ServiceUnavailable { code: 502, .. }
         )
     }
 }
@@ -141,7 +148,16 @@ impl NntpError {
 /// Some providers signal throttling via 441/400 with a textual reason.
 fn is_rate_limit_msg(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
-    ["too many", "rate", "limit", "slow down", "try again", "busy"].iter().any(|k| m.contains(k))
+    [
+        "too many",
+        "rate",
+        "limit",
+        "slow down",
+        "try again",
+        "busy",
+    ]
+    .iter()
+    .any(|k| m.contains(k))
 }
 
 /// Server greeting / capabilities summary.
@@ -161,7 +177,11 @@ impl ServerInfo {
         if self.capabilities.is_empty() {
             None
         } else {
-            Some(self.capabilities.iter().any(|c| c.eq_ignore_ascii_case("POST")))
+            Some(
+                self.capabilities
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case("POST")),
+            )
         }
     }
 }
@@ -193,15 +213,22 @@ impl NntpConnection {
             return Err(NntpError::Config("invalid host".into()));
         }
         let connect_timeout = Duration::from_secs(cfg.connect_timeout_secs.max(1));
-        let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect((cfg.host.as_str(), cfg.port)))
-            .await
-            .map_err(|_| NntpError::Timeout)??;
+        let tcp = tokio::time::timeout(
+            connect_timeout,
+            TcpStream::connect((cfg.host.as_str(), cfg.port)),
+        )
+        .await
+        .map_err(|_| NntpError::Timeout)??;
         tcp.set_nodelay(true)?;
         let io: Box<dyn Io> = if cfg.tls {
             let tls_cfg = reborn_core::tls::client_config(cfg.ca_pem.as_deref().map(str::as_bytes))
                 .map_err(|e| NntpError::Tls(e.to_string()))?;
             let connector = tokio_rustls::TlsConnector::from(Arc::clone(&tls_cfg));
-            let host = cfg.host.trim_start_matches('[').trim_end_matches(']').to_string();
+            let host = cfg
+                .host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
             let name = rustls::pki_types::ServerName::try_from(host)
                 .map_err(|e| NntpError::Config(format!("invalid TLS server name: {e}")))?;
             let tls = tokio::time::timeout(connect_timeout, connector.connect(name, tcp))
@@ -225,8 +252,18 @@ impl NntpConnection {
         match greet.code {
             200 => conn.info.greeting_allows_posting = true,
             201 => conn.info.greeting_allows_posting = false,
-            400 | 502 => return Err(NntpError::ServiceUnavailable { code: greet.code, msg: greet.text }),
-            c => return Err(NntpError::Unexpected { code: c, msg: greet.text }),
+            400 | 502 => {
+                return Err(NntpError::ServiceUnavailable {
+                    code: greet.code,
+                    msg: greet.text,
+                });
+            }
+            c => {
+                return Err(NntpError::Unexpected {
+                    code: c,
+                    msg: greet.text,
+                });
+            }
         }
         if let (Some(user), Some(pass)) = (&cfg.username, &cfg.password) {
             conn.authenticate(user, pass).await?;
@@ -237,20 +274,43 @@ impl NntpConnection {
 
     async fn authenticate(&mut self, user: &str, pass: &Secret) -> Result<(), NntpError> {
         validate_header_value(user).map_err(|_| NntpError::Config("invalid username".into()))?;
-        validate_header_value(pass.expose()).map_err(|_| NntpError::Config("invalid password characters".into()))?;
+        validate_header_value(pass.expose())
+            .map_err(|_| NntpError::Config("invalid password characters".into()))?;
         let r = self.command(&format!("AUTHINFO USER {user}")).await?;
         match r.code {
             281 => {}
             381 => {
-                let r = self.command(&format!("AUTHINFO PASS {}", pass.expose())).await?;
+                let r = self
+                    .command(&format!("AUTHINFO PASS {}", pass.expose()))
+                    .await?;
                 match r.code {
                     281 => {}
-                    481 | 482 | 502 => return Err(NntpError::AuthFailed { code: r.code, msg: r.text }),
-                    c => return Err(NntpError::Unexpected { code: c, msg: r.text }),
+                    481 | 482 | 502 => {
+                        return Err(NntpError::AuthFailed {
+                            code: r.code,
+                            msg: r.text,
+                        });
+                    }
+                    c => {
+                        return Err(NntpError::Unexpected {
+                            code: c,
+                            msg: r.text,
+                        });
+                    }
                 }
             }
-            481 | 482 | 502 => return Err(NntpError::AuthFailed { code: r.code, msg: r.text }),
-            c => return Err(NntpError::Unexpected { code: c, msg: r.text }),
+            481 | 482 | 502 => {
+                return Err(NntpError::AuthFailed {
+                    code: r.code,
+                    msg: r.text,
+                });
+            }
+            c => {
+                return Err(NntpError::Unexpected {
+                    code: c,
+                    msg: r.text,
+                });
+            }
         }
         self.info.authenticated = true;
         Ok(())
@@ -260,7 +320,10 @@ impl NntpConnection {
     pub async fn capabilities(&mut self) -> Result<Vec<String>, NntpError> {
         let r = self.command("CAPABILITIES").await?;
         if r.code != 101 {
-            return Err(NntpError::Unexpected { code: r.code, msg: r.text });
+            return Err(NntpError::Unexpected {
+                code: r.code,
+                msg: r.text,
+            });
         }
         let body = self.read_multiline(64 * 1024).await?;
         Ok(String::from_utf8_lossy(&body)
@@ -275,9 +338,24 @@ impl NntpConnection {
         match r.code {
             340 => {}
             440 => return Err(NntpError::PostingNotPermitted),
-            400 | 502 => return Err(NntpError::ServiceUnavailable { code: r.code, msg: r.text }),
-            480 => return Err(NntpError::AuthFailed { code: 480, msg: r.text }),
-            c => return Err(NntpError::Unexpected { code: c, msg: r.text }),
+            400 | 502 => {
+                return Err(NntpError::ServiceUnavailable {
+                    code: r.code,
+                    msg: r.text,
+                });
+            }
+            480 => {
+                return Err(NntpError::AuthFailed {
+                    code: 480,
+                    msg: r.text,
+                });
+            }
+            c => {
+                return Err(NntpError::Unexpected {
+                    code: c,
+                    msg: r.text,
+                });
+            }
         }
         // From here on, any I/O failure is ambiguous: the server may have
         // received and accepted the full article.
@@ -298,9 +376,18 @@ impl NntpConnection {
         };
         match r.code {
             240 => Ok(()),
-            441 => Err(NntpError::PostRejected { code: 441, msg: r.text }),
-            400 | 502 => Err(NntpError::ServiceUnavailable { code: r.code, msg: r.text }),
-            c => Err(NntpError::Unexpected { code: c, msg: r.text }),
+            441 => Err(NntpError::PostRejected {
+                code: 441,
+                msg: r.text,
+            }),
+            400 | 502 => Err(NntpError::ServiceUnavailable {
+                code: r.code,
+                msg: r.text,
+            }),
+            c => Err(NntpError::Unexpected {
+                code: c,
+                msg: r.text,
+            }),
         }
     }
 
@@ -311,9 +398,18 @@ impl NntpConnection {
         match r.code {
             223 => Ok(true),
             430 => Ok(false),
-            400 | 502 => Err(NntpError::ServiceUnavailable { code: r.code, msg: r.text }),
-            480 => Err(NntpError::AuthFailed { code: 480, msg: r.text }),
-            c => Err(NntpError::Unexpected { code: c, msg: r.text }),
+            400 | 502 => Err(NntpError::ServiceUnavailable {
+                code: r.code,
+                msg: r.text,
+            }),
+            480 => Err(NntpError::AuthFailed {
+                code: 480,
+                msg: r.text,
+            }),
+            c => Err(NntpError::Unexpected {
+                code: c,
+                msg: r.text,
+            }),
         }
     }
 
@@ -324,9 +420,18 @@ impl NntpConnection {
         match r.code {
             222 => self.read_multiline(self.max_body).await,
             430 => Err(NntpError::NotFound),
-            400 | 502 => Err(NntpError::ServiceUnavailable { code: r.code, msg: r.text }),
-            480 => Err(NntpError::AuthFailed { code: 480, msg: r.text }),
-            c => Err(NntpError::Unexpected { code: c, msg: r.text }),
+            400 | 502 => Err(NntpError::ServiceUnavailable {
+                code: r.code,
+                msg: r.text,
+            }),
+            480 => Err(NntpError::AuthFailed {
+                code: 480,
+                msg: r.text,
+            }),
+            c => Err(NntpError::Unexpected {
+                code: c,
+                msg: r.text,
+            }),
         }
     }
 
@@ -373,7 +478,9 @@ impl NntpConnection {
                 }
             }
         };
-        tokio::time::timeout(self.io_timeout, fut).await.map_err(|_| NntpError::Timeout)?
+        tokio::time::timeout(self.io_timeout, fut)
+            .await
+            .map_err(|_| NntpError::Timeout)?
     }
 
     async fn read_response(&mut self) -> Result<Response, NntpError> {
@@ -381,10 +488,9 @@ impl NntpConnection {
         self.read_line(MAX_STATUS_LINE, &mut buf).await?;
         let line = String::from_utf8_lossy(&buf);
         let line = line.trim_end_matches(['\r', '\n']);
-        let code: u16 = line
-            .get(..3)
-            .and_then(|c| c.parse().ok())
-            .ok_or_else(|| NntpError::Protocol(format!("bad status line: {}", reborn_core::redact(line))))?;
+        let code: u16 = line.get(..3).and_then(|c| c.parse().ok()).ok_or_else(|| {
+            NntpError::Protocol(format!("bad status line: {}", reborn_core::redact(line)))
+        })?;
         let text = line.get(4..).unwrap_or("").to_string();
         tracing::trace!(code, "nntp <");
         Ok(Response { code, text })
@@ -399,7 +505,11 @@ impl NntpConnection {
             if line == b".\r\n" || line == b".\n" {
                 return Ok(out);
             }
-            let content = if line.starts_with(b"..") { &line[1..] } else { &line[..] };
+            let content = if line.starts_with(b"..") {
+                &line[1..]
+            } else {
+                &line[..]
+            };
             if out.len() + content.len() > max_total {
                 return Err(NntpError::Protocol("multi-line response too large".into()));
             }
@@ -409,7 +519,12 @@ impl NntpConnection {
 }
 
 fn check_msgid(id: &str) -> Result<(), NntpError> {
-    if id.is_empty() || id.len() > 250 || id.bytes().any(|b| !(0x21..0x7f).contains(&b) || b == b'<' || b == b'>') {
+    if id.is_empty()
+        || id.len() > 250
+        || id
+            .bytes()
+            .any(|b| !(0x21..0x7f).contains(&b) || b == b'<' || b == b'>')
+    {
         return Err(NntpError::Config("invalid message-id".into()));
     }
     Ok(())
@@ -430,10 +545,12 @@ pub struct ConnectionCheck {
 /// Connects, authenticates and reports posting capability without posting.
 pub async fn check_connection(cfg: &NntpConfig) -> Result<ConnectionCheck, NntpError> {
     let conn = NntpConnection::connect(cfg).await?;
+    // CAPABILITIES is authoritative. Without it, a 201 greeting on an
+    // unauthenticated session means "no posting"; anything else is unknown.
     let posting_allowed = match conn.info.post_capability() {
         Some(p) => Some(p),
-        None if conn.info.greeting_allows_posting => None,
-        None => Some(false).filter(|_| !conn.info.authenticated),
+        None if !conn.info.greeting_allows_posting && !conn.info.authenticated => Some(false),
+        None => None,
     };
     let check = ConnectionCheck {
         connected: true,

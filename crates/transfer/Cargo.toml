@@ -1,0 +1,31 @@
+[package]
+name = "reborn-transfer"
+description = "Streaming transfer engine: source -> yEnc -> NNTP -> NZB, with checkpoints"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+reborn-core = { workspace = true }
+reborn-yenc = { workspace = true }
+reborn-nzb = { workspace = true }
+reborn-nntp = { workspace = true }
+reborn-providers = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+crc32fast = { workspace = true }
+rusqlite = { workspace = true }
+rusqlite_migration = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+reborn-testkit = { workspace = true }
+memory-stats = { workspace = true }
+tempfile = { workspace = true }

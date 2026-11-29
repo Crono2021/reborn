@@ -1,0 +1,626 @@
+//! End-to-end tests of the transfer engine against local mocks:
+//! synthetic HTTP origin → engine → mock NNTP → NZB → download back → SHA-256.
+
+use reborn_core::{ByteRate, Secret};
+use reborn_nntp::NntpConfig;
+use reborn_nzb::Nzb;
+use reborn_providers::net_guard::NetPolicy;
+use reborn_providers::{HttpByteSource, HttpClientOptions};
+use reborn_testkit::http_origin::{FileSpec, HttpOrigin};
+use reborn_testkit::nntp_server::{Fault, MockNntp, MockNntpConfig};
+use reborn_testkit::synthetic;
+use reborn_transfer::engine::FileInput;
+use reborn_transfer::verify::download_file;
+use reborn_transfer::*;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+const SEG: u64 = 100_000;
+
+fn nntp_cfg(m: &MockNntp) -> NntpConfig {
+    NntpConfig::new("127.0.0.1", m.addr.port(), false).with_credentials("user", Secret::new("pass"))
+}
+
+fn engine_cfg(naming: NamingMode) -> EngineConfig {
+    EngineConfig {
+        segment_size: SEG,
+        buffer_budget: 8 * 1024 * 1024,
+        nntp_connections: 4,
+        newsgroups: vec!["alt.binaries.test".into()],
+        naming,
+        backoff_base: Duration::from_millis(10),
+        backoff_max: Duration::from_millis(100),
+        ..Default::default()
+    }
+}
+
+fn engine(m: &MockNntp, store: CheckpointStore, naming: NamingMode) -> Engine {
+    Engine::new(
+        engine_cfg(naming),
+        nntp_cfg(m),
+        store,
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap()
+}
+
+fn input(origin: &HttpOrigin, name: &str, size: u64, file_id: &str) -> FileInput {
+    let src = HttpByteSource::new(
+        Secret::new(origin.url(name)),
+        HttpClientOptions {
+            policy: NetPolicy::LOCAL_TESTING,
+        },
+    )
+    .unwrap();
+    FileInput {
+        file_id: file_id.into(),
+        job_id: "job-1".into(),
+        file_index: 0,
+        file_count: 1,
+        original_name: name.into(),
+        path: vec![],
+        size,
+        source: Arc::new(src),
+    }
+}
+
+async fn roundtrip_sha(m: &MockNntp, nzb_xml: &str) -> Vec<String> {
+    let nzb = Nzb::parse(nzb_xml.as_bytes()).expect("valid NZB");
+    let mut out = vec![];
+    for f in &nzb.files {
+        out.push(download_file(&nntp_cfg(m), f, None).await.unwrap().sha256);
+    }
+    out
+}
+
+#[tokio::test]
+async fn transfers_and_reconstructs_identical_bytes() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 2_345_678; // not a multiple of the segment size
+    origin.add("movie.mkv", FileSpec::new(size, 42));
+    let e = engine(
+        &m,
+        CheckpointStore::open_in_memory().unwrap(),
+        NamingMode::Original,
+    );
+    let p = Arc::new(Progress::default());
+    let out = transfer_job(
+        &e,
+        "job-1",
+        Some("movie"),
+        vec![input(&origin, "movie.mkv", size, "f1")],
+        &TransferControl::new(),
+        std::slice::from_ref(&p),
+    )
+    .await
+    .unwrap();
+    let expected = synthetic::sha256_hex(42, size);
+    assert_eq!(
+        out.files[0].record.sha256.as_deref(),
+        Some(expected.as_str()),
+        "engine SHA-256"
+    );
+    let xml = out.nzb.to_xml().unwrap();
+    assert_eq!(
+        roundtrip_sha(&m, &xml).await,
+        vec![expected],
+        "reconstructed SHA-256"
+    );
+    let total = size.div_ceil(SEG);
+    assert_eq!(m.article_count() as u64, total);
+    assert_eq!(out.files[0].posted, total);
+    let snap = p.snapshot();
+    assert_eq!(snap.bytes_confirmed, size);
+    assert_eq!(snap.segments_confirmed, total);
+    // headers use the original name in Original mode
+    let first = &out.nzb.files[0].segments[0].message_id;
+    assert!(m.article(first).unwrap().headers.contains("movie.mkv"));
+    assert!(m.state.max_concurrent_connections.load(Ordering::SeqCst) <= 4);
+}
+
+#[tokio::test]
+async fn random_names_hide_original_and_manifest_restores() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    origin.add("Private Name.iso", FileSpec::new(300_000, 7));
+    let e = engine(
+        &m,
+        CheckpointStore::open_in_memory().unwrap(),
+        NamingMode::Random,
+    );
+    let out = transfer_job(
+        &e,
+        "job-1",
+        Some("Private Name"),
+        vec![input(&origin, "Private Name.iso", 300_000, "f1")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    let xml = out.nzb.to_xml().unwrap();
+    assert!(
+        !xml.contains("Private"),
+        "NZB must not contain the original name"
+    );
+    for s in &out.nzb.files[0].segments {
+        let a = m.article(&s.message_id).unwrap();
+        assert!(!a.headers.contains("Private"));
+        assert!(!String::from_utf8_lossy(a.body.as_ref().unwrap()).contains("Private"));
+    }
+    let mf = &out.manifest.files[0];
+    assert_eq!(mf.original_name, "Private Name.iso");
+    assert_eq!(mf.publish_name.len(), 26);
+    let nzb = Nzb::parse(xml.as_bytes()).unwrap();
+    let d = download_file(&nntp_cfg(&m), &nzb.files[0], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        d.name, mf.publish_name,
+        "standard clients see the random name"
+    );
+    assert_eq!(
+        d.sha256, mf.sha256,
+        "manifest hash lets the user verify and rename"
+    );
+}
+
+#[tokio::test]
+async fn ambiguous_posts_are_reconciled_without_duplicates() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 1_000_000;
+    origin.add("a.bin", FileSpec::new(size, 9));
+    m.push_faults([
+        None,
+        Some(Fault::AcceptThenDrop),
+        Some(Fault::DropBeforeStore),
+        Some(Fault::Reject(400, "server busy".into())),
+        None,
+        Some(Fault::AcceptThenDrop),
+    ]);
+    let e = engine(
+        &m,
+        CheckpointStore::open_in_memory().unwrap(),
+        NamingMode::Original,
+    );
+    let out = transfer_job(
+        &e,
+        "j",
+        None,
+        vec![input(&origin, "a.bin", size, "f1")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    let total = size.div_ceil(SEG);
+    assert_eq!(
+        m.article_count() as u64,
+        total,
+        "exactly one article per segment"
+    );
+    assert_eq!(m.state.posts_accepted.load(Ordering::SeqCst), total);
+    let xml = out.nzb.to_xml().unwrap();
+    assert_eq!(
+        roundtrip_sha(&m, &xml).await,
+        vec![synthetic::sha256_hex(9, size)]
+    );
+}
+
+async fn resume_case(range_support: bool) {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 3_000_000;
+    let mut spec = FileSpec::new(size, 11);
+    spec.range_support = range_support;
+    spec.throttle_bps = 3_000_000; // ~1 s for the whole file
+    origin.add("r.bin", spec);
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cp.db");
+
+    // First run: cancel part-way ("app closed").
+    {
+        let e = engine(&m, CheckpointStore::open(&db).unwrap(), NamingMode::Random);
+        let ctl = TransferControl::new();
+        let p = Arc::new(Progress::default());
+        let c2 = ctl.clone();
+        let p2 = Arc::clone(&p);
+        tokio::spawn(async move {
+            while p2.segments_confirmed.load(Ordering::Relaxed) < 8 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            c2.cancel();
+        });
+        let r = transfer_job(
+            &e,
+            "j",
+            None,
+            vec![input(&origin, "r.bin", size, "f1")],
+            &ctl,
+            &[p],
+        )
+        .await;
+        assert!(matches!(r, Err(TransferError::Cancelled)), "{r:?}");
+    }
+    let posted_first = m.state.posts_accepted.load(Ordering::SeqCst);
+    assert!(
+        posted_first >= 8 && posted_first < size.div_ceil(SEG),
+        "partial: {posted_first}"
+    );
+    let publish_name_first = CheckpointStore::open(&db)
+        .unwrap()
+        .file("f1")
+        .unwrap()
+        .unwrap()
+        .publish_name;
+
+    // Second run from the checkpoint (fresh process state, same DB).
+    origin.update("r.bin", |s| s.throttle_bps = 0);
+    let served_before = origin.state.bytes_served.load(Ordering::Relaxed);
+    let e = engine(&m, CheckpointStore::open(&db).unwrap(), NamingMode::Random);
+    let out = transfer_job(
+        &e,
+        "j",
+        None,
+        vec![input(&origin, "r.bin", size, "f1")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    let total = size.div_ceil(SEG);
+    assert_eq!(
+        m.state.posts_accepted.load(Ordering::SeqCst),
+        total,
+        "nothing re-posted"
+    );
+    assert_eq!(m.state.duplicates_rejected.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        out.files[0].record.publish_name, publish_name_first,
+        "random name persists across resume"
+    );
+    assert_eq!(out.files[0].posted + out.files[0].skipped, total);
+    assert!(
+        out.files[0].skipped >= 8,
+        "confirmed segments are not re-posted"
+    );
+    let served_second = origin.state.bytes_served.load(Ordering::Relaxed) - served_before;
+    if range_support {
+        assert!(
+            served_second < size,
+            "with Range only the remainder is downloaded ({served_second})"
+        );
+    } else {
+        assert_eq!(
+            served_second, size,
+            "without Range the file is re-read from the start"
+        );
+    }
+    let expected = synthetic::sha256_hex(11, size);
+    assert_eq!(
+        out.files[0].record.sha256.as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        roundtrip_sha(&m, &out.nzb.to_xml().unwrap()).await,
+        vec![expected]
+    );
+    if range_support {
+        assert!(origin.state.range_requests.load(Ordering::Relaxed) >= 1);
+    }
+}
+
+#[tokio::test]
+async fn resumes_after_interruption_with_range() {
+    resume_case(true).await;
+}
+
+#[tokio::test]
+async fn resumes_after_interruption_without_range() {
+    resume_case(false).await;
+}
+
+#[tokio::test]
+async fn completed_file_is_idempotent() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    origin.add("x.bin", FileSpec::new(250_000, 3));
+    let store = CheckpointStore::open_in_memory().unwrap();
+    let e = engine(&m, store.clone(), NamingMode::Original);
+    let ctl = TransferControl::new();
+    let progress = [Arc::new(Progress::default())];
+    let a = transfer_job(
+        &e,
+        "j",
+        None,
+        vec![input(&origin, "x.bin", 250_000, "f1")],
+        &ctl,
+        &progress,
+    )
+    .await
+    .unwrap();
+    let requests = origin.state.requests.load(Ordering::Relaxed);
+    let b = transfer_job(
+        &e,
+        "j",
+        None,
+        vec![input(&origin, "x.bin", 250_000, "f1")],
+        &ctl,
+        &progress,
+    )
+    .await
+    .unwrap();
+    assert_eq!(a.nzb.files[0].segments, b.nzb.files[0].segments);
+    assert_eq!(
+        origin.state.requests.load(Ordering::Relaxed),
+        requests,
+        "no download for completed file"
+    );
+    assert_eq!(m.state.posts_received.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn detects_changed_source_on_resume() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 2_000_000;
+    let mut spec = FileSpec::new(size, 5);
+    spec.throttle_bps = 2_000_000;
+    spec.etag = None; // weak origin: only CRC comparison can detect the change
+    origin.add("c.bin", spec);
+    let store = CheckpointStore::open_in_memory().unwrap();
+    let e = engine(&m, store.clone(), NamingMode::Original);
+    let ctl = TransferControl::new();
+    let p = Arc::new(Progress::default());
+    let (c2, p2) = (ctl.clone(), Arc::clone(&p));
+    tokio::spawn(async move {
+        while p2.segments_confirmed.load(Ordering::Relaxed) < 5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        c2.cancel();
+    });
+    let _ = transfer_job(
+        &e,
+        "j",
+        None,
+        vec![input(&origin, "c.bin", size, "f1")],
+        &ctl,
+        &[p],
+    )
+    .await;
+    origin.update("c.bin", |s| {
+        s.seed = 6; // same size, different content
+        s.throttle_bps = 0;
+    });
+    let r = transfer_job(
+        &e,
+        "j",
+        None,
+        vec![input(&origin, "c.bin", size, "f1")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await;
+    assert!(matches!(r, Err(TransferError::SourceChanged(_))), "{r:?}");
+    // Controlled recovery: reset (old IDs kept as orphans) and start over.
+    let orphans = store.reset_file("f1", "source changed").unwrap();
+    assert!(orphans >= 5);
+    let out = transfer_job(
+        &e,
+        "j",
+        None,
+        vec![input(&origin, "c.bin", size, "f1")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        out.files[0].record.sha256.as_deref(),
+        Some(synthetic::sha256_hex(6, size).as_str())
+    );
+}
+
+#[tokio::test]
+async fn pause_stops_progress_and_resume_continues() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 2_000_000;
+    let mut spec = FileSpec::new(size, 1);
+    spec.throttle_bps = 4_000_000;
+    origin.add("p.bin", spec);
+    let e = engine(
+        &m,
+        CheckpointStore::open_in_memory().unwrap(),
+        NamingMode::Original,
+    );
+    let ctl = TransferControl::new();
+    let p = Arc::new(Progress::default());
+    let (c2, p2) = (ctl.clone(), Arc::clone(&p));
+    let checker = tokio::spawn(async move {
+        while p2.segments_confirmed.load(Ordering::Relaxed) < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        c2.pause();
+        tokio::time::sleep(Duration::from_millis(300)).await; // let in-flight drain
+        let a = p2.bytes_downloaded.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let b = p2.bytes_downloaded.load(Ordering::Relaxed);
+        c2.resume();
+        (a, b)
+    });
+    let out = transfer_job(
+        &e,
+        "j",
+        None,
+        vec![input(&origin, "p.bin", size, "f1")],
+        &ctl,
+        &[p],
+    )
+    .await
+    .unwrap();
+    let (a, b) = checker.await.unwrap();
+    // While paused the reader stops; TCP buffers may still deliver a little.
+    assert!(b - a < 300_000, "downloaded {} bytes while paused", b - a);
+    assert_eq!(
+        out.files[0].record.sha256.as_deref(),
+        Some(synthetic::sha256_hex(1, size).as_str())
+    );
+}
+
+#[tokio::test]
+async fn bad_usenet_credentials_stop_with_account_error() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    origin.add("a.bin", FileSpec::new(200_000, 1));
+    let mut nntp = nntp_cfg(&m);
+    nntp.password = Some(Secret::new("wrong"));
+    let e = Engine::new(
+        engine_cfg(NamingMode::Original),
+        nntp,
+        CheckpointStore::open_in_memory().unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap();
+    let r = transfer_job(
+        &e,
+        "j",
+        None,
+        vec![input(&origin, "a.bin", 200_000, "f1")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await;
+    let err = r.unwrap_err();
+    assert!(err.is_account_problem(), "{err:?}");
+    assert_eq!(m.article_count(), 0);
+}
+
+#[tokio::test]
+async fn upload_rate_limit_is_respected_and_adjustable() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 1_500_000;
+    origin.add("l.bin", FileSpec::new(size, 2));
+    let limits = Arc::new(Limits::new(ByteRate::UNLIMITED, ByteRate(1_000_000)));
+    let e = Engine::new(
+        engine_cfg(NamingMode::Original),
+        nntp_cfg(&m),
+        CheckpointStore::open_in_memory().unwrap(),
+        Arc::clone(&limits),
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    transfer_job(
+        &e,
+        "j",
+        None,
+        vec![input(&origin, "l.bin", size, "f1")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    let t = start.elapsed().as_secs_f64();
+    // ~1.53 MB of articles at 1 MB/s minus the 0.25 s burst
+    assert!(t > 1.0, "too fast for the limit: {t}s");
+
+    // raising the limit at runtime speeds up a running transfer
+    origin.add("l2.bin", FileSpec::new(size, 3));
+    limits.upload.set_rate(ByteRate(200_000));
+    let l2 = Arc::clone(&limits);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        l2.upload.set_rate(ByteRate::UNLIMITED);
+    });
+    let start = std::time::Instant::now();
+    transfer_job(
+        &e,
+        "j2",
+        None,
+        vec![input(&origin, "l2.bin", size, "f2")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert!(
+        start.elapsed().as_secs_f64() < 3.0,
+        "limit change was not applied live"
+    );
+}
+
+#[tokio::test]
+async fn multi_file_job_and_mid_stream_disconnect() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let mut a = FileSpec::new(700_000, 21);
+    a.fail_after_bytes = Some(250_000);
+    a.failures_remaining = 2; // two broken downloads, reconnects via Range
+    origin.add("part1.rar", a);
+    origin.add("part2.rar", FileSpec::new(123_457, 22));
+    let e = engine(
+        &m,
+        CheckpointStore::open_in_memory().unwrap(),
+        NamingMode::Original,
+    );
+    let mut f1 = input(&origin, "part1.rar", 700_000, "f1");
+    let mut f2 = input(&origin, "part2.rar", 123_457, "f2");
+    f1.file_count = 2;
+    f2.file_count = 2;
+    f2.file_index = 1;
+    let out = transfer_job(
+        &e,
+        "j",
+        Some("set"),
+        vec![f1, f2],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default()), Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.nzb.files.len(), 2);
+    assert!(
+        out.nzb.files[0]
+            .subject
+            .starts_with("[1/2] - \"part1.rar\"")
+    );
+    let shas = roundtrip_sha(&m, &out.nzb.to_xml().unwrap()).await;
+    assert_eq!(
+        shas,
+        vec![
+            synthetic::sha256_hex(21, 700_000),
+            synthetic::sha256_hex(22, 123_457)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn empty_file() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    origin.add("empty.txt", FileSpec::new(0, 1));
+    let e = engine(
+        &m,
+        CheckpointStore::open_in_memory().unwrap(),
+        NamingMode::Original,
+    );
+    let out = transfer_job(
+        &e,
+        "j",
+        None,
+        vec![input(&origin, "empty.txt", 0, "f1")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.nzb.files[0].segments.len(), 1);
+    assert_eq!(
+        roundtrip_sha(&m, &out.nzb.to_xml().unwrap()).await,
+        vec![synthetic::sha256_hex(1, 0)]
+    );
+}

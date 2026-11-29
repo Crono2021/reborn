@@ -34,7 +34,8 @@ pub fn install_default_provider() {
 
 /// Builds a validating client config. `extra_ca_pem`: optional private CA.
 pub fn client_config(extra_ca_pem: Option<&[u8]>) -> Result<Arc<ClientConfig>, TlsConfigError> {
-    let builder = ClientConfig::builder_with_provider(crypto_provider()).with_safe_default_protocol_versions()?;
+    let builder = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?;
     let config = match extra_ca_pem {
         None => {
             use rustls_platform_verifier::BuilderVerifierExt;
@@ -45,7 +46,9 @@ pub fn client_config(extra_ca_pem: Option<&[u8]>) -> Result<Arc<ClientConfig>, T
             let mut added = 0;
             for cert in CertificateDer::pem_slice_iter(pem) {
                 let cert = cert.map_err(|e| TlsConfigError::InvalidCa(e.to_string()))?;
-                roots.add(cert).map_err(|e| TlsConfigError::InvalidCa(e.to_string()))?;
+                roots
+                    .add(cert)
+                    .map_err(|e| TlsConfigError::InvalidCa(e.to_string()))?;
                 added += 1;
             }
             if added == 0 {

@@ -23,7 +23,14 @@ fn article(id: &str) -> Article {
         &mut body,
     )
     .unwrap();
-    Article::new("poster <p@reborn.invalid>", &["alt.binaries.test".into()], "s yEnc (1/1)", id, body).unwrap()
+    Article::new(
+        "poster <p@reborn.invalid>",
+        &["alt.binaries.test".into()],
+        "s yEnc (1/1)",
+        id,
+        body,
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -38,16 +45,23 @@ async fn post_stat_body_roundtrip() {
     let body = c.body("one@reborn.invalid").await.unwrap();
     let d = reborn_yenc::decode_part(&body).unwrap();
     assert_eq!(d.data, b"hello world".repeat(100));
-    assert!(matches!(c.body("missing@reborn.invalid").await, Err(NntpError::NotFound)));
+    assert!(matches!(
+        c.body("missing@reborn.invalid").await,
+        Err(NntpError::NotFound)
+    ));
     // duplicate Message-ID is rejected, as on real servers
-    assert!(matches!(c.post(&article("one@reborn.invalid")).await, Err(NntpError::PostRejected { code: 441, .. })));
+    assert!(matches!(
+        c.post(&article("one@reborn.invalid")).await,
+        Err(NntpError::PostRejected { code: 441, .. })
+    ));
     c.quit().await;
 }
 
 #[tokio::test]
 async fn bad_credentials() {
     let m = MockNntp::start(MockNntpConfig::default()).await;
-    let bad = NntpConfig::new("127.0.0.1", m.addr.port(), false).with_credentials("user", Secret::new("wrong"));
+    let bad = NntpConfig::new("127.0.0.1", m.addr.port(), false)
+        .with_credentials("user", Secret::new("wrong"));
     let e = NntpConnection::connect(&bad).await.err().unwrap();
     assert!(matches!(e, NntpError::AuthFailed { code: 481, .. }));
     assert!(e.is_account_problem());
@@ -56,13 +70,26 @@ async fn bad_credentials() {
 
 #[tokio::test]
 async fn posting_not_permitted_detected_without_posting() {
-    let m = MockNntp::start(MockNntpConfig { posting_allowed: false, greeting: 201, ..Default::default() }).await;
+    let m = MockNntp::start(MockNntpConfig {
+        posting_allowed: false,
+        greeting: 201,
+        ..Default::default()
+    })
+    .await;
     let check = check_connection(&cfg(&m)).await.unwrap();
     assert!(check.authenticated);
     assert_eq!(check.posting_allowed, Some(false));
-    assert_eq!(m.state.posts_received.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        m.state
+            .posts_received
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
     let mut c = NntpConnection::connect(&cfg(&m)).await.unwrap();
-    assert!(matches!(c.post(&article("x@y")).await, Err(NntpError::PostingNotPermitted)));
+    assert!(matches!(
+        c.post(&article("x@y")).await,
+        Err(NntpError::PostingNotPermitted)
+    ));
 }
 
 #[tokio::test]
@@ -81,16 +108,25 @@ async fn ambiguous_post_is_reported_and_reconcilable() {
     let e = c2.post(&article("lost@reborn.invalid")).await.unwrap_err();
     assert!(matches!(e, NntpError::AmbiguousPost));
     let mut c3 = NntpConnection::connect(&cfg(&m)).await.unwrap();
-    assert!(!c3.stat("lost@reborn.invalid").await.unwrap(), "not stored: must be re-posted");
+    assert!(
+        !c3.stat("lost@reborn.invalid").await.unwrap(),
+        "not stored: must be re-posted"
+    );
 }
 
 #[tokio::test]
 async fn server_rejections_are_classified() {
     let m = MockNntp::start(MockNntpConfig::default()).await;
-    m.push_faults([Some(Fault::Reject(441, "too many posts, slow down".into())), Some(Fault::Reject(441, "binary content not allowed".into()))]);
+    m.push_faults([
+        Some(Fault::Reject(441, "too many posts, slow down".into())),
+        Some(Fault::Reject(441, "binary content not allowed".into())),
+    ]);
     let mut c = NntpConnection::connect(&cfg(&m)).await.unwrap();
     let e1 = c.post(&article("r1@x")).await.unwrap_err();
-    assert!(e1.is_transient(), "rate limit should be retried with backoff");
+    assert!(
+        e1.is_transient(),
+        "rate limit should be retried with backoff"
+    );
     let e2 = c.post(&article("r2@x")).await.unwrap_err();
     assert!(!e2.is_transient(), "content rejection is permanent");
 }
@@ -98,22 +134,37 @@ async fn server_rejections_are_classified() {
 #[tokio::test]
 async fn refuses_plaintext_to_remote_hosts() {
     let c = NntpConfig::new("news.example.com", 119, false);
-    assert!(matches!(NntpConnection::connect(&c).await, Err(NntpError::InsecurePlaintext)));
+    assert!(matches!(
+        NntpConnection::connect(&c).await,
+        Err(NntpError::InsecurePlaintext)
+    ));
 }
 
 #[tokio::test]
 async fn tls_validates_certificates() {
-    let m = MockNntp::start(MockNntpConfig { tls: true, ..Default::default() }).await;
+    let m = MockNntp::start(MockNntpConfig {
+        tls: true,
+        ..Default::default()
+    })
+    .await;
     // trusted via the private CA: works
-    let mut good = NntpConfig::new("localhost", m.addr.port(), true).with_credentials("user", Secret::new("pass"));
+    let mut good = NntpConfig::new("localhost", m.addr.port(), true)
+        .with_credentials("user", Secret::new("pass"));
     good.ca_pem = m.ca_pem.clone();
     let mut c = NntpConnection::connect(&good).await.unwrap();
     c.post(&article("tls@reborn.invalid")).await.unwrap();
     // not trusted (system store does not know the self-signed cert): must fail
-    let untrusted = NntpConfig::new("localhost", m.addr.port(), true).with_credentials("user", Secret::new("pass"));
-    assert!(matches!(NntpConnection::connect(&untrusted).await, Err(NntpError::Tls(_))));
+    let untrusted = NntpConfig::new("localhost", m.addr.port(), true)
+        .with_credentials("user", Secret::new("pass"));
+    assert!(matches!(
+        NntpConnection::connect(&untrusted).await,
+        Err(NntpError::Tls(_))
+    ));
     // hostname mismatch must fail even with the right CA
     let mut wrong_name = NntpConfig::new("127.0.0.1", m.addr.port(), true);
     wrong_name.ca_pem = m.ca_pem.clone();
-    assert!(matches!(NntpConnection::connect(&wrong_name).await, Err(NntpError::Tls(_))));
+    assert!(matches!(
+        NntpConnection::connect(&wrong_name).await,
+        Err(NntpError::Tls(_))
+    ));
 }
