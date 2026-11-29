@@ -1,0 +1,12 @@
+//! Test doubles. Nothing here talks to real services or needs credentials.
+//!
+//! * [`synthetic`]: deterministic, random-access pseudo-random file content
+//!   (any size, generated on the fly, never stored).
+//! * [`nntp_server`]: in-process NNTP server with auth, POST/STAT/BODY,
+//!   optional TLS (self-signed CA generated per test) and fault injection.
+//! * [`http_origin`]: HTTP server streaming synthetic files with optional
+//!   Range support, ETag, mid-stream disconnects and throttling.
+
+pub mod http_origin;
+pub mod nntp_server;
+pub mod synthetic;

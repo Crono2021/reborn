@@ -1,0 +1,22 @@
+[package]
+name = "reborn-testkit"
+description = "Test doubles: mock NNTP server, synthetic HTTP origin, deterministic data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+reborn-core = { workspace = true }
+reborn-yenc = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rcgen = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+sha2 = { workspace = true }
+crc32fast = { workspace = true }
+data-encoding = { workspace = true }
+tracing = { workspace = true }

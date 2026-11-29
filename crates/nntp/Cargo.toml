@@ -1,0 +1,20 @@
+[package]
+name = "reborn-nntp"
+description = "Minimal async NNTP client (RFC 3977/4643) for posting and verifying articles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+reborn-core = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+reborn-testkit = { workspace = true }
+reborn-yenc = { workspace = true }
