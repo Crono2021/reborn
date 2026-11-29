@@ -1760,7 +1760,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "futures",
@@ -1779,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-coordinator"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "data-encoding",
@@ -1807,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
@@ -1822,7 +1822,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-indexers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "futures",
@@ -1841,7 +1841,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-nntp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "reborn-core",
  "reborn-testkit",
@@ -1856,7 +1856,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-nzb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "quick-xml",
  "serde",
@@ -1865,14 +1865,14 @@ dependencies = [
 
 [[package]]
 name = "reborn-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "reborn-provider-alldebrid"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -1890,7 +1890,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-providers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1907,7 +1907,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-testkit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "bytes",
@@ -1927,7 +1927,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-transfer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1952,7 +1952,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-worker"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "data-encoding",
  "directories",
@@ -1981,7 +1981,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-yenc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crc32fast",
  "thiserror",
