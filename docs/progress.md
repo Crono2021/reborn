@@ -5,10 +5,11 @@
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
 
-> Nada está «Validado real» con AllDebrid o Usenet: todas las pruebas de
-> transferencia usan servicios simulados. Única excepción menor: la CLI recibió
-> y procesó correctamente una respuesta de error real de la API de AllDebrid
-> (`AUTH_BAD_APIKEY` con una clave ficticia).
+> **Validado real**: autenticación con la API real de AllDebrid (`reborn check`:
+> cuenta premium reconocida) y su respuesta de error (`AUTH_BAD_APIKEY`).
+> Todo lo demás de la transferencia usa servicios simulados. Pendiente de
+> validar con AllDebrid real: resolución y descarga en streaming
+> (`reborn probe <enlace>`), a falta de un enlace a contenido propio.
 
 ## Resumen por fase
 

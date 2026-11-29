@@ -25,10 +25,18 @@ Endurecimiento incluido en `compose.yaml`: usuario no root (distroless
 
 ### Dokploy
 
-Crea un servicio *Compose* apuntando a este repositorio con
-`deploy/compose.yaml`, añade el secreto `admin_password` y asigna el dominio en
-Dokploy (Traefik gestiona el certificado). No se ha desplegado en ninguna
-infraestructura real desde este proyecto.
+Usa `deploy/compose.dokploy.yaml` (sin puertos publicados; Traefik de Dokploy
+enruta por `dokploy-network`):
+
+1. Proyecto nuevo → servicio **Compose** desde el repositorio Git, rama `main`,
+   *Compose path* `./deploy/compose.dokploy.yaml`.
+2. Pestaña *Environment*: `REBORN_ADMIN_PASSWORD=<contraseña larga aleatoria>`
+   (obligatoria; el despliegue falla sin ella). No la guardes en el repositorio.
+3. Pestaña *Domains*: tu dominio → servicio `coordinator`, puerto `8080`,
+   HTTPS con Let's Encrypt.
+4. *Deploy*. Dokploy compila la imagen en el servidor (Rust + panel web; la
+   primera vez tarda varios minutos).
+5. Comprueba `https://<tu-dominio>/healthz` → `ok`.
 
 ## Indexadores (opcional)
 

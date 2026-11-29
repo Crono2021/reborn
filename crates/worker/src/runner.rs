@@ -463,6 +463,36 @@ fn totals(p: &[Arc<Progress>]) -> (u64, u64) {
     })
 }
 
+/// Resolves a link with retries for transient errors (used by diagnostics).
+pub async fn resolve_link(
+    provider: &AllDebridProvider,
+    link: &str,
+) -> Result<reborn_providers::ResolvedLink, WorkerError> {
+    let mut attempt = 0;
+    loop {
+        match provider.resolve(link).await {
+            Ok(r) => return Ok(r),
+            Err(e) if e.is_account_problem() => {
+                return Err(WorkerError::AccountProblem(e.to_string()));
+            }
+            Err(e) if e.is_transient() && attempt < 3 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_secs(5 * attempt)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Opens one file of a resolved link as a byte source.
+pub async fn open_source(
+    provider: &AllDebridProvider,
+    link: &reborn_providers::ResolvedLink,
+    index: usize,
+) -> Result<Box<dyn ByteSource>, WorkerError> {
+    Ok(provider.open_file(link, index).await?)
+}
+
 /// Validates the AllDebrid key without starting any transfer.
 pub async fn check_alldebrid(
     ctx: &WorkerContext,

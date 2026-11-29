@@ -60,6 +60,15 @@ enum Cmd {
     },
     /// Restore original names after downloading a random-name NZB.
     Restore { manifest: PathBuf, dir: PathBuf },
+    /// Diagnose a link: resolve it with AllDebrid and stream it into memory
+    /// (nothing is written to disk, nothing is posted) measuring speed,
+    /// SHA-256, peak memory and HTTP Range support.
+    Probe {
+        link: String,
+        /// Download every file completely (default: first 512 MB of each).
+        #[arg(long)]
+        full: bool,
+    },
     /// Show configuration (no secrets) and current availability.
     Status,
     /// Collaborate with a coordinator (join / leave).
@@ -253,6 +262,10 @@ async fn run(cli: Cli) -> Result<(), String> {
                 ),
                 Err(e) => println!("Usenet:    ✗ {e}"),
             }
+        }
+        Cmd::Probe { link, full } => {
+            let ctx = WorkerContext::open(paths, config, secrets).map_err(e2s)?;
+            probe(&ctx, &link, full).await?;
         }
         Cmd::Status => {
             println!("Config file: {}", paths.config_file.display());
@@ -498,6 +511,119 @@ fn spawn_reporter(observer: Arc<runner::RunObserver>) -> tokio::task::JoinHandle
             last = (t.bytes_downloaded, t.bytes_uploaded);
         }
     })
+}
+
+async fn probe(ctx: &WorkerContext, link: &str, full: bool) -> Result<(), String> {
+    use futures::StreamExt;
+    use reborn_core::ResumableSha256;
+    use reborn_worker::runner::WorkerError;
+    let e2s = |e: WorkerError| e.to_string();
+    let provider = ctx.alldebrid().map_err(e2s)?;
+    let resolved = reborn_worker::runner::resolve_link(&provider, link)
+        .await
+        .map_err(e2s)?;
+    println!(
+        "provider: alldebrid · files: {} · source id: {}",
+        resolved.files.len(),
+        resolved.source_id.as_deref().unwrap_or("-")
+    );
+    let cap: u64 = if full { u64::MAX } else { 512 * 1_000_000 };
+    let rss = || {
+        memory_stats::memory_stats()
+            .map(|m| m.physical_mem as u64)
+            .unwrap_or(0)
+    };
+    let base_rss = rss();
+    for (i, f) in resolved.files.iter().enumerate() {
+        println!(
+            "\n[{}] {}  {}",
+            i + 1,
+            f.name,
+            f.size
+                .map(|s| ByteSize(s).to_string())
+                .unwrap_or("?".into())
+        );
+        let src = reborn_worker::runner::open_source(&provider, &resolved, i)
+            .await
+            .map_err(e2s)?;
+        let start = std::time::Instant::now();
+        let mut opened = src.open(0).await.map_err(|e| e.to_string())?;
+        println!(
+            "    range support advertised: {} · etag: {}",
+            opened.range_supported,
+            opened.validators.etag.is_some()
+        );
+        let mut sha = ResumableSha256::new();
+        let mut peak = 0u64;
+        let mut mid_bytes: Option<Vec<u8>> = None;
+        let size = f.size.unwrap_or(0);
+        let mid = size / 2;
+        let mut pos = 0u64;
+        while pos < cap {
+            let Some(chunk) = opened.stream.next().await else {
+                break;
+            };
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            ctx.limits.download.acquire(chunk.len() as u64).await;
+            // keep 64 KiB at the midpoint to compare with a ranged request
+            if mid_bytes.is_none() && pos + chunk.len() as u64 > mid && mid >= pos && mid < cap {
+                let off = (mid - pos) as usize;
+                let mut v = chunk[off..].to_vec();
+                v.truncate(65_536);
+                mid_bytes = Some(v);
+            }
+            let take = ((cap - pos) as usize).min(chunk.len());
+            sha.update(&chunk[..take]);
+            pos += take as u64;
+            peak = peak.max(rss());
+        }
+        let secs = start.elapsed().as_secs_f64().max(0.001);
+        let complete = size > 0 && pos == size;
+        println!(
+            "    downloaded {} in {:.1}s → {}/s · peak RSS +{} MB",
+            ByteSize(pos),
+            secs,
+            ByteSize((pos as f64 / secs) as u64),
+            peak.saturating_sub(base_rss) / 1_000_000
+        );
+        if complete {
+            println!("    sha256 {}", sha.finalize_hex());
+        } else {
+            println!(
+                "    sha256 (first {}) {}  — use --full for the whole file",
+                ByteSize(pos),
+                sha.finalize_hex()
+            );
+        }
+        drop(opened);
+        // Range check: reopen at the midpoint and compare bytes.
+        if let Some(expect) = mid_bytes {
+            match src.open(mid).await {
+                Ok(mut o) if o.start_offset == mid => {
+                    let mut got = Vec::new();
+                    while got.len() < expect.len() {
+                        match o.stream.next().await {
+                            Some(Ok(c)) => got.extend_from_slice(&c),
+                            _ => break,
+                        }
+                    }
+                    got.truncate(expect.len());
+                    println!(
+                        "    range resume at {}: {}",
+                        ByteSize(mid),
+                        if got == expect {
+                            "OK (bytes match)"
+                        } else {
+                            "MISMATCH"
+                        }
+                    );
+                }
+                Ok(_) => println!("    range resume: not supported (server restarted from 0)"),
+                Err(e) => println!("    range resume: error {e}"),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn ctrl_c_token() -> tokio_util::sync::CancellationToken {
