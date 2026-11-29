@@ -270,6 +270,7 @@ impl WorkerContext {
             self.spawn_supervisor(control.clone(), progress.clone(), Arc::clone(&accounted));
         let result = async {
             let mut attempt = 0;
+            let mut reset_done = false;
             loop {
                 let mut inputs = Vec::with_capacity(count);
                 for (i, f) in resolved.files.iter().enumerate() {
@@ -290,6 +291,25 @@ impl WorkerContext {
                 match transfer_job(&engine, &job_id, title.as_deref(), inputs, control, &progress).await {
                     Ok(o) => return Ok(o),
                     Err(e) if e.is_account_problem() => return Err(WorkerError::AccountProblem(e.to_string())),
+                    Err(TransferError::SourceChanged(why)) if !reset_done && !control.is_cancelled() => {
+                        // Controlled recovery: start the unfinished files over
+                        // with fresh Message-IDs; old ones are kept as orphans.
+                        reset_done = true;
+                        tracing::warn!(reason = %why, "source content changed; restarting unfinished files");
+                        let job = job_id.clone();
+                        let why2 = why.clone();
+                        self.store
+                            .run(move |s| {
+                                for f in s.files_of_job(&job)? {
+                                    if f.status != reborn_transfer::checkpoint::FileStatus::Complete {
+                                        s.reset_file(&f.file_id, &format!("source changed: {why2}"))?;
+                                    }
+                                }
+                                Ok(())
+                            })
+                            .await
+                            .map_err(|e| WorkerError::Other(e.to_string()))?;
+                    }
                     Err(e) if e.is_retryable() && attempt + 1 < max_attempts && !control.is_cancelled() => {
                         attempt += 1;
                         tracing::warn!(attempt, error = %e, "transfer interrupted; resuming from checkpoint");

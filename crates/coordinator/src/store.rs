@@ -584,7 +584,8 @@ impl Store {
         )?;
         for j in jobs {
             tx.execute(
-                "UPDATE jobs SET state = 'retrying', worker_id = NULL, updated_at = ?2 WHERE id = ?1 AND state IN ('assigned','running')",
+                "UPDATE jobs SET state = CASE WHEN attempts < max_attempts THEN 'retrying' ELSE 'failed' END,
+                    worker_id = NULL, updated_at = ?2 WHERE id = ?1 AND state IN ('assigned','running')",
                 params![j, now],
             )?;
         }

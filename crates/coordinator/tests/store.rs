@@ -369,3 +369,23 @@ fn imported_nzbs_need_review_before_reuse() {
     );
     assert_eq!(s.stats(T0, 300).unwrap().nzbs_imported, 1);
 }
+
+#[test]
+fn revoking_on_last_attempt_fails_the_job() {
+    let s = Store::open_in_memory(QueueSettings {
+        lease_secs: 100,
+        heartbeat_secs: 30,
+        max_attempts: 1,
+    })
+    .unwrap();
+    s.import_links("https://hoster.example/last", 0, T0)
+        .unwrap();
+    let (w, _) = worker(&s, "w");
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    s.revoke_worker(&w, T0 + 1).unwrap();
+    assert_eq!(
+        s.job(&a.job_id).unwrap().state,
+        "failed",
+        "no job stuck in retrying without attempts"
+    );
+}

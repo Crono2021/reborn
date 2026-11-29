@@ -48,6 +48,24 @@ enviarse al coordinador.
 - Hook `pre-commit` con gitleaks y job de CI; `cargo-deny` (licencias,
   avisos RUSTSEC, fuentes, crates prohibidos).
 
+## Revisión independiente (2026-11-29)
+
+Revisión de sólo lectura de coordinador, SSRF, motor, secretos y modo
+coordinado. Sin hallazgos críticos ni altos (inyección SQL, autorización,
+SSRF, TLS e inyección de cabeceras resistieron). Corregidos, con pruebas de
+regresión:
+
+| # | Gravedad | Problema | Corrección |
+|---|---|---|---|
+| 1 | Media | Un worker podía seguir publicando tras caducar o revocarse su lease (timeouts de heartbeat largos, comparación de relojes) | Plazo del lease con reloj monotónico local, timeout de heartbeat menor que el lease restante, parada inmediata ante 401 |
+| 2 | Media | `/worker/complete` leía hasta 128 MB antes de autenticar | Autenticación en middleware antes de leer el cuerpo + máximo 4 envíos simultáneos |
+| 3 | Media | Con `trust_proxy`, la entrada izquierda de `X-Forwarded-For` (controlada por el cliente) permitía saltarse el bloqueo de login | Se usa la entrada derecha (la del proxy propio) + límite global de 50 fallos/15 min |
+| 4 | Baja/Media | Un error de la BD de checkpoints dejaba tareas de publicación en segundo plano | Cancelación + espera de todas las tareas; abortado al soltar el futuro |
+| 5 | Baja | Revocar un worker en su último intento dejaba el trabajo atascado en `retrying` | Pasa a `failed` si no quedan intentos |
+| 6 | Baja | Un rechazo 441 con texto «duplicate» se contaba como publicado sin comprobarlo | Se exige `STAT` = 223 antes de confirmar |
+| — | — | `REBORN_LEASE_SECS` no se validaba frente al heartbeat | Se exige lease ≥ 3 × heartbeat |
+| — | — | `SourceChanged` fallaba igual en cada reintento | Recuperación controlada automática (una vez) con IDs nuevos |
+
 ## Límites conocidos
 
 - Nombres aleatorios ocultan el nombre, no el contenido (no se cifra en el MVP).

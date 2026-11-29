@@ -137,6 +137,18 @@ impl CoordinatorClient {
         .ok_or_else(|| CoordError::Http("empty claim response".into()))
     }
 
+    /// Heartbeat with an explicit deadline (shorter than the remaining lease).
+    pub async fn heartbeat_within(
+        &self,
+        req: &proto::HeartbeatRequest,
+        timeout: Duration,
+    ) -> Result<proto::HeartbeatResponse, CoordError> {
+        match tokio::time::timeout(timeout, self.heartbeat(req)).await {
+            Ok(r) => r,
+            Err(_) => Err(CoordError::Http("heartbeat timed out".into())),
+        }
+    }
+
     pub async fn heartbeat(
         &self,
         req: &proto::HeartbeatRequest,
@@ -422,11 +434,33 @@ fn spawn_heartbeats(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let interval = Duration::from_secs(a.heartbeat_interval_secs).max(timing.min_heartbeat);
-        let mut lease_until = a.lease_expires_at;
+        // Lease length as granted by the coordinator; the deadline is tracked
+        // on the local monotonic clock (no comparison between machine clocks)
+        // and measured from when each successful renewal was *sent*.
+        let lease_len = Duration::from_secs((a.lease_expires_at - a.assigned_at).max(1) as u64);
+        let margin = (lease_len / 10).max(Duration::from_secs(1));
+        let mut deadline = std::time::Instant::now() + lease_len;
+        let lose = |why: &str| {
+            tracing::warn!(reason = why, "lease cannot be confirmed; stopping posts");
+            *reason.lock().unwrap() = Some(proto::StopReason::LeaseLost);
+            control.cancel();
+        };
         loop {
+            // Wake up for the next heartbeat, or early enough to stop safely.
+            let until_unsafe = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .saturating_sub(margin);
             tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
+                _ = tokio::time::sleep(interval.min(until_unsafe)) => {}
                 _ = stop.cancelled() => { control.cancel(); return; }
+            }
+            let sent = std::time::Instant::now();
+            let remaining = deadline
+                .saturating_duration_since(sent)
+                .saturating_sub(margin);
+            if remaining.is_zero() {
+                lose("deadline reached");
+                return;
             }
             let t = observer.totals();
             let resolved =
@@ -461,21 +495,28 @@ fn spawn_heartbeats(
                 },
                 resolved,
             };
-            match client.heartbeat(&req).await {
+            // A renewal must answer before the lease could expire.
+            match client
+                .heartbeat_within(&req, remaining.min(Duration::from_secs(30)))
+                .await
+            {
                 Ok(r) if r.stop.is_some() => {
                     tracing::info!(reason = ?r.stop, "coordinator asked to stop; no further posts");
                     *reason.lock().unwrap() = r.stop;
                     control.cancel();
                     return;
                 }
-                Ok(r) => lease_until = r.lease_expires_at,
+                // Renewals grant the same lease length from the server's
+                // "now", which is after `sent`: a conservative local deadline.
+                Ok(_) => deadline = sent + lease_len,
+                Err(CoordError::Unauthorized) => {
+                    // Token revoked: the coordinator already released the job.
+                    lose("worker credentials rejected");
+                    return;
+                }
                 Err(e) => {
-                    // Cannot confirm the lease: stop before it may have expired.
-                    let now = reborn_core::now_unix();
-                    if now + (interval.as_secs() as i64) >= lease_until {
-                        tracing::warn!(error = %e, "lease could not be renewed; stopping posts");
-                        *reason.lock().unwrap() = Some(proto::StopReason::LeaseLost);
-                        control.cancel();
+                    if std::time::Instant::now() + interval + margin >= deadline {
+                        lose(&e.to_string());
                         return;
                     }
                 }

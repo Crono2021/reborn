@@ -3,7 +3,7 @@
 
 use crate::store::{Store, StoreError};
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -42,6 +42,9 @@ pub struct AppState {
     candidates: Mutex<HashMap<(String, String), reborn_indexers::Candidate>>,
     limiter: RateLimiter,
     login_failures: RateLimiter,
+    /// Failed logins from all addresses (defence against IP rotation).
+    login_failures_global: Mutex<(Instant, u32)>,
+    complete_slots: Arc<tokio::sync::Semaphore>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -157,7 +160,9 @@ fn client_ip(st: &AppState, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
         && let Some(ip) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
+            // rightmost entry = address seen by our own reverse proxy;
+            // leftmost entries are client-controlled
+            .and_then(|v| v.rsplit(',').next())
             .and_then(|v| v.trim().parse().ok())
     {
         return ip;
@@ -206,6 +211,37 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .to_str()
         .ok()?
         .strip_prefix("Bearer ")
+}
+
+/// Authenticated worker id, inserted by [`worker_guard`].
+#[derive(Clone)]
+pub struct WorkerId(pub String);
+
+/// Authenticates worker requests *before* their body is read, so
+/// unauthenticated clients cannot make the server buffer large bodies.
+/// Result submissions (large NZBs) are additionally limited in concurrency.
+async fn worker_guard(State(st): State<Shared>, mut req: Request<Body>, next: Next) -> Response {
+    let id = match worker_auth(&st, req.headers()).await {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
+    let _permit = if req.uri().path().ends_with("/complete") {
+        match Arc::clone(&st.complete_slots).try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, "10")],
+                    "busy",
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+    req.extensions_mut().insert(WorkerId(id));
+    next.run(req).await
 }
 
 async fn worker_auth(st: &Shared, headers: &HeaderMap) -> ApiResult<String> {
@@ -292,10 +328,9 @@ async fn register(
 
 async fn worker_status(
     State(st): State<Shared>,
-    headers: HeaderMap,
+    Extension(WorkerId(id)): Extension<WorkerId>,
     Json(r): Json<proto::StatusRequest>,
 ) -> ApiResult<StatusCode> {
-    let id = worker_auth(&st, &headers).await?;
     let n = now();
     st.store
         .run(move |s| s.set_worker_status(&id, r.status.as_str(), r.detail.as_deref(), n))
@@ -305,13 +340,12 @@ async fn worker_status(
 
 async fn claim(
     State(st): State<Shared>,
-    headers: HeaderMap,
+    Extension(WorkerId(id)): Extension<WorkerId>,
     Json(r): Json<proto::ClaimRequest>,
 ) -> ApiResult<Json<proto::ClaimResponse>> {
     if r.protocol_version != proto::PROTOCOL_VERSION {
         return Err(bad("unsupported protocol version"));
     }
-    let id = worker_auth(&st, &headers).await?;
     let n = now();
     let a = st.store.run(move |s| s.claim(&id, n)).await?;
     Ok(Json(proto::ClaimResponse {
@@ -323,10 +357,9 @@ async fn claim(
 
 async fn heartbeat(
     State(st): State<Shared>,
-    headers: HeaderMap,
+    Extension(WorkerId(id)): Extension<WorkerId>,
     Json(r): Json<proto::HeartbeatRequest>,
 ) -> ApiResult<Json<proto::HeartbeatResponse>> {
-    let id = worker_auth(&st, &headers).await?;
     let n = now();
     let res = st
         .store
@@ -358,10 +391,9 @@ async fn heartbeat(
 
 async fn complete(
     State(st): State<Shared>,
-    headers: HeaderMap,
+    Extension(WorkerId(id)): Extension<WorkerId>,
     Json(r): Json<proto::CompleteRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let id = worker_auth(&st, &headers).await?;
     if r.nzb_xml.len() > proto::MAX_NZB_BYTES {
         return Err(bad("NZB too large"));
     }
@@ -373,10 +405,9 @@ async fn complete(
 
 async fn fail(
     State(st): State<Shared>,
-    headers: HeaderMap,
+    Extension(WorkerId(id)): Extension<WorkerId>,
     Json(r): Json<proto::FailRequest>,
 ) -> ApiResult<StatusCode> {
-    let id = worker_auth(&st, &headers).await?;
     let n = now();
     st.store.run(move |s| s.fail(&id, &r, n)).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -396,7 +427,16 @@ async fn login(
     Json(l): Json<Login>,
 ) -> ApiResult<Response> {
     let ip = client_ip(&st, &headers, peer);
-    if st.login_failures.exceeded(ip) {
+    const GLOBAL_WINDOW: Duration = Duration::from_secs(900);
+    const GLOBAL_MAX: u32 = 50;
+    let global_locked = {
+        let mut g = st.login_failures_global.lock().unwrap();
+        if g.0.elapsed() >= GLOBAL_WINDOW {
+            *g = (Instant::now(), 0);
+        }
+        g.1 >= GLOBAL_MAX
+    };
+    if global_locked || st.login_failures.exceeded(ip) {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "locked",
@@ -410,6 +450,7 @@ async fn login(
         );
     if !ok {
         st.login_failures.hit(ip);
+        st.login_failures_global.lock().unwrap().1 += 1;
         tokio::time::sleep(Duration::from_millis(500)).await;
         return Err(StoreError::Unauthorized.into());
     }
@@ -767,7 +808,6 @@ async fn index() -> Response {
 
 pub fn router(state: Shared) -> Router {
     let worker = Router::new()
-        .route("/register", post(register))
         .route("/status", post(worker_status))
         .route("/claim", post(claim))
         .route("/heartbeat", post(heartbeat))
@@ -775,7 +815,12 @@ pub fn router(state: Shared) -> Router {
         .route(
             "/complete",
             post(complete).layer(DefaultBodyLimit::max(proto::MAX_NZB_BYTES * 2)),
-        );
+        )
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            worker_guard,
+        ))
+        .route("/register", post(register));
     let admin = Router::new()
         .route("/jobs", get(list_jobs))
         .route(
@@ -840,5 +885,7 @@ pub fn state_with_indexers(
         candidates: Mutex::new(HashMap::new()),
         limiter: RateLimiter::new(Duration::from_secs(60), 600),
         login_failures: RateLimiter::new(Duration::from_secs(900), 5),
+        login_failures_global: Mutex::new((Instant::now(), 0)),
+        complete_slots: Arc::new(tokio::sync::Semaphore::new(4)),
     })
 }

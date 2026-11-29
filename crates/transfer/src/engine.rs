@@ -238,6 +238,17 @@ impl Ctx {
     }
 }
 
+/// Aborts the spawned tasks when dropped (cancellation safety).
+struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
 pub fn total_segments(size: u64, segment_size: u64) -> u64 {
     size.div_ceil(segment_size).max(1)
 }
@@ -394,6 +405,13 @@ impl Engine {
             .collect();
         drop(ev_tx);
 
+        // If this future is dropped, no task may keep posting.
+        let _guard = AbortOnDrop(
+            std::iter::once(reader.abort_handle())
+                .chain(posters.iter().map(|p| p.abort_handle()))
+                .collect(),
+        );
+
         // Collector: advance the contiguous checkpoint.
         let mut contiguous = rec.confirmed_contiguous;
         let mut pending: BTreeMap<u64, (Sha256State, u32)> = BTreeMap::new();
@@ -425,9 +443,18 @@ impl Engine {
                     if let Some((sha, crc)) = last {
                         let id = ctx.file_id.clone();
                         let c = contiguous;
-                        self.store
+                        if let Err(e) = self
+                            .store
                             .run(move |s| s.advance_checkpoint(&id, c, &sha, crc))
-                            .await?;
+                            .await
+                        {
+                            // Stop every task and keep draining until they
+                            // have finished: never return while posts run.
+                            ctx.stop.cancel();
+                            if first_error.is_none() {
+                                first_error = Some(e.into());
+                            }
+                        }
                     }
                 }
                 Event::Fatal(e) => {
@@ -885,9 +912,13 @@ async fn post_loop(
                 match c.post(&article).await {
                     Ok(()) => break,
                     Err(e) if is_duplicate_rejection(&e) => {
-                        // The server already has this Message-ID: a previous
-                        // attempt succeeded.
-                        break;
+                        // Looks like "Message-ID already exists": confirm with
+                        // STAT before counting the segment as published.
+                        check_first = true;
+                        attempt += 1;
+                        if attempt >= ctx.cfg.max_post_attempts {
+                            return Err(e.into());
+                        }
                     }
                     Err(NntpError::AmbiguousPost) => {
                         tracing::warn!(

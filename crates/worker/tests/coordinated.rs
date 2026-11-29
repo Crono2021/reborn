@@ -268,3 +268,58 @@ async fn leave_forgets_token() {
     assert!(!ctx.config.coordinator.enabled);
     assert!(coordinated::client_for(&ctx).is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoked_worker_stops_posting_promptly() {
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let origin = HttpOrigin::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 3_000_000;
+    let mut spec = FileSpec::new(size, 19);
+    spec.throttle_bps = 600_000;
+    let url = origin.add("rv", spec);
+    ad.add_link(
+        "https://hoster.example/rv",
+        MockLink {
+            filename: "rv.bin".into(),
+            size,
+            download_urls: vec![url],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    c.store
+        .import_links("https://hoster.example/rv", 0, api::now())
+        .unwrap();
+    let (w, _d) = worker(&c, &ad, &nntp, "w").await;
+    let stop = CancellationToken::new();
+    let client = Arc::new(coordinated::client_for(&w).unwrap());
+    let h = tokio::spawn(coordinated::run_loop(
+        Arc::clone(&w),
+        client,
+        stop.clone(),
+        timing(),
+        None,
+    ));
+    let wid = loop {
+        let jobs = c.store.list_jobs(Some("running"), None, 10, 0).unwrap();
+        if let Some(j) = jobs.first() {
+            break j.worker_id.clone().unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    c.store.revoke_worker(&wid, api::now()).unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await; // > one heartbeat
+    let after = nntp.article_count();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        nntp.article_count(),
+        after,
+        "no posts after the revocation was noticed"
+    );
+    assert!((after as u64) < size.div_ceil(100_000));
+    // the loop ends with an error: the coordinator no longer accepts this worker
+    stop.cancel();
+    let _ = h.await.unwrap();
+}

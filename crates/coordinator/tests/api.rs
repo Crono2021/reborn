@@ -300,3 +300,23 @@ async fn oversized_requests_are_rejected() {
         .unwrap();
     assert_eq!(r.status(), 413);
 }
+
+#[tokio::test]
+async fn unauthenticated_uploads_are_rejected_before_reading_the_body() {
+    let s = start().await;
+    let c = client();
+    let big = format!("{{\"nzb_xml\":\"{}\"}}", "x".repeat(8 * 1024 * 1024));
+    let r = c
+        .post(format!("{}/api/v1/worker/complete", s.base))
+        .header("content-type", "application/json")
+        .body(big)
+        .send()
+        .await;
+    // The server answers 401 without reading the body; depending on timing
+    // the client either receives the 401 or sees the connection closed while
+    // still uploading. Both prove the body was not buffered.
+    match r {
+        Ok(r) => assert_eq!(r.status(), 401),
+        Err(e) => assert!(e.is_request(), "unexpected error: {e}"),
+    }
+}

@@ -628,3 +628,37 @@ async fn empty_file() {
         vec![synthetic::sha256_hex(1, 0)]
     );
 }
+
+#[tokio::test]
+async fn duplicate_looking_rejections_are_verified_with_stat() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 450_000;
+    origin.add("d.bin", FileSpec::new(size, 77));
+    // The server says "duplicate" but did NOT store the article.
+    m.push_faults([Some(Fault::Reject(441, "435 duplicate article".into()))]);
+    let e = engine(
+        &m,
+        CheckpointStore::open_in_memory().unwrap(),
+        NamingMode::Original,
+    );
+    let out = transfer_job(
+        &e,
+        "j",
+        None,
+        vec![input(&origin, "d.bin", size, "f1")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        m.article_count() as u64,
+        size.div_ceil(SEG),
+        "every segment really exists on the server"
+    );
+    assert_eq!(
+        roundtrip_sha(&m, &out.nzb.to_xml().unwrap()).await,
+        vec![synthetic::sha256_hex(77, size)]
+    );
+}

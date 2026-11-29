@@ -96,6 +96,13 @@ async fn run() -> Result<(), String> {
             .and_then(|v| v.parse().ok())
             .unwrap_or(5),
     };
+    if settings.lease_secs < (settings.heartbeat_secs as i64) * 3 {
+        return Err(format!(
+            "REBORN_LEASE_SECS must be at least {} (3 × the {} s heartbeat)",
+            settings.heartbeat_secs * 3,
+            settings.heartbeat_secs
+        ));
+    }
     let st =
         store::Store::open(&data.join("coordinator.db"), settings).map_err(|e| e.to_string())?;
     // Indexers (optional): JSON array in a mounted secret file, kept apart

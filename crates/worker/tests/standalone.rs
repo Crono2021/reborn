@@ -270,3 +270,55 @@ async fn one_transfer_at_a_time_by_default() {
     h2.await.unwrap().unwrap();
     assert!(!o2.queued.load(std::sync::atomic::Ordering::Relaxed));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changed_source_is_restarted_once_with_fresh_ids() {
+    let e = env(NamingMode::Original, Default::default()).await;
+    let size = 1_500_000;
+    let mut spec = FileSpec::new(size, 61);
+    spec.throttle_bps = 1_000_000;
+    spec.etag = None;
+    let url = e.origin.add("ch", spec);
+    e.ad.add_link(
+        "https://hoster.example/ch",
+        MockLink {
+            filename: "ch.bin".into(),
+            size,
+            download_urls: vec![url],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    let ctx = Arc::new(e.ctx);
+    let ctl = TransferControl::new();
+    let obs = Arc::new(runner::RunObserver::default());
+    let (c2, ctl2, o2) = (Arc::clone(&ctx), ctl.clone(), Arc::clone(&obs));
+    let h = tokio::spawn(async move {
+        c2.run_link("https://hoster.example/ch", &ctl2, Some(o2), 1)
+            .await
+    });
+    while obs.totals().segments_confirmed < 4 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    ctl.cancel();
+    assert!(h.await.unwrap().is_err());
+    // same size, different content on the server
+    e.origin.update("ch", |s| {
+        s.seed = 62;
+        s.throttle_bps = 0;
+    });
+    let r = ctx
+        .run_link(
+            "https://hoster.example/ch",
+            &TransferControl::new(),
+            None,
+            3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.outcome.files[0].record.sha256.as_deref(),
+        Some(synthetic::sha256_hex(62, size).as_str())
+    );
+    assert_eq!(r.outcome.files[0].record.resets, 1);
+}

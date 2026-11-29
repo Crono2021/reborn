@@ -28,7 +28,7 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 
 ## Pruebas y resultados
 
-- `cargo test --workspace`: **123 pruebas, 0 fallos** (+1 de memoria manual).
+- `cargo test --workspace`: **128 pruebas, 0 fallos** (+1 de memoria manual).
   E2E del motor repetidas 5 veces y del modo coordinado 4 veces sin fallos.
 - `cargo clippy --workspace --all-targets -- -D warnings`: limpio.
 - `cargo deny check`: advisories, bans, licenses, sources OK (tras sustituir
@@ -38,6 +38,7 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   segmento verificados.
 - Frontends: `tsc --noEmit` y `vite build` OK (admin y escritorio).
 - gitleaks: sin hallazgos en el historial.
+- Revisión de seguridad independiente: 0 críticos/altos; 6 defectos medios/bajos corregidos con pruebas (ver docs/security.md).
 
 ## Bloqueos (requieren al usuario)
 
