@@ -296,9 +296,14 @@ async fn oversized_requests_are_rejected() {
         .header("content-type", "application/json")
         .body(format!("{{\"a\":\"{big}\"}}"))
         .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 413);
+        .await;
+    // The server answers 413 as soon as the limit is exceeded; depending on
+    // timing the client either receives it or sees the connection reset while
+    // still uploading (seen on macOS CI). Both mean the body was refused.
+    match r {
+        Ok(r) => assert_eq!(r.status(), 413),
+        Err(e) => assert!(e.is_request(), "unexpected error: {e}"),
+    }
 }
 
 #[tokio::test]
