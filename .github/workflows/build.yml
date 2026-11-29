@@ -19,7 +19,7 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-13, target: x86_64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }  # cross-compiled: Intel runners retired
           - { os: macos-latest, target: aarch64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
@@ -49,8 +49,8 @@ jobs:
         include:
           - { platform: ubuntu-22.04, args: "" }
           - { platform: ubuntu-24.04-arm, args: "" }
-          - { platform: macos-latest, args: "--target aarch64-apple-darwin" }
-          - { platform: macos-13, args: "--target x86_64-apple-darwin" }
+          - { platform: macos-latest, args: "--target aarch64-apple-darwin", target: aarch64-apple-darwin }
+          - { platform: macos-latest, args: "--target x86_64-apple-darwin", target: x86_64-apple-darwin }  # cross-compiled
           - { platform: windows-latest, args: "" }
     runs-on: ${{ matrix.platform }}
     steps:
@@ -67,10 +67,12 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: rustup show
+      - if: matrix.target
+        run: rustup target add ${{ matrix.target }}
       # Builds installers (NSIS, DMG/.app, AppImage, DEB). No signing keys are
       # configured, so binaries are unsigned (see docs/deployment.md).
       - run: pnpm --filter @reborn/desktop tauri build ${{ matrix.args }}
       - uses: actions/upload-artifact@v4
         with:
-          name: desktop-${{ matrix.platform }}
+          name: desktop-${{ matrix.platform }}${{ matrix.target && format('-{0}', matrix.target) || '' }}
           path: apps/desktop/src-tauri/target/**/release/bundle/
