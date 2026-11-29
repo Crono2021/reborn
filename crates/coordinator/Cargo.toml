@@ -15,6 +15,8 @@ reborn-core = { workspace = true }
 reborn-nzb = { workspace = true }
 reborn-protocol = { workspace = true }
 reborn-provider-alldebrid = { workspace = true }
+reborn-indexers = { workspace = true }
+reborn-providers = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

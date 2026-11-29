@@ -13,6 +13,7 @@ members = [
     "crates/cli",
     "crates/protocol",
     "crates/coordinator",
+    "crates/indexers",
 ]
 
 [workspace.package]
@@ -64,6 +65,7 @@ rpassword = "7.5"
 reborn-worker = { path = "crates/worker" }
 reborn-protocol = { path = "crates/protocol" }
 reborn-coordinator = { path = "crates/coordinator" }
+reborn-indexers = { path = "crates/indexers" }
 tempfile = "3"
 
 [profile.release]

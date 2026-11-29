@@ -1,0 +1,24 @@
+[package]
+name = "reborn-indexers"
+description = "Search providers: Newznab indexers and match evaluation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+reborn-core = { workspace = true }
+reborn-nzb = { workspace = true }
+reborn-providers = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+quick-xml = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+futures = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }

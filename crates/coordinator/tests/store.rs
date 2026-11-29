@@ -328,3 +328,44 @@ fn rejects_invalid_completion_data() {
         Err(StoreError::Invalid(_))
     ));
 }
+
+#[test]
+fn imported_nzbs_need_review_before_reuse() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let id = s
+        .import_nzb(
+            &nzb_xml("imp"),
+            "indexer",
+            Some("mock"),
+            "probable",
+            dir.path(),
+            T0,
+        )
+        .unwrap();
+    let rows = s.catalog(None, None, 10).unwrap();
+    assert_eq!(rows[0].nzb_id, id);
+    assert_eq!(rows[0].confidence, "probable");
+    assert!(s.find_confirmed(&"f".repeat(64), 10).unwrap().is_none());
+    // confirming requires a verified hash
+    assert!(matches!(
+        s.review_catalog(rows[0].id, true, None, T0),
+        Err(StoreError::Invalid(_))
+    ));
+    s.review_catalog(rows[0].id, true, Some(&"f".repeat(64)), T0)
+        .unwrap();
+    assert!(s.find_confirmed(&"f".repeat(64), 10).unwrap().is_some());
+    assert!(
+        s.import_nzb(
+            &nzb_xml("x"),
+            "local_generated",
+            None,
+            "confirmed",
+            dir.path(),
+            T0
+        )
+        .is_err(),
+        "cannot fake provenance"
+    );
+    assert_eq!(s.stats(T0, 300).unwrap().nzbs_imported, 1);
+}

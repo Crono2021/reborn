@@ -98,7 +98,27 @@ async fn run() -> Result<(), String> {
     };
     let st =
         store::Store::open(&data.join("coordinator.db"), settings).map_err(|e| e.to_string())?;
-    let state = api::state(
+    // Indexers (optional): JSON array in a mounted secret file, kept apart
+    // from the database. [{"name","api_url","api_key","priority",...}]
+    let indexers = match std::env::var("REBORN_INDEXERS_FILE") {
+        Ok(path) => {
+            let raw = std::fs::read(&path).map_err(|e| format!("REBORN_INDEXERS_FILE: {e}"))?;
+            let cfgs: Vec<reborn_indexers::IndexerConfig> =
+                serde_json::from_slice(&raw).map_err(|e| format!("REBORN_INDEXERS_FILE: {e}"))?;
+            cfgs.into_iter()
+                .map(|c| {
+                    reborn_indexers::NewznabClient::new(
+                        c,
+                        reborn_providers::net_guard::NetPolicy::STRICT,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        }
+        Err(_) => vec![],
+    };
+    tracing::info!(indexers = indexers.len(), "search providers configured");
+    let state = api::state_with_indexers(
         st.clone(),
         api::AppConfig {
             nzb_dir: data.join("nzb"),
@@ -109,6 +129,7 @@ async fn run() -> Result<(), String> {
             offline_after_secs: 300,
             recommended: Default::default(),
         },
+        indexers,
     );
     drop(pw);
     spawn_reaper(st, Duration::from_secs(15));

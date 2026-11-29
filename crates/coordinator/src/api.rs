@@ -36,6 +36,10 @@ pub struct AppConfig {
 pub struct AppState {
     pub store: Store,
     pub cfg: AppConfig,
+    pub indexers: Vec<reborn_indexers::NewznabClient>,
+    /// Last search results by (indexer, guid): the NZB URL (with API key)
+    /// stays server-side.
+    candidates: Mutex<HashMap<(String, String), reborn_indexers::Candidate>>,
     limiter: RateLimiter,
     login_failures: RateLimiter,
 }
@@ -629,7 +633,10 @@ async fn download_nzb(State(st): State<Shared>, Path(id): Path<String>) -> ApiRe
 async fn import_nzb(State(st): State<Shared>, body: String) -> ApiResult<Json<serde_json::Value>> {
     let n = now();
     let dir = st.cfg.nzb_dir.clone();
-    let id = st.store.run(move |s| s.import_nzb(&body, &dir, n)).await?;
+    let id = st
+        .store
+        .run(move |s| s.import_nzb(&body, "manual_import", None, "unverified", &dir, n))
+        .await?;
     Ok(Json(serde_json::json!({ "nzb_id": id })))
 }
 
@@ -649,6 +656,105 @@ async fn export(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> 
         })
         .await?;
     Ok(Json(serde_json::json!({ "jobs": jobs, "catalog": files })))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+}
+
+async fn search(
+    State(st): State<Shared>,
+    Query(q): Query<SearchQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let query = q.q.trim().to_string();
+    if query.is_empty() || query.len() > 200 {
+        return Err(bad("invalid query"));
+    }
+    // 1. internal catalog
+    let qq = query.clone();
+    let internal = st
+        .store
+        .run(move |s| s.catalog(Some(&qq), None, 50))
+        .await?;
+    // 2. external indexers (optional)
+    let (cands, errs) = reborn_indexers::search_all(&st.indexers, &query).await;
+    {
+        let mut m = st.candidates.lock().unwrap();
+        if m.len() > 5000 {
+            m.clear();
+        }
+        for c in &cands {
+            m.insert((c.indexer.clone(), c.guid.clone()), c.clone());
+        }
+    }
+    let external: Vec<_> = cands
+        .iter()
+        .map(|c| serde_json::json!({ "indexer": c.indexer, "guid": c.guid, "title": c.title, "size": c.size,
+            "category": c.category, "pub_date": c.pub_date, "match": "unverified" }))
+        .collect();
+    Ok(Json(serde_json::json!({
+        "internal": internal,
+        "external": external,
+        "errors": errs.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
+        "indexers_configured": st.indexers.len(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct ImportCandidate {
+    indexer: String,
+    guid: String,
+}
+
+async fn import_candidate(
+    State(st): State<Shared>,
+    Json(b): Json<ImportCandidate>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let cand = st
+        .candidates
+        .lock()
+        .unwrap()
+        .get(&(b.indexer.clone(), b.guid.clone()))
+        .cloned()
+        .ok_or(StoreError::NotFound)?;
+    let client = st
+        .indexers
+        .iter()
+        .find(|c| c.cfg.name == b.indexer)
+        .ok_or(StoreError::NotFound)?;
+    let nzb = client
+        .fetch_nzb(&cand)
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, "indexer", e.to_string()))?;
+    let xml = nzb.to_xml().map_err(|e| bad(&e.to_string()))?;
+    let (n, dir, name) = (now(), st.cfg.nzb_dir.clone(), b.indexer.clone());
+    // Name/size similarity is not identity: imported as `probable` for review.
+    let id = st
+        .store
+        .run(move |s| s.import_nzb(&xml, "indexer", Some(&name), "probable", &dir, n))
+        .await?;
+    Ok(Json(
+        serde_json::json!({ "nzb_id": id, "confidence": "probable" }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct Review {
+    confirm: bool,
+    sha256: Option<String>,
+}
+
+async fn review(
+    State(st): State<Shared>,
+    Path(id): Path<i64>,
+    Json(r): Json<Review>,
+) -> ApiResult<StatusCode> {
+    let n = now();
+    st.store
+        .run(move |s| s.review_catalog(id, r.confirm, r.sha256.as_deref(), n))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn healthz() -> &'static str {
@@ -691,6 +797,9 @@ pub fn router(state: Shared) -> Router {
             post(import_nzb).layer(DefaultBodyLimit::max(proto::MAX_NZB_BYTES)),
         )
         .route("/stats", get(stats))
+        .route("/search", get(search))
+        .route("/search/import", post(import_candidate))
+        .route("/catalog/{id}/review", post(review))
         .route("/export", get(export))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -715,9 +824,19 @@ pub fn router(state: Shared) -> Router {
 }
 
 pub fn state(store: Store, cfg: AppConfig) -> Shared {
+    state_with_indexers(store, cfg, vec![])
+}
+
+pub fn state_with_indexers(
+    store: Store,
+    cfg: AppConfig,
+    indexers: Vec<reborn_indexers::NewznabClient>,
+) -> Shared {
     Arc::new(AppState {
         store,
         cfg,
+        indexers,
+        candidates: Mutex::new(HashMap::new()),
         limiter: RateLimiter::new(Duration::from_secs(60), 600),
         login_failures: RateLimiter::new(Duration::from_secs(900), 5),
     })

@@ -261,6 +261,18 @@ async fn full_worker_flow_over_http() {
         .unwrap();
     assert_eq!(stats["jobs_completed"], 1);
     assert_eq!(stats["bytes_uploaded"], 12);
+    // search without indexers: internal catalog only
+    let found: Value = c
+        .get(format!("{}/api/v1/admin/search?q=a.bin", s.base))
+        .header("cookie", &session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(found["internal"].as_array().unwrap().len(), 1);
+    assert_eq!(found["indexers_configured"], 0);
     // worker list never exposes token hashes
     let wl = c
         .get(format!("{}/api/v1/admin/workers", s.base))
