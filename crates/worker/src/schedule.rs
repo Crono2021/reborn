@@ -260,10 +260,10 @@ impl Scheduler {
         let activity = p
             .break_after_active_minutes
             .is_some_and(|m| c.active_secs_since_break >= m as u64 * 60);
-        if volume || activity {
-            if let Some(m) = p.break_minutes.filter(|m| *m > 0) {
-                self.start_break(now, m);
-            }
+        if (volume || activity)
+            && let Some(m) = p.break_minutes.filter(|m| *m > 0)
+        {
+            self.start_break(now, m);
         }
     }
 

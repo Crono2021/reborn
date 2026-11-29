@@ -118,10 +118,10 @@ impl SecretStore for EnvSecretStore {
     fn get(&self, name: &str) -> Result<Option<Secret>, SecretError> {
         check_name(name)?;
         let var = Self::var_name(name);
-        if let Ok(v) = std::env::var(&var) {
-            if !v.is_empty() {
-                return Ok(Some(Secret::new(v)));
-            }
+        if let Ok(v) = std::env::var(&var)
+            && !v.is_empty()
+        {
+            return Ok(Some(Secret::new(v)));
         }
         if let Ok(path) = std::env::var(format!("{var}_FILE")) {
             let v = std::fs::read_to_string(&path)

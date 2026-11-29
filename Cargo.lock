@@ -1748,6 +1748,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "reborn-coordinator"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "data-encoding",
+ "futures",
+ "reborn-core",
+ "reborn-nzb",
+ "reborn-protocol",
+ "reborn-provider-alldebrid",
+ "reqwest",
+ "rusqlite",
+ "rusqlite_migration",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "reborn-core"
 version = "0.1.0"
 dependencies = [
@@ -1784,6 +1809,13 @@ dependencies = [
  "quick-xml",
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "reborn-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

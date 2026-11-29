@@ -1,0 +1,1091 @@
+//! Coordinator persistence and queue logic (SQLite, WAL).
+//!
+//! Every method takes `now` (unix seconds) so lease behaviour is testable.
+//!
+//! Guarantees enforced by the database itself:
+//! * `jobs.normalized_link` is UNIQUE → a link is queued once.
+//! * a partial UNIQUE index allows at most **one active assignment per job**
+//!   (`assignments(job_id) WHERE state = 'active'`), so two workers can never
+//!   hold a valid assignment for the same job, even under concurrency.
+//! * assignment-scoped writes check `assignment_id + lease token hash +
+//!   state = active + not expired` in the same transaction (fencing).
+
+use reborn_core::ids::random_token;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite_migration::{M, Migrations};
+use serde::Serialize;
+use sha2::Digest;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE jobs (
+    id TEXT PRIMARY KEY,
+    link TEXT NOT NULL,
+    normalized_link TEXT NOT NULL UNIQUE,
+    source_id TEXT,
+    priority INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL CHECK (state IN ('pending','resolving','searching','awaiting_verification','assigned',
+        'running','paused','retrying','reused','completed','failed','cancelled')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    last_error TEXT,
+    worker_id TEXT,
+    nzb_id TEXT,
+    bytes_total INTEGER NOT NULL DEFAULT 0,
+    bytes_confirmed INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    completed_at INTEGER
+);
+CREATE INDEX jobs_queue ON jobs(state, priority DESC, created_at);
+CREATE INDEX jobs_source ON jobs(source_id);
+CREATE TABLE workers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    platform TEXT NOT NULL,
+    app_version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    status_detail TEXT,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    last_seen INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+    bytes_uploaded INTEGER NOT NULL DEFAULT 0,
+    jobs_completed INTEGER NOT NULL DEFAULT 0,
+    jobs_failed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE enrollment_tokens (
+    token_hash TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    worker_id TEXT
+);
+CREATE TABLE assignments (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(id),
+    worker_id TEXT NOT NULL REFERENCES workers(id),
+    lease_token_hash TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('active','completed','failed','expired','cancelled','released')),
+    assigned_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    last_heartbeat INTEGER,
+    ended_at INTEGER
+);
+CREATE UNIQUE INDEX one_active_assignment_per_job ON assignments(job_id) WHERE state = 'active';
+CREATE INDEX assignments_expiry ON assignments(state, expires_at);
+CREATE TABLE nzbs (
+    id TEXT PRIMARY KEY,
+    job_id TEXT,
+    provenance TEXT NOT NULL CHECK (provenance IN ('local_generated','indexer','manual_import')),
+    state TEXT NOT NULL CHECK (state IN ('partial','complete','verified','unavailable')),
+    indexer TEXT,
+    size INTEGER NOT NULL,
+    xml_sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE catalog_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT,
+    nzb_id TEXT NOT NULL REFERENCES nzbs(id),
+    original_name TEXT NOT NULL,
+    publish_name TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT,
+    provenance TEXT NOT NULL,
+    confidence TEXT NOT NULL CHECK (confidence IN ('confirmed','probable','unverified')),
+    worker_id TEXT,
+    published_at INTEGER NOT NULL,
+    last_verified_at INTEGER
+);
+CREATE INDEX catalog_sha ON catalog_files(sha256, size);
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    job_id TEXT,
+    worker_id TEXT,
+    kind TEXT NOT NULL,
+    detail TEXT
+);
+CREATE TABLE admin_sessions (
+    token_hash TEXT PRIMARY KEY,
+    csrf TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+"#];
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("migration: {0}")]
+    Migration(#[from] rusqlite_migration::Error),
+    #[error("not found")]
+    NotFound,
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("lease invalid or expired")]
+    LeaseInvalid,
+    #[error("invalid input: {0}")]
+    Invalid(String),
+}
+
+pub fn hash_token(t: &str) -> String {
+    data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(t.as_bytes()))
+}
+
+fn new_id() -> String {
+    reborn_core::ids::random_name_id()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct QueueSettings {
+    pub lease_secs: i64,
+    pub heartbeat_secs: u64,
+    pub max_attempts: i64,
+}
+
+impl Default for QueueSettings {
+    fn default() -> Self {
+        Self {
+            lease_secs: 300,
+            heartbeat_secs: 60,
+            max_attempts: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ImportReport {
+    pub added: usize,
+    pub duplicates: usize,
+    pub invalid: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobRow {
+    pub id: String,
+    pub link: String,
+    pub normalized_link: String,
+    pub source_id: Option<String>,
+    pub priority: i64,
+    pub state: String,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub last_error: Option<String>,
+    pub worker_id: Option<String>,
+    pub nzb_id: Option<String>,
+    pub bytes_total: i64,
+    pub bytes_confirmed: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkerRow {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub app_version: String,
+    pub status: String,
+    pub status_detail: Option<String>,
+    pub revoked: bool,
+    pub last_seen: i64,
+    pub created_at: i64,
+    pub bytes_downloaded: i64,
+    pub bytes_uploaded: i64,
+    pub jobs_completed: i64,
+    pub jobs_failed: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogRow {
+    pub id: i64,
+    pub job_id: Option<String>,
+    pub nzb_id: String,
+    pub original_name: String,
+    pub publish_name: String,
+    pub size: i64,
+    pub sha256: Option<String>,
+    pub provenance: String,
+    pub confidence: String,
+    pub worker_id: Option<String>,
+    pub published_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Stats {
+    pub workers_registered: i64,
+    pub workers_connected: i64,
+    pub workers_available: i64,
+    pub workers_resting: i64,
+    pub jobs_pending: i64,
+    pub jobs_active: i64,
+    pub jobs_completed: i64,
+    pub jobs_failed: i64,
+    pub jobs_reused: i64,
+    pub files_processed: i64,
+    pub bytes_downloaded: i64,
+    pub bytes_uploaded: i64,
+    pub nzbs_generated: i64,
+    pub nzbs_imported: i64,
+    pub matches_pending_verification: i64,
+    /// Estimate: size of content found already published (not measured traffic).
+    pub estimated_bytes_saved: i64,
+}
+
+pub struct ClaimedAssignment {
+    pub assignment: reborn_protocol::Assignment,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+    pub settings: QueueSettings,
+}
+
+fn job_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
+    Ok(JobRow {
+        id: r.get(0)?,
+        link: r.get(1)?,
+        normalized_link: r.get(2)?,
+        source_id: r.get(3)?,
+        priority: r.get(4)?,
+        state: r.get(5)?,
+        attempts: r.get(6)?,
+        max_attempts: r.get(7)?,
+        last_error: r.get(8)?,
+        worker_id: r.get(9)?,
+        nzb_id: r.get(10)?,
+        bytes_total: r.get(11)?,
+        bytes_confirmed: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
+        completed_at: r.get(15)?,
+    })
+}
+
+const JOB_COLS: &str =
+    "id, link, normalized_link, source_id, priority, state, attempts, max_attempts, last_error,
+    worker_id, nzb_id, bytes_total, bytes_confirmed, created_at, updated_at, completed_at";
+
+impl Store {
+    pub fn open(path: &Path, settings: QueueSettings) -> Result<Self, StoreError> {
+        Self::init(Connection::open(path)?, settings)
+    }
+
+    pub fn open_in_memory(settings: QueueSettings) -> Result<Self, StoreError> {
+        Self::init(Connection::open_in_memory()?, settings)
+    }
+
+    fn init(mut conn: Connection, settings: QueueSettings) -> Result<Self, StoreError> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        Migrations::new(MIGRATIONS.iter().map(|m| M::up(m)).collect()).to_latest(&mut conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            settings,
+        })
+    }
+
+    /// Runs `f` on the blocking pool (rusqlite is synchronous).
+    pub async fn run<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<R, StoreError> + Send + 'static,
+    ) -> Result<R, StoreError> {
+        let s = self.clone();
+        tokio::task::spawn_blocking(move || f(&s))
+            .await
+            .expect("store task panicked")
+    }
+
+    fn event(
+        conn: &Connection,
+        now: i64,
+        job: Option<&str>,
+        worker: Option<&str>,
+        kind: &str,
+        detail: Option<&str>,
+    ) {
+        let _ = conn.execute(
+            "INSERT INTO events (at, job_id, worker_id, kind, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![now, job, worker, kind, detail],
+        );
+    }
+
+    // ───────────── settings ─────────────
+
+    pub fn queue_paused(&self) -> Result<bool, StoreError> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT value FROM settings WHERE key = 'queue_paused'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some_and(|v| v == "1"))
+    }
+
+    pub fn set_queue_paused(&self, paused: bool) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO settings (key, value) VALUES ('queue_paused', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [if paused { "1" } else { "0" }],
+        )?;
+        Ok(())
+    }
+
+    // ───────────── links / jobs ─────────────
+
+    /// Adds links (one per line; CSV `link,priority` accepted). Lines starting
+    /// with `#` and blank lines are ignored. Duplicates are detected by the
+    /// normalized form.
+    pub fn import_links(
+        &self,
+        text: &str,
+        default_priority: i64,
+        now: i64,
+    ) -> Result<ImportReport, StoreError> {
+        if text.len() > 16 * 1024 * 1024 {
+            return Err(StoreError::Invalid("import too large".into()));
+        }
+        let mut rep = ImportReport::default();
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.eq_ignore_ascii_case("link,priority")
+            {
+                continue;
+            }
+            // CSV: `link,priority` (priority = integer after the last comma).
+            let (link, prio) = match line.rsplit_once(',') {
+                Some((l, p)) if p.trim().parse::<i64>().is_ok() => {
+                    (l.trim().trim_matches('"'), p.trim().parse().unwrap())
+                }
+                _ => (line.trim_matches('"'), default_priority),
+            };
+            let Some(norm) = reborn_provider_alldebrid::normalize_link(link) else {
+                rep.invalid += 1;
+                continue;
+            };
+            let prio = prio.clamp(-1000, 1000);
+            let n = tx.execute(
+                "INSERT INTO jobs (id, link, normalized_link, priority, state, max_attempts, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?6) ON CONFLICT(normalized_link) DO NOTHING",
+                params![new_id(), link, norm, prio, self.settings.max_attempts, now],
+            )?;
+            if n == 1 {
+                rep.added += 1
+            } else {
+                rep.duplicates += 1
+            }
+        }
+        tx.commit()?;
+        Ok(rep)
+    }
+
+    pub fn job(&self, id: &str) -> Result<JobRow, StoreError> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            &format!("SELECT {JOB_COLS} FROM jobs WHERE id = ?1"),
+            [id],
+            job_from_row,
+        )
+        .optional()?
+        .ok_or(StoreError::NotFound)
+    }
+
+    pub fn list_jobs(
+        &self,
+        state: Option<&str>,
+        search: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<JobRow>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(&format!(
+            "SELECT {JOB_COLS} FROM jobs WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR link LIKE '%' || ?2 || '%')
+             ORDER BY created_at DESC LIMIT ?3 OFFSET ?4"
+        ))?;
+        Ok(st
+            .query_map(
+                params![state, search, limit.clamp(1, 1000), offset.max(0)],
+                job_from_row,
+            )?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn set_priority(&self, id: &str, priority: i64, now: i64) -> Result<(), StoreError> {
+        let n = self.conn.lock().unwrap().execute(
+            "UPDATE jobs SET priority = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, priority.clamp(-1000, 1000), now],
+        )?;
+        if n == 0 {
+            Err(StoreError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Cancels a job. An active assignment is ended: the worker learns it at
+    /// its next heartbeat and its lease token stops being accepted.
+    pub fn cancel_job(&self, id: &str, now: i64) -> Result<(), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "UPDATE jobs SET state = 'cancelled', updated_at = ?2 WHERE id = ?1 AND state NOT IN ('completed','reused')",
+            params![id, now],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.execute(
+            "UPDATE assignments SET state = 'cancelled', ended_at = ?2 WHERE job_id = ?1 AND state = 'active'",
+            params![id, now],
+        )?;
+        Self::event(&tx, now, Some(id), None, "cancelled", None);
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Puts a failed/cancelled job back in the queue with a fresh attempt budget.
+    pub fn retry_job(&self, id: &str, now: i64) -> Result<(), StoreError> {
+        let n = self.conn.lock().unwrap().execute(
+            "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL, updated_at = ?2
+             WHERE id = ?1 AND state IN ('failed','cancelled')",
+            params![id, now],
+        )?;
+        if n == 0 {
+            Err(StoreError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    // ───────────── workers ─────────────
+
+    pub fn create_enrollment_token(
+        &self,
+        label: &str,
+        ttl_secs: i64,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        let token = format!("enr_{}", random_token());
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO enrollment_tokens (token_hash, label, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![hash_token(&token), label.chars().take(100).collect::<String>(), now, now + ttl_secs],
+        )?;
+        Ok(token)
+    }
+
+    /// One-time enrollment: consumes the enrollment token, returns (id, token).
+    pub fn register_worker(
+        &self,
+        enrollment_token: &str,
+        name: &str,
+        platform: &str,
+        app_version: &str,
+        now: i64,
+    ) -> Result<(String, String), StoreError> {
+        let clean = |s: &str| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect::<String>()
+        };
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE enrollment_tokens SET used_at = ?2 WHERE token_hash = ?1 AND used_at IS NULL AND expires_at > ?2",
+            params![hash_token(enrollment_token), now],
+        )?;
+        if n != 1 {
+            return Err(StoreError::Unauthorized);
+        }
+        let id = new_id();
+        let token = format!("wkr_{}", random_token());
+        tx.execute(
+            "INSERT INTO workers (id, name, token_hash, platform, app_version, status, last_seen, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'available', ?6, ?6)",
+            params![id, clean(name), hash_token(&token), clean(platform), clean(app_version), now],
+        )?;
+        tx.execute(
+            "UPDATE enrollment_tokens SET worker_id = ?2 WHERE token_hash = ?1",
+            params![hash_token(enrollment_token), id],
+        )?;
+        Self::event(&tx, now, None, Some(&id), "worker_registered", None);
+        tx.commit()?;
+        Ok((id, token))
+    }
+
+    /// Resolves a worker token to a non-revoked worker id and records last_seen.
+    pub fn authenticate_worker(&self, token: &str, now: i64) -> Result<String, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let id: Option<String> = c
+            .query_row(
+                "SELECT id FROM workers WHERE token_hash = ?1 AND revoked = 0",
+                [hash_token(token)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = id.ok_or(StoreError::Unauthorized)?;
+        c.execute(
+            "UPDATE workers SET last_seen = ?2 WHERE id = ?1",
+            params![id, now],
+        )?;
+        Ok(id)
+    }
+
+    pub fn set_worker_status(
+        &self,
+        id: &str,
+        status: &str,
+        detail: Option<&str>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let detail = detail.map(|d| reborn_core::redact(d).chars().take(300).collect::<String>());
+        self.conn.lock().unwrap().execute(
+            "UPDATE workers SET status = ?2, status_detail = ?3, last_seen = ?4 WHERE id = ?1",
+            params![id, status, detail, now],
+        )?;
+        Ok(())
+    }
+
+    /// Revokes a worker; its active assignments are released immediately.
+    pub fn revoke_worker(&self, id: &str, now: i64) -> Result<(), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let n = tx.execute("UPDATE workers SET revoked = 1 WHERE id = ?1", [id])?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        let jobs: Vec<String> = {
+            let mut st = tx.prepare(
+                "SELECT job_id FROM assignments WHERE worker_id = ?1 AND state = 'active'",
+            )?;
+            st.query_map([id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        tx.execute(
+            "UPDATE assignments SET state = 'released', ended_at = ?2 WHERE worker_id = ?1 AND state = 'active'",
+            params![id, now],
+        )?;
+        for j in jobs {
+            tx.execute(
+                "UPDATE jobs SET state = 'retrying', worker_id = NULL, updated_at = ?2 WHERE id = ?1 AND state IN ('assigned','running')",
+                params![j, now],
+            )?;
+        }
+        Self::event(&tx, now, None, Some(id), "worker_revoked", None);
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_workers(&self, now: i64, offline_after: i64) -> Result<Vec<WorkerRow>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, name, platform, app_version, status, status_detail, revoked, last_seen, created_at,
+                    bytes_downloaded, bytes_uploaded, jobs_completed, jobs_failed FROM workers ORDER BY created_at",
+        )?;
+        let rows = st.query_map([], |r| {
+            let last_seen: i64 = r.get(7)?;
+            let status: String = r.get(4)?;
+            Ok(WorkerRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                platform: r.get(2)?,
+                app_version: r.get(3)?,
+                status: if now - last_seen > offline_after {
+                    "disconnected".into()
+                } else {
+                    status
+                },
+                status_detail: r.get(5)?,
+                revoked: r.get::<_, i64>(6)? != 0,
+                last_seen,
+                created_at: r.get(8)?,
+                bytes_downloaded: r.get(9)?,
+                bytes_uploaded: r.get(10)?,
+                jobs_completed: r.get(11)?,
+                jobs_failed: r.get(12)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    // ───────────── assignments (pull + leases) ─────────────
+
+    /// Atomically assigns the highest-priority runnable job to `worker_id`.
+    pub fn claim(
+        &self,
+        worker_id: &str,
+        now: i64,
+    ) -> Result<Option<ClaimedAssignment>, StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let paused = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'queue_paused'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some_and(|v| v == "1");
+        if paused {
+            return Ok(None);
+        }
+        // One active job per worker.
+        let busy: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM assignments WHERE worker_id = ?1 AND state = 'active' AND expires_at > ?2",
+            params![worker_id, now],
+            |r| r.get(0),
+        )?;
+        if busy > 0 {
+            return Ok(None);
+        }
+        let job: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT id, link, attempts FROM jobs
+                 WHERE state IN ('pending','retrying') AND attempts < max_attempts
+                   AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.job_id = jobs.id AND a.state = 'active')
+                 ORDER BY priority DESC, created_at ASC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((job_id, link, attempts)) = job else {
+            return Ok(None);
+        };
+        let assignment_id = new_id();
+        let lease_token = format!("lse_{}", random_token());
+        let attempt = attempts + 1;
+        let expires = now + self.settings.lease_secs;
+        tx.execute(
+            "INSERT INTO assignments (id, job_id, worker_id, lease_token_hash, attempt, state, assigned_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7)",
+            params![assignment_id, job_id, worker_id, hash_token(&lease_token), attempt, now, expires],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET state = 'assigned', attempts = ?2, worker_id = ?3, updated_at = ?4 WHERE id = ?1",
+            params![job_id, attempt, worker_id, now],
+        )?;
+        tx.execute(
+            "UPDATE workers SET status = 'transferring' WHERE id = ?1",
+            [worker_id],
+        )?;
+        Self::event(
+            &tx,
+            now,
+            Some(&job_id),
+            Some(worker_id),
+            "assigned",
+            Some(&format!("attempt {attempt}")),
+        );
+        tx.commit()?;
+        Ok(Some(ClaimedAssignment {
+            assignment: reborn_protocol::Assignment {
+                job_id,
+                assignment_id,
+                lease_token,
+                attempt: attempt as u32,
+                link,
+                assigned_at: now,
+                lease_expires_at: expires,
+                heartbeat_interval_secs: self.settings.heartbeat_secs,
+            },
+        }))
+    }
+
+    /// Validates the fencing triple inside `tx`; returns the job id.
+    fn check_lease(
+        tx: &rusqlite::Transaction<'_>,
+        worker_id: &str,
+        assignment_id: &str,
+        lease_token: &str,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        let row: Option<(String, String, String, i64)> = tx
+            .query_row(
+                "SELECT job_id, worker_id, state, expires_at FROM assignments WHERE id = ?1 AND lease_token_hash = ?2",
+                params![assignment_id, hash_token(lease_token)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        match row {
+            Some((job, w, state, exp)) if w == worker_id && state == "active" && exp > now => {
+                Ok(job)
+            }
+            Some((_, w, _, _)) if w != worker_id => Err(StoreError::Unauthorized),
+            _ => Err(StoreError::LeaseInvalid),
+        }
+    }
+
+    /// Renews the lease and records progress. `Err(LeaseInvalid)` means the
+    /// worker must stop posting at once.
+    pub fn heartbeat(
+        &self,
+        worker_id: &str,
+        assignment_id: &str,
+        lease_token: &str,
+        p: &reborn_protocol::ProgressReport,
+        source_id: Option<&str>,
+        now: i64,
+    ) -> Result<(i64, Option<reborn_protocol::StopReason>), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = Self::check_lease(&tx, worker_id, assignment_id, lease_token, now)?;
+        let expires = now + self.settings.lease_secs;
+        tx.execute(
+            "UPDATE assignments SET expires_at = ?2, last_heartbeat = ?3 WHERE id = ?1",
+            params![assignment_id, expires, now],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET state = 'running', bytes_total = ?2, bytes_confirmed = ?3, updated_at = ?4,
+                source_id = COALESCE(?5, source_id) WHERE id = ?1",
+            params![job, p.bytes_total as i64, p.bytes_confirmed as i64, now, source_id],
+        )?;
+        // Content already published by another job (same provider id)?
+        let mut stop = None;
+        if let Some(sid) = source_id {
+            let other: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM jobs WHERE source_id = ?1 AND id != ?2 AND state IN ('completed','reused') LIMIT 1",
+                    params![sid, job],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(o) = other {
+                tx.execute(
+                    "UPDATE jobs SET state = 'reused', nzb_id = (SELECT nzb_id FROM jobs WHERE id = ?2), completed_at = ?3,
+                        updated_at = ?3 WHERE id = ?1",
+                    params![job, o, now],
+                )?;
+                tx.execute(
+                    "UPDATE assignments SET state = 'released', ended_at = ?2 WHERE id = ?1",
+                    params![assignment_id, now],
+                )?;
+                Self::event(&tx, now, Some(&job), Some(worker_id), "reused", Some(&o));
+                stop = Some(reborn_protocol::StopReason::AlreadyAvailable);
+            }
+        }
+        tx.commit()?;
+        Ok((expires, stop))
+    }
+
+    /// Stores the NZB and completes the job. Idempotent: repeating the same
+    /// completion for an already-completed assignment succeeds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete(
+        &self,
+        worker_id: &str,
+        req: &reborn_protocol::CompleteRequest,
+        nzb_dir: &Path,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        let nzb = reborn_nzb::Nzb::parse(req.nzb_xml.as_bytes())
+            .map_err(|e| StoreError::Invalid(format!("NZB: {e}")))?;
+        if req.files.len() != nzb.files.len() {
+            return Err(StoreError::Invalid("file list does not match NZB".into()));
+        }
+        for f in &req.files {
+            if f.sha256.len() != 64 || !f.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(StoreError::Invalid("invalid sha256".into()));
+            }
+        }
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Idempotency: already completed by this same assignment?
+        let done: Option<(String, String)> = tx
+            .query_row(
+                "SELECT a.state, j.nzb_id FROM assignments a JOIN jobs j ON j.id = a.job_id
+                 WHERE a.id = ?1 AND a.lease_token_hash = ?2 AND a.worker_id = ?3",
+                params![req.assignment_id, hash_token(&req.lease_token), worker_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((state, nzb_id)) = &done {
+            if state == "completed" {
+                return Ok(nzb_id.clone());
+            }
+        }
+        let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
+        let nzb_id = new_id();
+        let xml_sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(req.nzb_xml.as_bytes()));
+        std::fs::create_dir_all(nzb_dir)
+            .map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
+        let path = nzb_dir.join(format!("{nzb_id}.nzb"));
+        std::fs::write(&path, req.nzb_xml.as_bytes())
+            .map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
+        tx.execute(
+            "INSERT INTO nzbs (id, job_id, provenance, state, size, xml_sha256, created_at)
+             VALUES (?1, ?2, 'local_generated', 'complete', ?3, ?4, ?5)",
+            params![nzb_id, job, req.nzb_xml.len() as i64, xml_sha, now],
+        )?;
+        for f in &req.files {
+            tx.execute(
+                "INSERT INTO catalog_files (job_id, nzb_id, original_name, publish_name, size, sha256, provenance,
+                    confidence, worker_id, published_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'local_generated', 'confirmed', ?7, ?8)",
+                params![job, nzb_id, f.original_name, f.publish_name, f.size as i64, f.sha256.to_ascii_lowercase(), worker_id, now],
+            )?;
+        }
+        tx.execute(
+            "UPDATE assignments SET state = 'completed', ended_at = ?2 WHERE id = ?1",
+            params![req.assignment_id, now],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET state = 'completed', nzb_id = ?2, completed_at = ?3, updated_at = ?3,
+                source_id = COALESCE(?4, source_id), bytes_confirmed = bytes_total WHERE id = ?1",
+            params![job, nzb_id, now, req.source_id],
+        )?;
+        tx.execute(
+            "UPDATE workers SET jobs_completed = jobs_completed + 1, bytes_downloaded = bytes_downloaded + ?2,
+                bytes_uploaded = bytes_uploaded + ?3, status = 'available' WHERE id = ?1",
+            params![worker_id, req.bytes_downloaded as i64, req.bytes_uploaded as i64],
+        )?;
+        Self::event(
+            &tx,
+            now,
+            Some(&job),
+            Some(worker_id),
+            "completed",
+            Some(&nzb_id),
+        );
+        tx.commit()?;
+        Ok(nzb_id)
+    }
+
+    pub fn fail(
+        &self,
+        worker_id: &str,
+        req: &reborn_protocol::FailRequest,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
+        let err = reborn_core::redact(&req.error)
+            .chars()
+            .take(500)
+            .collect::<String>();
+        tx.execute(
+            "UPDATE assignments SET state = 'failed', ended_at = ?2 WHERE id = ?1",
+            params![req.assignment_id, now],
+        )?;
+        tx.execute(
+            "UPDATE jobs SET state = CASE WHEN ?2 AND attempts < max_attempts THEN 'retrying' ELSE 'failed' END,
+                last_error = ?3, worker_id = NULL, updated_at = ?4 WHERE id = ?1",
+            params![job, req.retryable, err, now],
+        )?;
+        tx.execute(
+            "UPDATE workers SET jobs_failed = jobs_failed + 1 WHERE id = ?1",
+            [worker_id],
+        )?;
+        Self::event(&tx, now, Some(&job), Some(worker_id), "failed", Some(&err));
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Expires leases past their deadline and requeues their jobs (or fails
+    /// them when out of attempts). Returns the number of expired leases.
+    pub fn reap_expired(&self, now: i64) -> Result<usize, StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let expired: Vec<(String, String)> = {
+            let mut st = tx.prepare(
+                "SELECT id, job_id FROM assignments WHERE state = 'active' AND expires_at <= ?1",
+            )?;
+            st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        for (a, job) in &expired {
+            tx.execute(
+                "UPDATE assignments SET state = 'expired', ended_at = ?2 WHERE id = ?1",
+                params![a, now],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET state = CASE WHEN attempts < max_attempts THEN 'retrying' ELSE 'failed' END,
+                    last_error = 'lease expired (worker stopped responding)', worker_id = NULL, updated_at = ?2
+                 WHERE id = ?1 AND state IN ('assigned','running')",
+                params![job, now],
+            )?;
+            Self::event(&tx, now, Some(job), None, "lease_expired", Some(a));
+        }
+        tx.commit()?;
+        Ok(expired.len())
+    }
+
+    // ───────────── NZB / catalog / stats ─────────────
+
+    pub fn nzb_path(&self, nzb_dir: &Path, id: &str) -> Result<std::path::PathBuf, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let exists: Option<String> = c
+            .query_row("SELECT id FROM nzbs WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        let id = exists.ok_or(StoreError::NotFound)?;
+        // ids are generated by us ([a-z2-7]); never derived from user input
+        Ok(nzb_dir.join(format!("{id}.nzb")))
+    }
+
+    /// Imports an NZB manually (provenance `manual_import`, confidence
+    /// `unverified` until hashes are provided and verified).
+    pub fn import_nzb(&self, xml: &str, nzb_dir: &Path, now: i64) -> Result<String, StoreError> {
+        let nzb = reborn_nzb::Nzb::parse(xml.as_bytes())
+            .map_err(|e| StoreError::Invalid(format!("NZB: {e}")))?;
+        let id = new_id();
+        std::fs::create_dir_all(nzb_dir).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        std::fs::write(nzb_dir.join(format!("{id}.nzb")), xml)
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO nzbs (id, provenance, state, size, xml_sha256, created_at) VALUES (?1, 'manual_import', 'complete', ?2, ?3, ?4)",
+            params![id, xml.len() as i64, data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(xml.as_bytes())), now],
+        )?;
+        for f in &nzb.files {
+            let name = f
+                .subject
+                .split('"')
+                .nth(1)
+                .unwrap_or(&f.subject)
+                .to_string();
+            tx.execute(
+                "INSERT INTO catalog_files (nzb_id, original_name, publish_name, size, provenance, confidence, published_at)
+                 VALUES (?1, ?2, ?2, ?3, 'manual_import', 'unverified', ?4)",
+                params![id, name, f.segments.iter().map(|s| s.bytes).sum::<u64>() as i64, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn catalog(
+        &self,
+        search: Option<&str>,
+        confidence: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<CatalogRow>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, job_id, nzb_id, original_name, publish_name, size, sha256, provenance, confidence, worker_id, published_at
+             FROM catalog_files WHERE (?1 IS NULL OR original_name LIKE '%' || ?1 || '%' OR sha256 = ?1)
+               AND (?2 IS NULL OR confidence = ?2) ORDER BY published_at DESC LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![search, confidence, limit.clamp(1, 1000)], |r| {
+            Ok(CatalogRow {
+                id: r.get(0)?,
+                job_id: r.get(1)?,
+                nzb_id: r.get(2)?,
+                original_name: r.get(3)?,
+                publish_name: r.get(4)?,
+                size: r.get(5)?,
+                sha256: r.get(6)?,
+                provenance: r.get(7)?,
+                confidence: r.get(8)?,
+                worker_id: r.get(9)?,
+                published_at: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Confirmed catalog entry with exactly this SHA-256 and size.
+    pub fn find_confirmed(
+        &self,
+        sha256: &str,
+        size: u64,
+    ) -> Result<Option<CatalogRow>, StoreError> {
+        Ok(self
+            .catalog(Some(sha256), Some("confirmed"), 50)?
+            .into_iter()
+            .find(|r| r.size == size as i64))
+    }
+
+    pub fn stats(&self, now: i64, offline_after: i64) -> Result<Stats, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let q = |sql: &str| -> Result<i64, StoreError> {
+            Ok(c.query_row(sql, [], |r| r.get::<_, Option<i64>>(0))?
+                .unwrap_or(0))
+        };
+        let online = format!("revoked = 0 AND last_seen > {}", now - offline_after);
+        Ok(Stats {
+            workers_registered: q("SELECT COUNT(*) FROM workers WHERE revoked = 0")?,
+            workers_connected: q(&format!("SELECT COUNT(*) FROM workers WHERE {online}"))?,
+            workers_available: q(&format!(
+                "SELECT COUNT(*) FROM workers WHERE {online} AND status = 'available'"
+            ))?,
+            workers_resting: q(&format!(
+                "SELECT COUNT(*) FROM workers WHERE {online} AND status = 'resting'"
+            ))?,
+            jobs_pending: q("SELECT COUNT(*) FROM jobs WHERE state IN ('pending','retrying')")?,
+            jobs_active: q("SELECT COUNT(*) FROM jobs WHERE state IN ('assigned','running')")?,
+            jobs_completed: q("SELECT COUNT(*) FROM jobs WHERE state = 'completed'")?,
+            jobs_failed: q("SELECT COUNT(*) FROM jobs WHERE state = 'failed'")?,
+            jobs_reused: q("SELECT COUNT(*) FROM jobs WHERE state = 'reused'")?,
+            files_processed: q(
+                "SELECT COUNT(*) FROM catalog_files WHERE provenance = 'local_generated'",
+            )?,
+            bytes_downloaded: q("SELECT SUM(bytes_downloaded) FROM workers")?,
+            bytes_uploaded: q("SELECT SUM(bytes_uploaded) FROM workers")?,
+            nzbs_generated: q("SELECT COUNT(*) FROM nzbs WHERE provenance = 'local_generated'")?,
+            nzbs_imported: q("SELECT COUNT(*) FROM nzbs WHERE provenance = 'manual_import'")?,
+            matches_pending_verification: q(
+                "SELECT COUNT(*) FROM catalog_files WHERE confidence = 'probable'",
+            )?,
+            estimated_bytes_saved: q(
+                "SELECT SUM(c.size) FROM jobs j JOIN catalog_files c ON c.nzb_id = j.nzb_id WHERE j.state = 'reused'",
+            )?,
+        })
+    }
+
+    // ───────────── admin sessions ─────────────
+
+    pub fn create_session(&self, ttl: i64, now: i64) -> Result<(String, String), StoreError> {
+        let token = random_token();
+        let csrf = random_token();
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO admin_sessions (token_hash, csrf, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![hash_token(&token), csrf, now, now + ttl],
+        )?;
+        Ok((token, csrf))
+    }
+
+    /// Returns the CSRF token of a valid session.
+    pub fn session_csrf(&self, token: &str, now: i64) -> Result<String, StoreError> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT csrf FROM admin_sessions WHERE token_hash = ?1 AND expires_at > ?2",
+                params![hash_token(token), now],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::Unauthorized)
+    }
+
+    pub fn delete_session(&self, token: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM admin_sessions WHERE token_hash = ?1",
+            [hash_token(token)],
+        )?;
+        Ok(())
+    }
+}

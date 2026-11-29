@@ -1,0 +1,330 @@
+use reborn_coordinator::store::*;
+use reborn_protocol::{CompleteRequest, CompletedFile, FailRequest, ProgressReport, StopReason};
+use std::collections::HashSet;
+use std::sync::{Arc, Barrier};
+
+const T0: i64 = 1_800_000_000;
+
+fn settings() -> QueueSettings {
+    QueueSettings {
+        lease_secs: 100,
+        heartbeat_secs: 30,
+        max_attempts: 3,
+    }
+}
+
+fn worker(s: &Store, name: &str) -> (String, String) {
+    let e = s.create_enrollment_token("t", 3600, T0).unwrap();
+    s.register_worker(&e, name, "test", "0.1", T0).unwrap()
+}
+
+fn nzb_xml(id: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1" subject="&quot;a.bin&quot; yEnc (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="10" number="1">{id}@x</segment></segments></file></nzb>"#
+    )
+}
+
+fn complete_req(a: &reborn_protocol::Assignment, sha: &str) -> CompleteRequest {
+    CompleteRequest {
+        assignment_id: a.assignment_id.clone(),
+        lease_token: a.lease_token.clone(),
+        nzb_xml: nzb_xml(&a.job_id),
+        files: vec![CompletedFile {
+            original_name: "a.bin".into(),
+            publish_name: "a.bin".into(),
+            size: 10,
+            sha256: sha.into(),
+        }],
+        source_id: None,
+        bytes_downloaded: 10,
+        bytes_uploaded: 12,
+    }
+}
+
+#[test]
+fn import_normalizes_and_deduplicates() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    let text = "# my list\nhttps://hoster.example/a\nhttp://www.hoster.example/a/\nhttps://hoster.example/b,5\n\nnot a link\nmagnet:?xt=urn:btih:C12FE1C06BBA254A9DC9F519B335AA7C1367A88A&dn=x\nc12fe1c06bba254a9dc9f519b335aa7c1367a88a\n";
+    let r = s.import_links(text, 0, T0).unwrap();
+    assert_eq!(
+        r,
+        ImportReport {
+            added: 3,
+            duplicates: 2,
+            invalid: 1
+        }
+    );
+    let jobs = s.list_jobs(None, None, 100, 0).unwrap();
+    assert_eq!(
+        jobs.iter()
+            .find(|j| j.link.ends_with("/b"))
+            .unwrap()
+            .priority,
+        5
+    );
+    // re-import is fully deduplicated
+    assert_eq!(s.import_links(text, 0, T0).unwrap().added, 0);
+}
+
+#[test]
+fn concurrent_claims_never_double_assign_across_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("c.db");
+    let s0 = Store::open(&db, settings()).unwrap();
+    let mut links = String::new();
+    for i in 0..20 {
+        links.push_str(&format!("https://hoster.example/f{i}\n"));
+    }
+    s0.import_links(&links, 0, T0).unwrap();
+    let workers: Vec<_> = (0..50).map(|i| worker(&s0, &format!("w{i}"))).collect();
+    let barrier = Arc::new(Barrier::new(workers.len()));
+    let handles: Vec<_> = workers
+        .into_iter()
+        .map(|(id, _)| {
+            let db = db.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                // independent connection per worker thread
+                let s = Store::open(&db, settings()).unwrap();
+                barrier.wait();
+                s.claim(&id, T0).unwrap().map(|c| c.assignment.job_id)
+            })
+        })
+        .collect();
+    let claimed: Vec<String> = handles
+        .into_iter()
+        .filter_map(|h| h.join().unwrap())
+        .collect();
+    let unique: HashSet<_> = claimed.iter().collect();
+    assert_eq!(claimed.len(), 20, "every job assigned once");
+    assert_eq!(unique.len(), claimed.len(), "no job assigned twice");
+    assert!(s0.claim(&worker(&s0, "late").0, T0).unwrap().is_none());
+}
+
+#[test]
+fn lease_expiry_requeues_and_fences_old_worker() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/x", 0, T0).unwrap();
+    let (w1, _) = worker(&s, "w1");
+    let (w2, _) = worker(&s, "w2");
+    let a1 = s.claim(&w1, T0).unwrap().unwrap().assignment;
+    assert!(s.claim(&w2, T0).unwrap().is_none(), "job is held by w1");
+    // heartbeat renews
+    let (exp, stop) = s
+        .heartbeat(
+            &w1,
+            &a1.assignment_id,
+            &a1.lease_token,
+            &ProgressReport::default(),
+            None,
+            T0 + 50,
+        )
+        .unwrap();
+    assert_eq!(exp, T0 + 150);
+    assert!(stop.is_none());
+    // w1 goes silent; lease expires
+    assert_eq!(s.reap_expired(T0 + 149).unwrap(), 0);
+    assert_eq!(s.reap_expired(T0 + 151).unwrap(), 1);
+    assert_eq!(s.job(&a1.job_id).unwrap().state, "retrying");
+    let a2 = s.claim(&w2, T0 + 152).unwrap().unwrap().assignment;
+    assert_eq!(a2.job_id, a1.job_id);
+    assert_eq!(a2.attempt, 2);
+    // the old worker can no longer update or complete
+    assert!(matches!(
+        s.heartbeat(
+            &w1,
+            &a1.assignment_id,
+            &a1.lease_token,
+            &ProgressReport::default(),
+            None,
+            T0 + 153
+        ),
+        Err(StoreError::LeaseInvalid)
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        s.complete(
+            &w1,
+            &complete_req(&a1, &"a".repeat(64)),
+            dir.path(),
+            T0 + 153
+        ),
+        Err(StoreError::LeaseInvalid)
+    ));
+    // nor use the new worker's lease
+    assert!(matches!(
+        s.heartbeat(
+            &w1,
+            &a2.assignment_id,
+            &a2.lease_token,
+            &ProgressReport::default(),
+            None,
+            T0 + 153
+        ),
+        Err(StoreError::Unauthorized)
+    ));
+    // the new worker completes, idempotently
+    let n1 = s
+        .complete(
+            &w2,
+            &complete_req(&a2, &"b".repeat(64)),
+            dir.path(),
+            T0 + 160,
+        )
+        .unwrap();
+    let n2 = s
+        .complete(
+            &w2,
+            &complete_req(&a2, &"b".repeat(64)),
+            dir.path(),
+            T0 + 161,
+        )
+        .unwrap();
+    assert_eq!(n1, n2);
+    assert_eq!(s.job(&a1.job_id).unwrap().state, "completed");
+    assert!(s.nzb_path(dir.path(), &n1).unwrap().exists());
+    assert_eq!(
+        s.find_confirmed(&"b".repeat(64), 10)
+            .unwrap()
+            .unwrap()
+            .nzb_id,
+        n1
+    );
+}
+
+#[test]
+fn attempts_are_bounded_and_failures_recorded() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/y", 0, T0).unwrap();
+    let (w, _) = worker(&s, "w");
+    for i in 0..3 {
+        let a = s.claim(&w, T0 + i).unwrap().unwrap().assignment;
+        s.fail(
+            &w,
+            &FailRequest {
+                assignment_id: a.assignment_id,
+                lease_token: a.lease_token,
+                error: "boom apikey=SECRET".into(),
+                retryable: true,
+            },
+            T0 + i,
+        )
+        .unwrap();
+    }
+    let j = &s.list_jobs(None, None, 10, 0).unwrap()[0];
+    assert_eq!(j.state, "failed");
+    assert!(
+        !j.last_error.as_ref().unwrap().contains("SECRET"),
+        "errors are redacted"
+    );
+    assert!(s.claim(&w, T0 + 10).unwrap().is_none());
+    s.retry_job(&j.id, T0 + 11).unwrap();
+    assert!(s.claim(&w, T0 + 12).unwrap().is_some());
+}
+
+#[test]
+fn cancel_revoke_and_pause() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/1\nhttps://hoster.example/2", 0, T0)
+        .unwrap();
+    let (w1, tok1) = worker(&s, "w1");
+    let a = s.claim(&w1, T0).unwrap().unwrap().assignment;
+    s.cancel_job(&a.job_id, T0 + 1).unwrap();
+    assert!(matches!(
+        s.heartbeat(
+            &w1,
+            &a.assignment_id,
+            &a.lease_token,
+            &ProgressReport::default(),
+            None,
+            T0 + 2
+        ),
+        Err(StoreError::LeaseInvalid)
+    ));
+    let b = s.claim(&w1, T0 + 3).unwrap().unwrap().assignment;
+    s.revoke_worker(&w1, T0 + 4).unwrap();
+    assert!(matches!(
+        s.authenticate_worker(&tok1, T0 + 5),
+        Err(StoreError::Unauthorized)
+    ));
+    assert_eq!(
+        s.job(&b.job_id).unwrap().state,
+        "retrying",
+        "revocation releases the job"
+    );
+    s.set_queue_paused(true).unwrap();
+    let (w2, _) = worker(&s, "w2");
+    assert!(s.claim(&w2, T0 + 6).unwrap().is_none());
+    s.set_queue_paused(false).unwrap();
+    assert!(s.claim(&w2, T0 + 7).unwrap().is_some());
+}
+
+#[test]
+fn enrollment_tokens_are_single_use_and_expire() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    let e = s.create_enrollment_token("x", 60, T0).unwrap();
+    assert!(s.register_worker(&e, "a", "p", "v", T0 + 1).is_ok());
+    assert!(matches!(
+        s.register_worker(&e, "b", "p", "v", T0 + 2),
+        Err(StoreError::Unauthorized)
+    ));
+    let e2 = s.create_enrollment_token("y", 60, T0).unwrap();
+    assert!(matches!(
+        s.register_worker(&e2, "c", "p", "v", T0 + 61),
+        Err(StoreError::Unauthorized)
+    ));
+}
+
+#[test]
+fn same_source_id_is_reused_not_republished() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links(
+        "https://hoster.example/one\nhttps://mirror.example/one",
+        0,
+        T0,
+    )
+    .unwrap();
+    let (w, _) = worker(&s, "w");
+    let dir = tempfile::tempdir().unwrap();
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    let mut req = complete_req(&a, &"c".repeat(64));
+    req.source_id = Some("btih:abc".into());
+    s.complete(&w, &req, dir.path(), T0 + 1).unwrap();
+    let b = s.claim(&w, T0 + 2).unwrap().unwrap().assignment;
+    let (_, stop) = s
+        .heartbeat(
+            &w,
+            &b.assignment_id,
+            &b.lease_token,
+            &ProgressReport::default(),
+            Some("btih:abc"),
+            T0 + 3,
+        )
+        .unwrap();
+    assert_eq!(stop, Some(StopReason::AlreadyAvailable));
+    assert_eq!(s.job(&b.job_id).unwrap().state, "reused");
+    let st = s.stats(T0 + 3, 300).unwrap();
+    assert_eq!(st.jobs_reused, 1);
+    assert_eq!(st.jobs_completed, 1);
+    assert_eq!(st.estimated_bytes_saved, 10);
+}
+
+#[test]
+fn rejects_invalid_completion_data() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/z", 0, T0).unwrap();
+    let (w, _) = worker(&s, "w");
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    let dir = tempfile::tempdir().unwrap();
+    let mut bad = complete_req(&a, &"d".repeat(64));
+    bad.nzb_xml = "<!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]><nzb/>".into();
+    assert!(matches!(
+        s.complete(&w, &bad, dir.path(), T0),
+        Err(StoreError::Invalid(_))
+    ));
+    let bad2 = complete_req(&a, "not-a-hash");
+    assert!(matches!(
+        s.complete(&w, &bad2, dir.path(), T0),
+        Err(StoreError::Invalid(_))
+    ));
+}

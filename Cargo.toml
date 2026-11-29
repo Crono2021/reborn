@@ -11,6 +11,8 @@ members = [
     "crates/provider-alldebrid",
     "crates/worker",
     "crates/cli",
+    "crates/protocol",
+    "crates/coordinator",
 ]
 
 [workspace.package]
@@ -61,6 +63,8 @@ directories = "6"
 chrono-tz = "0.10"
 rpassword = "7.5"
 reborn-worker = { path = "crates/worker" }
+reborn-protocol = { path = "crates/protocol" }
+reborn-coordinator = { path = "crates/coordinator" }
 tempfile = "3"
 
 [profile.release]

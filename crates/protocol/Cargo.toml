@@ -1,0 +1,10 @@
+[package]
+name = "reborn-protocol"
+description = "Worker <-> coordinator wire protocol (JSON over HTTPS)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { workspace = true }

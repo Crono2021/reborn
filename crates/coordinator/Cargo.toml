@@ -1,0 +1,35 @@
+[package]
+name = "reborn-coordinator"
+description = "Self-hosted coordinator: queue, leases, catalog, NZB storage, admin API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "reborn-coordinator"
+path = "src/main.rs"
+
+[dependencies]
+reborn-core = { workspace = true }
+reborn-nzb = { workspace = true }
+reborn-protocol = { workspace = true }
+reborn-provider-alldebrid = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+rusqlite = { workspace = true }
+rusqlite_migration = { workspace = true }
+chrono = { workspace = true }
+sha2 = { workspace = true }
+data-encoding = { workspace = true }
+
+[dev-dependencies]
+reborn-core = { workspace = true }
+reqwest = { workspace = true }
+tempfile = { workspace = true }
+futures = { workspace = true }

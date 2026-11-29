@@ -1,0 +1,290 @@
+use reborn_coordinator::{api, serve, store};
+use serde_json::{Value, json};
+
+const PW: &str = "correct horse battery staple";
+
+struct Srv {
+    base: String,
+    _dir: tempfile::TempDir,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+async fn start() -> Srv {
+    let dir = tempfile::tempdir().unwrap();
+    let st = store::Store::open(&dir.path().join("c.db"), store::QueueSettings::default()).unwrap();
+    let salt = [7u8; 16];
+    let state = api::state(
+        st,
+        api::AppConfig {
+            nzb_dir: dir.path().join("nzb"),
+            admin_password_hash: api::hash_password(&salt, PW),
+            admin_salt: salt,
+            secure_cookies: false,
+            trust_proxy: false,
+            offline_after_secs: 300,
+            recommended: Default::default(),
+        },
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let _ = serve(l, state).await;
+    });
+    Srv {
+        base,
+        _dir: dir,
+        _task: task,
+    }
+}
+
+fn client() -> reqwest::Client {
+    reborn_core::tls::install_default_provider();
+    reqwest::Client::builder().build().unwrap()
+}
+
+async fn login(c: &reqwest::Client, base: &str) -> (String, String) {
+    let r = c
+        .post(format!("{base}/api/v1/admin/login"))
+        .json(&json!({"password": PW}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let cookie = r
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+    let session = cookie.split(';').next().unwrap().to_string();
+    let csrf = r.json::<Value>().await.unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (session, csrf)
+}
+
+#[tokio::test]
+async fn admin_requires_session_and_csrf() {
+    let s = start().await;
+    let c = client();
+    let r = c
+        .get(format!("{}/api/v1/admin/jobs", s.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let (session, csrf) = login(&c, &s.base).await;
+    let r = c
+        .get(format!("{}/api/v1/admin/jobs", s.base))
+        .header("cookie", &session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers().get("x-frame-options").unwrap(), "DENY");
+    // state change without CSRF header is refused
+    let r = c
+        .post(format!("{}/api/v1/admin/queue/pause", s.base))
+        .header("cookie", &session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = c
+        .post(format!("{}/api/v1/admin/queue/pause", s.base))
+        .header("cookie", &session)
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+}
+
+#[tokio::test]
+async fn login_brute_force_is_throttled() {
+    let s = start().await;
+    let c = client();
+    for _ in 0..5 {
+        let r = c
+            .post(format!("{}/api/v1/admin/login", s.base))
+            .json(&json!({"password": "nope"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+    }
+    // even the right password is refused while locked out
+    let r = c
+        .post(format!("{}/api/v1/admin/login", s.base))
+        .json(&json!({"password": PW}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 429);
+}
+
+#[tokio::test]
+async fn full_worker_flow_over_http() {
+    let s = start().await;
+    let c = client();
+    let (session, csrf) = login(&c, &s.base).await;
+    let admin = |p: &str| {
+        c.post(format!("{}/api/v1/admin{p}", s.base))
+            .header("cookie", &session)
+            .header("x-csrf-token", &csrf)
+    };
+    let r: Value = admin("/jobs/import")
+        .json(&json!({"text": "https://hoster.example/a\nhttps://hoster.example/a"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["added"], 1);
+    assert_eq!(r["duplicates"], 1);
+    let enr: Value = admin("/enrollment-tokens")
+        .json(&json!({"label": "laptop"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let enr = enr["enrollment_token"].as_str().unwrap();
+
+    let w: Value = c
+        .post(format!("{}/api/v1/worker/register", s.base))
+        .json(&json!({"protocol_version": 1, "enrollment_token": enr, "worker_name": "laptop", "platform": "test", "app_version": "0"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = w["worker_token"].as_str().unwrap().to_string();
+
+    // no token / bad token
+    let r = c
+        .post(format!("{}/api/v1/worker/claim", s.base))
+        .json(&json!({"protocol_version": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let r = c
+        .post(format!("{}/api/v1/worker/claim", s.base))
+        .bearer_auth("wkr_fake")
+        .json(&json!({"protocol_version": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+
+    let claim: Value = c
+        .post(format!("{}/api/v1/worker/claim", s.base))
+        .bearer_auth(&token)
+        .json(&json!({"protocol_version": 1}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a = &claim["assignment"];
+    assert_eq!(a["link"], "https://hoster.example/a");
+    let hb: Value = c
+        .post(format!("{}/api/v1/worker/heartbeat", s.base))
+        .bearer_auth(&token)
+        .json(&json!({"assignment_id": a["assignment_id"], "lease_token": a["lease_token"], "progress": {"bytes_total": 10, "bytes_confirmed": 5, "bytes_downloaded": 5, "bytes_uploaded": 6, "segments_total": 2, "segments_confirmed": 1}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hb["stop"].is_null());
+    // wrong lease token → told to stop
+    let hb: Value = c
+        .post(format!("{}/api/v1/worker/heartbeat", s.base))
+        .bearer_auth(&token)
+        .json(&json!({"assignment_id": a["assignment_id"], "lease_token": "lse_wrong", "progress": {"bytes_total": 0, "bytes_confirmed": 0, "bytes_downloaded": 0, "bytes_uploaded": 0, "segments_total": 0, "segments_confirmed": 0}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hb["stop"], "lease_lost");
+
+    let xml = r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1" subject="&quot;a.bin&quot; yEnc (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="10" number="1">m1@x</segment></segments></file></nzb>"#;
+    let done: Value = c
+        .post(format!("{}/api/v1/worker/complete", s.base))
+        .bearer_auth(&token)
+        .json(&json!({"assignment_id": a["assignment_id"], "lease_token": a["lease_token"], "nzb_xml": xml,
+            "files": [{"original_name": "a.bin", "publish_name": "a.bin", "size": 10, "sha256": "e".repeat(64)}],
+            "source_id": null, "bytes_downloaded": 10, "bytes_uploaded": 12}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nzb_id = done["nzb_id"].as_str().unwrap();
+    let r = c
+        .get(format!("{}/api/v1/admin/nzbs/{nzb_id}", s.base))
+        .header("cookie", &session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.text().await.unwrap(), xml);
+    // path traversal attempts never reach the filesystem
+    let r = c
+        .get(format!("{}/api/v1/admin/nzbs/..%2F..%2Fc.db", s.base))
+        .header("cookie", &session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let stats: Value = c
+        .get(format!("{}/api/v1/admin/stats", s.base))
+        .header("cookie", &session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["jobs_completed"], 1);
+    assert_eq!(stats["bytes_uploaded"], 12);
+    // worker list never exposes token hashes
+    let wl = c
+        .get(format!("{}/api/v1/admin/workers", s.base))
+        .header("cookie", &session)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!wl.contains("token"));
+}
+
+#[tokio::test]
+async fn oversized_requests_are_rejected() {
+    let s = start().await;
+    let c = client();
+    let big = "x".repeat(2 * 1024 * 1024);
+    let r = c
+        .post(format!("{}/api/v1/worker/register", s.base))
+        .header("content-type", "application/json")
+        .body(format!("{{\"a\":\"{big}\"}}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
+}

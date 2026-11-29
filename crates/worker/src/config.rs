@@ -218,10 +218,10 @@ impl WorkerConfig {
                 return inv(format!("profile '{}': invalid newsgroup", p.name));
             }
         }
-        if let Some(a) = &self.active_usenet_profile {
-            if !self.usenet_profiles.iter().any(|p| &p.name == a) {
-                return inv(format!("active profile '{a}' does not exist"));
-            }
+        if let Some(a) = &self.active_usenet_profile
+            && !self.usenet_profiles.iter().any(|p| &p.name == a)
+        {
+            return inv(format!("active profile '{a}' does not exist"));
         }
         self.schedule.validate().map_err(ConfigError::Invalid)?;
         Ok(())
@@ -234,6 +234,7 @@ impl WorkerConfig {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 
