@@ -557,12 +557,33 @@ async fn probe(ctx: &WorkerContext, link: &str, full: bool, limit_mb: u64) -> Re
         let src = reborn_worker::runner::open_source(&provider, &resolved, i)
             .await
             .map_err(e2s)?;
+        // Name as reported by each source (the URL itself is never printed).
+        let unlock_name = match &f.source_file_id {
+            Some(l) => provider
+                .client()
+                .download_url(l)
+                .await
+                .ok()
+                .and_then(|(_, u)| u.filename),
+            None => None,
+        };
         let start = std::time::Instant::now();
         let mut opened = src.open(0).await.map_err(|e| e.to_string())?;
         println!(
             "    range support advertised: {} · etag: {}",
             opened.range_supported,
             opened.validators.etag.is_some()
+        );
+        let show = |n: &Option<String>| n.clone().map_or("-".to_string(), |n| format!("{n:?}"));
+        println!("    name · link/infos:          {:?}", f.name);
+        println!("    name · link/unlock:         {}", show(&unlock_name));
+        println!(
+            "    name · Content-Disposition: {}",
+            show(&opened.name_hints.content_disposition)
+        );
+        println!(
+            "    name · URL path:            {}",
+            show(&opened.name_hints.url_path)
         );
         let mut sha = ResumableSha256::new();
         let mut peak = 0u64;

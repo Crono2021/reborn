@@ -50,6 +50,13 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   `SourceChanged`, el worker usa el tamaño que da el servidor de descarga para
   los archivos no terminados. **Simulado** (mock que anuncia 42 bytes); sin
   validar contra el caso real ni conocer aún por qué AllDebrid anunció 42.
+- Nombre de archivo de relleno de AllDebrid (visto en real: `link/infos`
+  devolvió "alldebrid.com for a fast premium link generator" para un `.mkv`
+  de 1fichier): el resolver busca el nombre real en `link/unlock`, luego en
+  `Content-Disposition` y luego en la URL de descarga. **Simulado** (mock). En
+  real (2026-11-30) el mismo enlace dio el nombre correcto por las tres vías
+  (`reborn probe` muestra ahora las tres), así que el relleno es puntual y no
+  se ha podido reproducir.
 - Revisión de seguridad independiente: 0 críticos/altos; 6 defectos medios/bajos corregidos con pruebas (ver docs/security.md).
 
 ## Bloqueos (requieren al usuario)

@@ -515,6 +515,14 @@ impl AllDebridClient {
     }
 }
 
+/// True when AllDebrid gave no usable file name: empty, or its own
+/// advertising text (seen for real: "alldebrid.com for a fast premium link
+/// generator").
+pub fn is_placeholder_name(name: &str) -> bool {
+    let n = name.trim();
+    n.is_empty() || n.to_ascii_lowercase().contains("alldebrid")
+}
+
 /// Flattens the magnet file tree into (folders, name, size, link).
 pub fn flatten_tree(nodes: &[FileNode]) -> Vec<(Vec<String>, String, Option<u64>, String)> {
     fn walk(
@@ -640,20 +648,45 @@ impl AllDebridProvider {
             }
             Some(e) => return Err(map_error(e)),
         }
+        let mut files = Vec::with_capacity(links.len());
+        for i in links {
+            let name = match i.filename.filter(|n| !is_placeholder_name(n)) {
+                Some(n) => n,
+                None => self
+                    .real_name(&i.link)
+                    .await
+                    .unwrap_or_else(|| "file".into()),
+            };
+            files.push(SourceFile {
+                name,
+                path: vec![],
+                size: i.size,
+                source_file_id: Some(i.link),
+            });
+        }
         Ok(ResolvedLink {
             provider: "alldebrid".into(),
             normalized_link: normalized,
             source_id: None,
-            files: links
-                .into_iter()
-                .map(|i| SourceFile {
-                    name: i.filename.unwrap_or_else(|| "file".into()),
-                    path: vec![],
-                    size: i.size,
-                    source_file_id: Some(i.link),
-                })
-                .collect(),
+            files,
         })
+    }
+
+    /// Real file name when `link/infos` gave none or a placeholder: the
+    /// `link/unlock` name, then the download server's `Content-Disposition`,
+    /// then the last segment of the download URL. Only headers are read.
+    async fn real_name(&self, hoster_link: &str) -> Option<String> {
+        let (url, unlocked) = self.client.download_url(hoster_link).await.ok()?;
+        if let Some(n) = unlocked.filename.filter(|n| !is_placeholder_name(n)) {
+            return Some(n);
+        }
+        let src =
+            HttpByteSource::with_client(self.client.http.clone(), url, self.client.cfg.policy);
+        let hints = src.open(0).await.ok()?.name_hints;
+        [hints.content_disposition, hints.url_path]
+            .into_iter()
+            .flatten()
+            .find(|n| !is_placeholder_name(n))
     }
 }
 

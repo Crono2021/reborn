@@ -25,6 +25,8 @@ pub struct FileSpec {
     pub failures_remaining: u32,
     /// Approximate per-response throttle in bytes/second (0 = none).
     pub throttle_bps: u64,
+    /// `Content-Disposition` header value to send, if any.
+    pub content_disposition: Option<String>,
 }
 
 impl FileSpec {
@@ -37,6 +39,7 @@ impl FileSpec {
             fail_after_bytes: None,
             failures_remaining: 0,
             throttle_bps: 0,
+            content_disposition: None,
         }
     }
 }
@@ -193,6 +196,12 @@ async fn serve(
     }
     if let Some(e) = &spec.etag {
         h.insert(header::ETAG, HeaderValue::from_str(e).unwrap());
+    }
+    if let Some(cd) = &spec.content_disposition {
+        h.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_str(cd).unwrap(),
+        );
     }
     resp
 }

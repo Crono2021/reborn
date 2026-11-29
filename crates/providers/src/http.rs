@@ -1,13 +1,14 @@
 //! Streaming HTTP(S) byte source with Range support detection.
 
 use crate::net_guard::{NetPolicy, check_url, guarded_client};
-use crate::{ByteSource, OpenedStream, SourceError, Validators};
+use crate::{ByteSource, NameHints, OpenedStream, SourceError, Validators};
 use async_trait::async_trait;
 use futures::StreamExt;
 use reborn_core::Secret;
 use reqwest::StatusCode;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE, RETRY_AFTER,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE,
+    RETRY_AFTER,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -142,19 +143,118 @@ impl ByteSource for HttpByteSource {
             }
             s => return Err(SourceError::Unexpected(format!("HTTP {}", s.as_u16()))),
         };
+        let name_hints = NameHints {
+            content_disposition: header_str(&h, CONTENT_DISPOSITION)
+                .as_deref()
+                .and_then(content_disposition_name),
+            url_path: url_file_name(resp.url()),
+        };
         let stream = resp.bytes_stream().map(|r| r.map_err(net_err)).boxed();
         Ok(OpenedStream {
             stream,
             start_offset,
             validators,
             range_supported,
+            name_hints,
         })
     }
+}
+
+/// Decodes `%XX` escapes; `None` if the result is not valid UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Some(v) = s
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn non_empty(s: String) -> Option<String> {
+    let t = s.trim().to_string();
+    (!t.is_empty()).then_some(t)
+}
+
+/// File name from a `Content-Disposition` header value.
+pub fn content_disposition_name(v: &str) -> Option<String> {
+    let mut plain = None;
+    for part in v.split(';').map(str::trim) {
+        let Some((k, val)) = part.split_once('=') else {
+            continue;
+        };
+        let k = k.trim().to_ascii_lowercase();
+        let val = val.trim();
+        if k == "filename*" {
+            // RFC 5987: charset'lang'percent-encoded
+            if let Some((charset, rest)) = val.split_once('\'')
+                && let Some((_, enc)) = rest.split_once('\'')
+                && charset.eq_ignore_ascii_case("utf-8")
+                && let Some(n) = percent_decode(enc).and_then(non_empty)
+            {
+                return Some(n);
+            }
+        } else if k == "filename" {
+            plain = non_empty(val.trim_matches('"').to_string());
+        }
+    }
+    plain
+}
+
+/// Last non-empty path segment of a URL, percent-decoded.
+pub fn url_file_name(url: &reqwest::Url) -> Option<String> {
+    url.path_segments()?
+        .rev()
+        .find(|s| !s.is_empty())
+        .and_then(percent_decode)
+        .and_then(non_empty)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_disposition_names() {
+        assert_eq!(
+            content_disposition_name("attachment; filename=\"Movie.2026.mkv\"").as_deref(),
+            Some("Movie.2026.mkv")
+        );
+        assert_eq!(
+            content_disposition_name(
+                "attachment; filename=\"fallback.mkv\"; filename*=UTF-8''Pel%C3%ADcula%20.mkv"
+            )
+            .as_deref(),
+            Some("Película .mkv")
+        );
+        assert_eq!(content_disposition_name("inline"), None);
+        assert_eq!(content_disposition_name("attachment; filename=\"\""), None);
+    }
+
+    #[test]
+    fn url_file_names() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert_eq!(
+            url_file_name(&u("https://a.debrid.it/dl/tok/My%20File.part1.rar")).as_deref(),
+            Some("My File.part1.rar")
+        );
+        assert_eq!(
+            url_file_name(&u("https://h.example/dir/name.bin/")).as_deref(),
+            Some("name.bin")
+        );
+        assert_eq!(url_file_name(&u("https://h.example/")), None);
+    }
     use reborn_testkit::http_origin::{FileSpec, HttpOrigin};
     use reborn_testkit::synthetic;
 

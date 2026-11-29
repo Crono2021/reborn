@@ -44,6 +44,8 @@ pub struct MockMagnet {
 pub struct AdState {
     pub links: Mutex<HashMap<String, MockLink>>,
     pub unlock_counts: Mutex<HashMap<String, usize>>,
+    /// `filename` returned by `link/unlock` when it differs from `link/infos`.
+    pub unlock_filenames: Mutex<HashMap<String, String>>,
     pub redirectors: Mutex<HashMap<String, Vec<String>>>,
     pub magnets: Mutex<HashMap<String, MockMagnet>>,
     delayed: Mutex<HashMap<String, (String, u32)>>,
@@ -99,6 +101,15 @@ impl AllDebridMock {
             .lock()
             .unwrap()
             .insert(hoster_link.to_string(), link);
+    }
+
+    /// Makes `link/unlock` report a different file name than `link/infos`.
+    pub fn set_unlock_filename(&self, hoster_link: &str, name: &str) {
+        self.state
+            .unlock_filenames
+            .lock()
+            .unwrap()
+            .insert(hoster_link.to_string(), name.to_string());
     }
 
     pub fn add_redirector(&self, link: &str, targets: Vec<String>) {
@@ -242,6 +253,10 @@ async fn unlock(State(st): State<Arc<AdState>>, headers: HeaderMap, body: Bytes)
     };
     if let Some(e) = &m.error {
         return err(e, "error");
+    }
+    let mut m = m;
+    if let Some(n) = st.unlock_filenames.lock().unwrap().get(&link) {
+        m.filename = n.clone();
     }
     let n = {
         let mut c = st.unlock_counts.lock().unwrap();

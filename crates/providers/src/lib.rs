@@ -117,6 +117,17 @@ pub struct OpenedStream {
     pub start_offset: u64,
     pub validators: Validators,
     pub range_supported: bool,
+    /// File names the download server suggests (diagnostics / fallback).
+    pub name_hints: NameHints,
+}
+
+/// File names suggested by the HTTP response itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NameHints {
+    /// From `Content-Disposition` (`filename*=` preferred over `filename=`).
+    pub content_disposition: Option<String>,
+    /// Last path segment of the final URL (after redirects), percent-decoded.
+    pub url_path: Option<String>,
 }
 
 /// A file that can be streamed from any offset (when the origin permits).

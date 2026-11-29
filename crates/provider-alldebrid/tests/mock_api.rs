@@ -314,3 +314,67 @@ async fn api_key_never_in_url_and_strict_policy_blocks_mock() {
     let dbg = format!("{:?}", AllDebridConfig::new(Secret::new("supersecret")));
     assert!(!dbg.contains("supersecret"));
 }
+
+const AD_PLACEHOLDER: &str = "alldebrid.com for a fast premium link generator";
+
+#[tokio::test]
+async fn placeholder_name_is_replaced_by_the_real_one() {
+    let m = AllDebridMock::start().await;
+    let o = HttpOrigin::start().await;
+    let p = provider(&m, MOCK_API_KEY);
+    let add = |link: &str, url: String| {
+        m.add_link(
+            link,
+            MockLink {
+                filename: AD_PLACEHOLDER.into(),
+                size: 1000,
+                download_urls: vec![url],
+                delayed_polls: 0,
+                error: None,
+            },
+        )
+    };
+    // 1. link/unlock has the real name
+    add("https://h.example/a", o.add("a", FileSpec::new(1000, 1)));
+    m.set_unlock_filename("https://h.example/a", "Atmósfera cero (1981).mkv");
+    // 2. only Content-Disposition has it
+    let mut spec = FileSpec::new(1000, 2);
+    spec.content_disposition = Some("attachment; filename*=UTF-8''Pel%C3%ADcula.mkv".into());
+    add("https://h.example/b", o.add("b", spec));
+    // 3. only the download URL path has it
+    add(
+        "https://h.example/c",
+        o.add("Serie.S01E01.mkv", FileSpec::new(1000, 3)),
+    );
+    // 4. nothing better anywhere: generic name, never the advertising text
+    add(
+        "https://h.example/d",
+        o.add("alldebrid.com", FileSpec::new(1000, 4)),
+    );
+
+    for (link, want) in [
+        ("https://h.example/a", "Atmósfera cero (1981).mkv"),
+        ("https://h.example/b", "Película.mkv"),
+        ("https://h.example/c", "Serie.S01E01.mkv"),
+        ("https://h.example/d", "file"),
+    ] {
+        let r = p.resolve(link).await.unwrap();
+        assert_eq!(r.files[0].name, want, "{link}");
+    }
+    // a normal name costs no extra unlock
+    m.add_link(
+        "https://h.example/e",
+        MockLink {
+            filename: "Normal.mkv".into(),
+            size: 1000,
+            download_urls: vec![o.add("e", FileSpec::new(1000, 5))],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    assert_eq!(
+        p.resolve("https://h.example/e").await.unwrap().files[0].name,
+        "Normal.mkv"
+    );
+    assert_eq!(m.unlock_count("https://h.example/e"), 0);
+}

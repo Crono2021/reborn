@@ -46,6 +46,8 @@ export default function Settings({ onSaved }: { onSaved: () => void }) {
   const setS = (p: Partial<typeof s>) => setCfg({ ...cfg, schedule: { ...s, ...p } });
   const win = s.allowed_windows[0];
   const profile = cfg.usenet_profiles.find((p) => p.name === cfg.active_usenet_profile);
+  const setP = (patch: Partial<NonNullable<typeof profile>>) =>
+    profile && setCfg({ ...cfg, usenet_profiles: cfg.usenet_profiles.map((p) => (p.name === profile.name ? { ...p, ...patch } : p)) });
 
   const save = async () => {
     try {
@@ -166,14 +168,46 @@ export default function Settings({ onSaved }: { onSaved: () => void }) {
                 min={100}
                 max={4096}
                 value={Math.round(profile.segment_size / 1024)}
-                onChange={(e) =>
-                  setCfg({ ...cfg, usenet_profiles: cfg.usenet_profiles.map((p) => (p.name === profile.name ? { ...p, segment_size: Number(e.target.value) * 1024 } : p)) })
-                }
+                onChange={(e) => setP({ segment_size: Number(e.target.value) * 1024 })}
               />
             </div>
           )}
         </div>
       </Card>
+      {profile && (
+        <Card>
+          <CardTitle>{t("set.usenet")}</CardTitle>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <Label>{t("wizard.host")}</Label>
+              <Input value={profile.host} onChange={(e) => setP({ host: e.target.value.trim() })} />
+            </div>
+            <div>
+              <Label>{t("wizard.port")}</Label>
+              <Input type="number" min={1} max={65535} value={profile.port} onChange={(e) => setP({ port: Number(e.target.value) })} />
+            </div>
+            <div>
+              <Label>{t("wizard.user")}</Label>
+              <Input autoComplete="off" value={profile.username ?? ""} onChange={(e) => setP({ username: e.target.value.trim() || null })} />
+            </div>
+            <div>
+              <Label>{t("wizard.conns")}</Label>
+              <Input type="number" min={1} max={100} value={profile.max_connections} onChange={(e) => setP({ max_connections: Number(e.target.value) })} />
+            </div>
+            <div className="sm:col-span-2">
+              <Label>{t("set.groups")}</Label>
+              <Input
+                value={profile.newsgroups.join(", ")}
+                onChange={(e) => setP({ newsgroups: e.target.value.split(",").map((g) => g.trim()).filter(Boolean) })}
+              />
+            </div>
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={profile.tls} onChange={(e) => setP({ tls: e.target.checked })} />
+              {t("wizard.tls")}
+            </label>
+          </div>
+        </Card>
+      )}
       <Card>
         <CardTitle>{t("set.accounts")}</CardTitle>
         <div className="grid gap-3 sm:grid-cols-2">
