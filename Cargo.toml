@@ -9,6 +9,8 @@ members = [
     "crates/providers",
     "crates/transfer",
     "crates/provider-alldebrid",
+    "crates/worker",
+    "crates/cli",
 ]
 
 [workspace.package]
@@ -54,6 +56,11 @@ rusqlite_migration = "2.9"
 clap = { version = "4.6", features = ["derive", "env"] }
 axum = "0.8"
 memory-stats = "1.2"
+keyring = "4.2"
+directories = "6"
+chrono-tz = "0.10"
+rpassword = "7.5"
+reborn-worker = { path = "crates/worker" }
 tempfile = "3"
 
 [profile.release]

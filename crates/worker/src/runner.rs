@@ -1,0 +1,417 @@
+//! Standalone mode: link → AllDebrid → engine → NZB + manifest on disk.
+//! The same runner executes coordinator jobs (the coordinator only supplies
+//! the link and receives the NZB).
+
+use crate::config::{Paths, UsenetProfile, WorkerConfig, write_private};
+use crate::schedule::{Availability, Scheduler};
+use crate::secrets::{SecretStore, names};
+use reborn_core::Secret;
+use reborn_nntp::NntpConfig;
+use reborn_provider_alldebrid::{AllDebridConfig, AllDebridProvider};
+use reborn_providers::net_guard::NetPolicy;
+use reborn_providers::{ByteSource, SourceError, SourceProvider};
+use reborn_transfer::engine::FileInput;
+use reborn_transfer::*;
+use sha2::Digest;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+#[derive(Debug, thiserror::Error)]
+pub enum WorkerError {
+    #[error("not configured: {0}")]
+    NotConfigured(String),
+    #[error("account problem, worker stopped: {0}")]
+    AccountProblem(String),
+    #[error("source: {0}")]
+    Source(#[from] SourceError),
+    #[error("transfer: {0}")]
+    Transfer(#[from] TransferError),
+    #[error("secrets: {0}")]
+    Secrets(#[from] crate::secrets::SecretError),
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl WorkerError {
+    pub fn is_account_problem(&self) -> bool {
+        match self {
+            WorkerError::AccountProblem(_) => true,
+            WorkerError::Source(e) => e.is_account_problem(),
+            WorkerError::Transfer(e) => e.is_account_problem(),
+            _ => false,
+        }
+    }
+}
+
+/// Test hooks: point AllDebrid at a mock and relax the network policy.
+#[derive(Debug, Clone)]
+pub struct Overrides {
+    pub alldebrid_base_url: Option<String>,
+    pub policy: NetPolicy,
+    pub retry_base: Duration,
+    pub schedule_tick: Duration,
+}
+
+impl Default for Overrides {
+    fn default() -> Self {
+        Self {
+            alldebrid_base_url: None,
+            policy: NetPolicy::STRICT,
+            retry_base: Duration::from_secs(15),
+            schedule_tick: Duration::from_secs(15),
+        }
+    }
+}
+
+pub struct WorkerContext {
+    pub paths: Paths,
+    pub config: WorkerConfig,
+    pub secrets: Arc<dyn SecretStore>,
+    pub limits: Arc<Limits>,
+    pub store: CheckpointStore,
+    pub scheduler: Arc<tokio::sync::Mutex<Scheduler>>,
+    pub overrides: Overrides,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobResult {
+    pub job_id: String,
+    pub nzb_path: PathBuf,
+    pub manifest_path: PathBuf,
+    pub outcome: JobOutcome,
+}
+
+/// Stable 128-bit hex id from parts.
+pub fn stable_id(parts: &[&str]) -> String {
+    let mut h = sha2::Sha256::new();
+    for p in parts {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p.as_bytes());
+    }
+    data_encoding::HEXLOWER.encode(&h.finalize()[..16])
+}
+
+impl WorkerContext {
+    pub fn open(
+        paths: Paths,
+        config: WorkerConfig,
+        secrets: Arc<dyn SecretStore>,
+    ) -> Result<Self, WorkerError> {
+        std::fs::create_dir_all(&paths.data_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&paths.data_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let store = CheckpointStore::open(&paths.checkpoint_db())
+            .map_err(|e| WorkerError::Other(e.to_string()))?;
+        let limits = Arc::new(Limits::new(config.limits.download, config.limits.upload));
+        let scheduler = Scheduler::load(config.schedule.clone(), &paths.counters_file());
+        Ok(Self {
+            paths,
+            config,
+            secrets,
+            limits,
+            store,
+            scheduler: Arc::new(tokio::sync::Mutex::new(scheduler)),
+            overrides: Overrides::default(),
+        })
+    }
+
+    pub fn alldebrid(&self) -> Result<AllDebridProvider, WorkerError> {
+        let key = self
+            .secrets
+            .get(names::ALLDEBRID_API_KEY)?
+            .ok_or_else(|| WorkerError::NotConfigured("AllDebrid API key".into()))?;
+        let mut cfg = AllDebridConfig::new(key);
+        if let Some(b) = &self.overrides.alldebrid_base_url {
+            cfg.base_url = b.clone();
+        }
+        cfg.policy = self.overrides.policy;
+        Ok(AllDebridProvider::new(cfg)?)
+    }
+
+    pub fn profile(&self) -> Result<&UsenetProfile, WorkerError> {
+        self.config
+            .active_profile()
+            .ok_or_else(|| WorkerError::NotConfigured("Usenet profile".into()))
+    }
+
+    pub fn nntp_config(&self, p: &UsenetProfile) -> Result<NntpConfig, WorkerError> {
+        let mut c = NntpConfig::new(&p.host, p.port, p.tls);
+        c.ca_pem = p.ca_pem.clone();
+        if let Some(u) = &p.username {
+            let pass = self
+                .secrets
+                .get(&names::usenet_password(&p.name))?
+                .ok_or_else(|| {
+                    WorkerError::NotConfigured(format!("password for Usenet profile '{}'", p.name))
+                })?;
+            c = c.with_credentials(u, pass);
+        }
+        Ok(c)
+    }
+
+    fn engine(&self) -> Result<Engine, WorkerError> {
+        let p = self.profile()?;
+        let cfg = EngineConfig {
+            segment_size: p.segment_size.0,
+            buffer_budget: self.config.limits.buffer_budget.0,
+            nntp_connections: p.max_connections,
+            newsgroups: p.newsgroups.clone(),
+            poster: p.poster.clone(),
+            message_id_domain: p.message_id_domain.clone(),
+            naming: self.config.naming,
+            ..Default::default()
+        };
+        Ok(Engine::new(
+            cfg,
+            self.nntp_config(p)?,
+            self.store.clone(),
+            Arc::clone(&self.limits),
+        )?)
+    }
+
+    pub fn output_dir(&self) -> PathBuf {
+        self.config
+            .output_dir
+            .clone()
+            .unwrap_or_else(|| self.paths.default_output_dir())
+    }
+
+    /// Current availability according to breaks/quotas/schedule.
+    pub async fn availability(&self) -> Availability {
+        self.scheduler.lock().await.availability(chrono::Utc::now())
+    }
+
+    /// Transfers every file behind `link`. `max_attempts` limits automatic
+    /// resumptions after retryable errors (network, expired URLs, 429).
+    pub async fn run_link(
+        &self,
+        link: &str,
+        control: &TransferControl,
+        progress_out: Option<Arc<std::sync::Mutex<Vec<Arc<Progress>>>>>,
+        max_attempts: u32,
+    ) -> Result<JobResult, WorkerError> {
+        let provider = self.alldebrid()?;
+        let engine = self.engine()?;
+        let resolved = self
+            .with_retries(max_attempts, || provider.resolve(link))
+            .await?;
+        let job_id = stable_id(&["job", &resolved.normalized_link]);
+        let count = resolved.files.len();
+        let progress: Vec<Arc<Progress>> =
+            (0..count).map(|_| Arc::new(Progress::default())).collect();
+        if let Some(p) = &progress_out {
+            *p.lock().unwrap() = progress.clone();
+        }
+
+        let accounted = Arc::new(std::sync::Mutex::new((0u64, 0u64)));
+        let started = std::time::Instant::now();
+        let supervisor =
+            self.spawn_supervisor(control.clone(), progress.clone(), Arc::clone(&accounted));
+        let result = async {
+            let mut attempt = 0;
+            loop {
+                let mut inputs = Vec::with_capacity(count);
+                for (i, f) in resolved.files.iter().enumerate() {
+                    let size = f.size.ok_or_else(|| WorkerError::Other(format!("size of '{}' unknown", f.name)))?;
+                    let src: Arc<dyn ByteSource> = Arc::from(provider.open_file(&resolved, i).await?);
+                    inputs.push(FileInput {
+                        file_id: stable_id(&["file", &job_id, &i.to_string(), &f.name, &size.to_string()]),
+                        job_id: job_id.clone(),
+                        file_index: i,
+                        file_count: count,
+                        original_name: f.name.clone(),
+                        path: f.path.clone(),
+                        size,
+                        source: src,
+                    });
+                }
+                let title = resolved.files.first().map(|f| f.name.clone());
+                match transfer_job(&engine, &job_id, title.as_deref(), inputs, control, &progress).await {
+                    Ok(o) => return Ok(o),
+                    Err(e) if e.is_account_problem() => return Err(WorkerError::AccountProblem(e.to_string())),
+                    Err(e) if e.is_retryable() && attempt + 1 < max_attempts && !control.is_cancelled() => {
+                        attempt += 1;
+                        tracing::warn!(attempt, error = %e, "transfer interrupted; resuming from checkpoint");
+                        tokio::time::sleep(self.overrides.retry_base * attempt).await;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        .await;
+        supervisor.abort();
+        let outcome = {
+            // Account the traffic not yet seen by the supervisor.
+            let mut s = self.scheduler.lock().await;
+            let tail = started.elapsed().as_secs() % self.overrides.schedule_tick.as_secs().max(1);
+            account(&mut s, &progress, &accounted, tail);
+            let outcome = result;
+            if outcome.is_ok() {
+                s.record_job_finished(chrono::Utc::now());
+            }
+            let _ = s.save(&self.paths.counters_file());
+            outcome?
+        };
+        self.export(job_id, outcome)
+    }
+
+    async fn with_retries<T, F, Fut>(&self, max_attempts: u32, mut f: F) -> Result<T, WorkerError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, SourceError>>,
+    {
+        let mut attempt = 0;
+        loop {
+            match f().await {
+                Ok(v) => return Ok(v),
+                Err(e) if e.is_account_problem() => {
+                    return Err(WorkerError::AccountProblem(e.to_string()));
+                }
+                Err(e) if e.is_transient() && attempt + 1 < max_attempts => {
+                    attempt += 1;
+                    let wait = match &e {
+                        SourceError::RateLimited {
+                            retry_after_secs: Some(s),
+                        } => Duration::from_secs(*s),
+                        _ => self.overrides.retry_base * attempt,
+                    };
+                    tokio::time::sleep(wait).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Pauses the transfer whenever breaks/quotas/schedule require it and
+    /// resumes it afterwards; accounts traffic into the persisted counters.
+    fn spawn_supervisor(
+        &self,
+        control: TransferControl,
+        progress: Vec<Arc<Progress>>,
+        accounted: Arc<std::sync::Mutex<(u64, u64)>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let sched = Arc::clone(&self.scheduler);
+        let file = self.paths.counters_file();
+        let tick = self.overrides.schedule_tick;
+        tokio::spawn(async move {
+            let mut paused_by_us = false;
+            loop {
+                tokio::time::sleep(tick).await;
+                let now = chrono::Utc::now();
+                let mut s = sched.lock().await;
+                let active = if paused_by_us { 0 } else { tick.as_secs() };
+                account(&mut s, &progress, &accounted, active);
+                let avail = s.availability(now);
+                let _ = s.save(&file);
+                drop(s);
+                match (avail.is_available(), paused_by_us) {
+                    (false, false) => {
+                        tracing::info!(?avail, "pausing transfer (schedule/quota/break)");
+                        control.pause();
+                        paused_by_us = true;
+                    }
+                    (true, true) => {
+                        control.resume();
+                        paused_by_us = false;
+                    }
+                    _ => {}
+                }
+            }
+        })
+    }
+
+    fn export(&self, job_id: String, outcome: JobOutcome) -> Result<JobResult, WorkerError> {
+        let dir = self.output_dir();
+        std::fs::create_dir_all(&dir)?;
+        let base = match self.config.naming {
+            NamingMode::Original => {
+                let n = reborn_transfer::naming::sanitize_file_name(
+                    &outcome.manifest.files[0].original_name,
+                );
+                if n.is_empty() {
+                    job_id.clone()
+                } else {
+                    format!("{n}-{}", &job_id[..8])
+                }
+            }
+            NamingMode::Random => job_id.clone(),
+        };
+        let nzb_path = dir.join(format!("{base}.nzb"));
+        let manifest_path = dir.join(format!("{base}.manifest.json"));
+        let xml = outcome
+            .nzb
+            .to_xml()
+            .map_err(|e| WorkerError::Other(e.to_string()))?;
+        write_private(&nzb_path, xml.as_bytes())?;
+        write_private(
+            &manifest_path,
+            &serde_json::to_vec_pretty(&outcome.manifest).unwrap(),
+        )?;
+        Ok(JobResult {
+            job_id,
+            nzb_path,
+            manifest_path,
+            outcome,
+        })
+    }
+}
+
+fn account(
+    s: &mut Scheduler,
+    progress: &[Arc<Progress>],
+    accounted: &std::sync::Mutex<(u64, u64)>,
+    active_secs: u64,
+) {
+    let (d, u) = totals(progress);
+    let mut last = accounted.lock().unwrap();
+    s.record_activity(
+        chrono::Utc::now(),
+        d.saturating_sub(last.0),
+        u.saturating_sub(last.1),
+        active_secs,
+    );
+    *last = (d, u);
+}
+
+fn totals(p: &[Arc<Progress>]) -> (u64, u64) {
+    p.iter().fold((0, 0), |(d, u), x| {
+        (
+            d + x.bytes_downloaded.load(Ordering::Relaxed),
+            u + x.bytes_uploaded.load(Ordering::Relaxed),
+        )
+    })
+}
+
+/// Validates the AllDebrid key without starting any transfer.
+pub async fn check_alldebrid(
+    ctx: &WorkerContext,
+) -> Result<reborn_provider_alldebrid::AccountInfo, WorkerError> {
+    Ok(ctx.alldebrid()?.client().account().await?)
+}
+
+/// Connects/authenticates to the active Usenet profile without posting.
+pub async fn check_usenet(
+    ctx: &WorkerContext,
+) -> Result<reborn_nntp::ConnectionCheck, WorkerError> {
+    let cfg = ctx.nntp_config(ctx.profile()?)?;
+    reborn_nntp::check_connection(&cfg).await.map_err(|e| {
+        if e.is_account_problem() {
+            WorkerError::AccountProblem(e.to_string())
+        } else {
+            WorkerError::Other(e.to_string())
+        }
+    })
+}
+
+/// Helper used by setup flows: store a secret, never echoing it.
+pub fn store_secret(store: &dyn SecretStore, name: &str, value: Secret) -> Result<(), WorkerError> {
+    store.set(name, &value)?;
+    Ok(())
+}

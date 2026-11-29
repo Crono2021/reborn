@@ -1,0 +1,297 @@
+//! Worker configuration (non-secret). Stored as JSON in the platform config
+//! directory, written atomically with owner-only permissions. Secrets are
+//! referenced by name and live in the [`crate::secrets`] store.
+
+use crate::schedule::SchedulePolicy;
+use reborn_core::{ByteRate, ByteSize};
+use reborn_transfer::NamingMode;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UsenetProfile {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    pub username: Option<String>,
+    pub max_connections: usize,
+    pub newsgroups: Vec<String>,
+    pub segment_size: ByteSize,
+    /// Private CA (PEM) for self-hosted servers; validation stays on.
+    #[serde(default)]
+    pub ca_pem: Option<String>,
+    #[serde(default = "default_poster")]
+    pub poster: String,
+    #[serde(default = "default_msgid_domain")]
+    pub message_id_domain: String,
+}
+
+fn default_poster() -> String {
+    "reborn <poster@reborn.invalid>".into()
+}
+fn default_msgid_domain() -> String {
+    "reborn.invalid".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResourceLimits {
+    pub download: ByteRate,
+    pub upload: ByteRate,
+    pub buffer_budget: ByteSize,
+    pub max_concurrent_jobs: usize,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            download: ByteRate::UNLIMITED,
+            upload: ByteRate::UNLIMITED,
+            buffer_budget: ByteSize(64 * 1024 * 1024),
+            max_concurrent_jobs: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct CoordinatorSettings {
+    pub enabled: bool,
+    pub url: Option<String>,
+    pub worker_id: Option<String>,
+    /// Explicit consent recorded when joining (timestamp).
+    pub consent_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkerConfig {
+    pub version: u32,
+    pub language: String,
+    pub usenet_profiles: Vec<UsenetProfile>,
+    pub active_usenet_profile: Option<String>,
+    pub naming: NamingMode,
+    pub limits: ResourceLimits,
+    pub schedule: SchedulePolicy,
+    pub coordinator: CoordinatorSettings,
+    /// Where NZBs and manifests are exported.
+    pub output_dir: Option<PathBuf>,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            language: "es".into(),
+            usenet_profiles: vec![],
+            active_usenet_profile: None,
+            naming: NamingMode::Original,
+            limits: ResourceLimits::default(),
+            schedule: SchedulePolicy::default(),
+            coordinator: CoordinatorSettings::default(),
+            output_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid configuration file: {0}")]
+    Parse(#[from] serde_json::Error),
+    #[error("invalid setting: {0}")]
+    Invalid(String),
+}
+
+/// Data/config locations. `REBORN_HOME` overrides everything (portable
+/// installs, Docker volumes, tests).
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub config_file: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+impl Paths {
+    pub fn resolve() -> Result<Self, ConfigError> {
+        if let Ok(home) = std::env::var("REBORN_HOME") {
+            return Ok(Self::under(Path::new(&home)));
+        }
+        let dirs = directories::ProjectDirs::from("org", "reborn", "reborn")
+            .ok_or_else(|| ConfigError::Invalid("cannot determine home directory".into()))?;
+        Ok(Self {
+            config_file: dirs.config_dir().join("worker.json"),
+            data_dir: dirs.data_dir().to_path_buf(),
+        })
+    }
+
+    pub fn under(root: &Path) -> Self {
+        Self {
+            config_file: root.join("worker.json"),
+            data_dir: root.join("data"),
+        }
+    }
+
+    pub fn checkpoint_db(&self) -> PathBuf {
+        self.data_dir.join("checkpoints.db")
+    }
+
+    pub fn counters_file(&self) -> PathBuf {
+        self.data_dir.join("usage.json")
+    }
+
+    pub fn default_output_dir(&self) -> PathBuf {
+        self.data_dir.join("nzb")
+    }
+}
+
+/// Writes `bytes` atomically (temp file + rename), owner-only on Unix.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+impl WorkerConfig {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        match std::fs::read(path) {
+            Ok(b) => {
+                let c: WorkerConfig = serde_json::from_slice(&b)?;
+                c.validate()?;
+                Ok(c)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        self.validate()?;
+        write_private(path, &serde_json::to_vec_pretty(self)?)?;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let inv = |m: String| Err(ConfigError::Invalid(m));
+        if !["es", "en"].contains(&self.language.as_str()) {
+            return inv(format!("unsupported language '{}'", self.language));
+        }
+        if self.limits.max_concurrent_jobs == 0 || self.limits.max_concurrent_jobs > 8 {
+            return inv("simultaneous transfers must be between 1 and 8".into());
+        }
+        for p in &self.usenet_profiles {
+            if p.name.is_empty()
+                || !p
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            {
+                return inv(format!("invalid profile name '{}'", p.name));
+            }
+            if p.host.is_empty() || p.host.contains(char::is_whitespace) || p.port == 0 {
+                return inv(format!("profile '{}': invalid host/port", p.name));
+            }
+            if p.max_connections == 0 || p.max_connections > 100 {
+                return inv(format!("profile '{}': connections must be 1-100", p.name));
+            }
+            if p.newsgroups.is_empty()
+                || !p.newsgroups.iter().all(|g| reborn_nzb::validate_group(g))
+            {
+                return inv(format!("profile '{}': invalid newsgroup", p.name));
+            }
+        }
+        if let Some(a) = &self.active_usenet_profile {
+            if !self.usenet_profiles.iter().any(|p| &p.name == a) {
+                return inv(format!("active profile '{a}' does not exist"));
+            }
+        }
+        self.schedule.validate().map_err(ConfigError::Invalid)?;
+        Ok(())
+    }
+
+    pub fn active_profile(&self) -> Option<&UsenetProfile> {
+        let name = self.active_usenet_profile.as_ref()?;
+        self.usenet_profiles.iter().find(|p| &p.name == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> UsenetProfile {
+        UsenetProfile {
+            name: "main".into(),
+            host: "news.example.com".into(),
+            port: 563,
+            tls: true,
+            username: Some("u".into()),
+            max_connections: 8,
+            newsgroups: vec!["alt.binaries.test".into()],
+            segment_size: ByteSize(716_800),
+            ca_pem: None,
+            poster: default_poster(),
+            message_id_domain: default_msgid_domain(),
+        }
+    }
+
+    #[test]
+    fn roundtrip_and_no_secrets_in_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        let mut c = WorkerConfig::default();
+        c.usenet_profiles.push(profile());
+        c.active_usenet_profile = Some("main".into());
+        c.save(&p.config_file).unwrap();
+        let text = std::fs::read_to_string(&p.config_file).unwrap();
+        assert!(!text.to_lowercase().contains("password"));
+        assert_eq!(WorkerConfig::load(&p.config_file).unwrap(), c);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p.config_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn validation() {
+        let mut c = WorkerConfig::default();
+        c.active_usenet_profile = Some("ghost".into());
+        assert!(c.validate().is_err());
+        let mut c = WorkerConfig::default();
+        let mut p = profile();
+        p.newsgroups = vec!["Bad Group".into()];
+        c.usenet_profiles.push(p);
+        assert!(c.validate().is_err());
+        let mut c = WorkerConfig::default();
+        c.language = "fr".into();
+        assert!(c.validate().is_err());
+        assert!(
+            WorkerConfig::load(Path::new("/nonexistent/x.json")).unwrap()
+                == WorkerConfig::default()
+        );
+    }
+}
