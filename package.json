@@ -1,0 +1,12 @@
+{
+  "name": "reborn",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "packageManager": "pnpm@12.23.0",
+  "scripts": {
+    "build:admin": "pnpm --filter @reborn/admin build",
+    "build:desktop": "pnpm --filter @reborn/desktop build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  }
+}

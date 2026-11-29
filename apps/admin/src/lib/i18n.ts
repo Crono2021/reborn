@@ -1,0 +1,119 @@
+import i18n from "i18next";
+import { initReactI18next } from "react-i18next";
+
+const es = {
+  title: "Coordinador",
+  login: { heading: "Acceso de administración", password: "Contraseña", submit: "Entrar", failed: "Contraseña incorrecta o demasiados intentos." },
+  nav: { dashboard: "Resumen", jobs: "Trabajos", workers: "Workers", catalog: "Catálogo", search: "Buscar", logout: "Salir" },
+  dash: {
+    workers: "Workers", connected: "conectados", available: "Disponibles", resting: "Descansando",
+    pending: "Pendientes", active: "Activos", completed: "Completados", failed: "Fallidos", reused: "Reutilizados",
+    downloaded: "Datos descargados", uploaded: "Datos publicados", nzbGenerated: "NZB generados", nzbImported: "NZB importados",
+    pendingReview: "Coincidencias por revisar", saved: "Ahorro estimado", savedHint: "Estimado (no medido): tamaño del contenido ya disponible",
+    queue: "Cola", pause: "Pausar cola", resume: "Reanudar cola", export: "Exportar metadatos",
+  },
+  jobs: {
+    import: "Importar enlaces", importHelp: "Un enlace por línea. CSV: enlace,prioridad. Se aceptan archivos TXT o CSV.",
+    priority: "Prioridad", add: "Añadir", file: "Archivo TXT/CSV", result: "{{added}} añadidos · {{duplicates}} duplicados · {{invalid}} no válidos",
+    filter: "Filtrar", all: "Todos", link: "Enlace", state: "Estado", attempts: "Intentos", progress: "Progreso",
+    actions: "Acciones", cancel: "Cancelar", retry: "Reintentar", nzb: "NZB", empty: "No hay trabajos.",
+  },
+  workers: {
+    enroll: "Incorporar un worker", label: "Nombre/etiqueta", hours: "Validez (horas)", create: "Generar token",
+    tokenOnce: "Cópialo ahora: no se volverá a mostrar. Caduca en {{hours}} h y sólo sirve una vez.",
+    name: "Nombre", status: "Estado", lastSeen: "Última conexión", done: "Completados", revoke: "Revocar", revoked: "Revocado", empty: "Aún no hay workers.",
+    confirmRevoke: "¿Revocar este worker? Perderá el acceso y su trabajo activo volverá a la cola.",
+  },
+  catalog: {
+    search: "Buscar por nombre o SHA-256", confidence: "Confianza", name: "Nombre", size: "Tamaño", origin: "Procedencia",
+    download: "Descargar NZB", confirm: "Confirmar", reject: "Descartar", importNzb: "Importar NZB", shaPrompt: "SHA-256 verificado del contenido:",
+    empty: "El catálogo está vacío.",
+  },
+  search: {
+    placeholder: "Nombre del contenido autorizado", go: "Buscar", internal: "Catálogo interno", external: "Indexadores",
+    noIndexers: "No hay indexadores configurados (es opcional). Sólo se busca en el catálogo interno.",
+    import: "Importar para revisión", imported: "Importado como coincidencia probable: revísalo en el catálogo.",
+    warning: "Coincidir en nombre y tamaño no prueba que sea el mismo archivo. Nada se reutiliza sin confirmación.",
+  },
+  states: {
+    pending: "pendiente", assigned: "asignado", running: "en curso", retrying: "reintentando", completed: "completado",
+    failed: "fallido", cancelled: "cancelado", reused: "reutilizado", paused: "pausado",
+    available: "disponible", transferring: "transfiriendo", resting: "descansando", outside_schedule: "fuera de horario",
+    quota_reached: "cuota alcanzada", provider_restricted: "restringido por el proveedor", disconnected: "desconectado",
+    confirmed: "confirmada", probable: "probable", unverified: "sin verificar",
+    local_generated: "publicado por workers", indexer: "indexador", manual_import: "importado",
+  },
+  common: { refresh: "Actualizar", error: "Error", lang: "English" },
+};
+
+const en: typeof es = {
+  title: "Coordinator",
+  login: { heading: "Administration", password: "Password", submit: "Sign in", failed: "Wrong password or too many attempts." },
+  nav: { dashboard: "Overview", jobs: "Jobs", workers: "Workers", catalog: "Catalog", search: "Search", logout: "Sign out" },
+  dash: {
+    workers: "Workers", connected: "connected", available: "Available", resting: "Resting",
+    pending: "Pending", active: "Active", completed: "Completed", failed: "Failed", reused: "Reused",
+    downloaded: "Downloaded", uploaded: "Published", nzbGenerated: "NZBs generated", nzbImported: "NZBs imported",
+    pendingReview: "Matches to review", saved: "Estimated savings", savedHint: "Estimate (not measured): size of content already available",
+    queue: "Queue", pause: "Pause queue", resume: "Resume queue", export: "Export metadata",
+  },
+  jobs: {
+    import: "Import links", importHelp: "One link per line. CSV: link,priority. TXT or CSV files accepted.",
+    priority: "Priority", add: "Add", file: "TXT/CSV file", result: "{{added}} added · {{duplicates}} duplicates · {{invalid}} invalid",
+    filter: "Filter", all: "All", link: "Link", state: "State", attempts: "Attempts", progress: "Progress",
+    actions: "Actions", cancel: "Cancel", retry: "Retry", nzb: "NZB", empty: "No jobs.",
+  },
+  workers: {
+    enroll: "Enroll a worker", label: "Name/label", hours: "Valid for (hours)", create: "Create token",
+    tokenOnce: "Copy it now: it will not be shown again. Expires in {{hours}} h and works once.",
+    name: "Name", status: "Status", lastSeen: "Last seen", done: "Completed", revoke: "Revoke", revoked: "Revoked", empty: "No workers yet.",
+    confirmRevoke: "Revoke this worker? It loses access and its active job goes back to the queue.",
+  },
+  catalog: {
+    search: "Search by name or SHA-256", confidence: "Confidence", name: "Name", size: "Size", origin: "Origin",
+    download: "Download NZB", confirm: "Confirm", reject: "Reject", importNzb: "Import NZB", shaPrompt: "Verified SHA-256 of the content:",
+    empty: "The catalog is empty.",
+  },
+  search: {
+    placeholder: "Name of the authorized content", go: "Search", internal: "Internal catalog", external: "Indexers",
+    noIndexers: "No indexers configured (optional). Only the internal catalog is searched.",
+    import: "Import for review", imported: "Imported as a probable match: review it in the catalog.",
+    warning: "Matching name and size does not prove it is the same file. Nothing is reused without confirmation.",
+  },
+  states: {
+    pending: "pending", assigned: "assigned", running: "running", retrying: "retrying", completed: "completed",
+    failed: "failed", cancelled: "cancelled", reused: "reused", paused: "paused",
+    available: "available", transferring: "transferring", resting: "resting", outside_schedule: "outside schedule",
+    quota_reached: "quota reached", provider_restricted: "restricted by provider", disconnected: "disconnected",
+    confirmed: "confirmed", probable: "probable", unverified: "unverified",
+    local_generated: "published by workers", indexer: "indexer", manual_import: "imported",
+  },
+  common: { refresh: "Refresh", error: "Error", lang: "Español" },
+};
+
+const saved = (() => {
+  try {
+    return localStorage.getItem("reborn.lang"); // UI preference only, never secrets
+  } catch {
+    return null;
+  }
+})();
+
+i18n.use(initReactI18next).init({
+  resources: { es: { translation: es }, en: { translation: en } },
+  lng: saved ?? (navigator.language.startsWith("es") ? "es" : "en"),
+  fallbackLng: "en",
+  interpolation: { escapeValue: false }, // React escapes output
+});
+
+export function toggleLanguage() {
+  const next = i18n.language === "es" ? "en" : "es";
+  i18n.changeLanguage(next);
+  try {
+    localStorage.setItem("reborn.lang", next);
+  } catch {
+    /* ignore */
+  }
+}
+
+export default i18n;

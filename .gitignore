@@ -37,3 +37,7 @@ reborn-data/
 !.vscode/extensions.json
 *.swp
 *.log
+
+# JS
+.pnpm-store/
+*.tsbuildinfo

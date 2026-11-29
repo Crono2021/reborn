@@ -62,6 +62,8 @@ keyring = "4.2"
 directories = "6"
 jiff = { version = "1.0", features = ["serde"] }
 rpassword = "7.5"
+rust-embed = { version = "8.14", features = ["include-exclude"] }
+mime_guess = "2"
 reborn-worker = { path = "crates/worker" }
 reborn-protocol = { path = "crates/protocol" }
 reborn-coordinator = { path = "crates/coordinator" }

@@ -814,6 +814,7 @@ pub fn router(state: Shared) -> Router {
         .route("/", get(index))
         .nest("/api/v1/worker", worker)
         .nest("/api/v1/admin", admin.merge(auth))
+        .fallback(crate::admin_ui::static_or_index)
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
