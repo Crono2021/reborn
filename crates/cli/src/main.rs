@@ -124,8 +124,10 @@ enum Setup {
         no_tls: bool,
         #[arg(long)]
         user: Option<String>,
+        // Default (D30): a regular binaries group where most posts are
+        // obfuscated; `alt.binaries.test` is meant for tests.
         /// Newsgroup you are authorized to post to.
-        #[arg(long)]
+        #[arg(long, default_value = "alt.binaries.flowed")]
         group: String,
         #[arg(long, default_value_t = 8)]
         connections: usize,
