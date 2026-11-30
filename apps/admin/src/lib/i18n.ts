@@ -14,10 +14,11 @@ const es = {
     queue: "Cola", pause: "Pausar cola", resume: "Reanudar cola", export: "Exportar metadatos",
   },
   jobs: {
-    import: "Importar enlaces", importHelp: "Un enlace por línea. CSV: enlace,prioridad. Se aceptan archivos TXT o CSV.",
+    import: "Importar enlaces", importHelp: "Una línea por enlace con todas las columnas, en este orden (la cabecera es opcional). Pon entre comillas lo que lleve comas. Las líneas incompletas no se suben.", rejectedLine: "Línea {{line}}: {{problem}}", problem: { columns: "faltan o sobran columnas (¿comas sin comillas?)", tmdb: "id de TMDB no válido", season: "temporada no válida", episode: "episodio no válido", link: "enlace no válido", priority: "prioridad no válida (−1000 a 1000)", quality: "falta la calidad", audio: "falta el audio" },
     priority: "Prioridad", add: "Añadir", file: "Archivo TXT/CSV", result: "{{added}} añadidos · {{duplicates}} duplicados · {{invalid}} no válidos",
     filter: "Filtrar", all: "Todos", link: "Enlace", state: "Estado", attempts: "Intentos", progress: "Progreso",
     actions: "Acciones", cancel: "Cancelar", retry: "Reintentar", nzb: "NZB", empty: "No hay trabajos.",
+    delete: "Eliminar", deleteConfirm: "¿Eliminar este trabajo de la lista? Lo ya publicado sigue en el catálogo (bórralo desde allí si hace falta) y el enlace se podrá volver a importar.",
   },
   workers: {
     enroll: "Incorporar un worker", label: "Nombre/etiqueta", hours: "Validez (horas)", create: "Generar token",
@@ -25,6 +26,7 @@ const es = {
     name: "Nombre", status: "Estado", lastSeen: "Última conexión", done: "Completados", revoke: "Revocar", revoked: "Revocado", empty: "Aún no hay workers.",
     confirmRevoke: "¿Revocar este worker? Perderá el acceso y su trabajo activo volverá a la cola.",
   },
+  media: { movies: "Películas", series: "Series", all: "Todos", kind: "Tipo", movie: "Película", serie: "Serie", tmdb_id: "Id TMDB", season: "Temporada", episode: "Episodio", quality: "Calidad", audio: "Audio", missing: "Sin datos", edit: "Editar", save: "Guardar", cancel: "Cancelar" },
   catalog: {
     search: "Buscar por nombre o SHA-256", confidence: "Confianza", name: "Nombre", size: "Tamaño", origin: "Procedencia",
     download: "Descargar NZB", confirm: "Confirmar", reject: "Descartar", importNzb: "Importar NZB", shaPrompt: "SHA-256 verificado del contenido:",
@@ -61,10 +63,11 @@ const en: typeof es = {
     queue: "Queue", pause: "Pause queue", resume: "Resume queue", export: "Export metadata",
   },
   jobs: {
-    import: "Import links", importHelp: "One link per line. CSV: link,priority. TXT or CSV files accepted.",
+    import: "Import links", importHelp: "One line per link with every column, in this order (the header is optional). Quote anything that contains commas. Incomplete lines are not uploaded.", rejectedLine: "Line {{line}}: {{problem}}", problem: { columns: "missing or extra columns (unquoted commas?)", tmdb: "invalid TMDB id", season: "invalid season", episode: "invalid episode", link: "invalid link", priority: "invalid priority (−1000 to 1000)", quality: "quality missing", audio: "audio missing" },
     priority: "Priority", add: "Add", file: "TXT/CSV file", result: "{{added}} added · {{duplicates}} duplicates · {{invalid}} invalid",
     filter: "Filter", all: "All", link: "Link", state: "State", attempts: "Attempts", progress: "Progress",
     actions: "Actions", cancel: "Cancel", retry: "Retry", nzb: "NZB", empty: "No jobs.",
+    delete: "Delete", deleteConfirm: "Delete this job from the list? Anything already published stays in the catalog (delete it there if needed) and the link can be imported again.",
   },
   workers: {
     enroll: "Enroll a worker", label: "Name/label", hours: "Valid for (hours)", create: "Create token",
@@ -72,6 +75,7 @@ const en: typeof es = {
     name: "Name", status: "Status", lastSeen: "Last seen", done: "Completed", revoke: "Revoke", revoked: "Revoked", empty: "No workers yet.",
     confirmRevoke: "Revoke this worker? It loses access and its active job goes back to the queue.",
   },
+  media: { movies: "Films", series: "Series", all: "All", kind: "Type", movie: "Film", serie: "Series", tmdb_id: "TMDB id", season: "Season", episode: "Episode", quality: "Quality", audio: "Audio", missing: "No data", edit: "Edit", save: "Save", cancel: "Cancel" },
   catalog: {
     search: "Search by name or SHA-256", confidence: "Confidence", name: "Name", size: "Size", origin: "Origin",
     download: "Download NZB", confirm: "Confirm", reject: "Reject", importNzb: "Import NZB", shaPrompt: "Verified SHA-256 of the content:",

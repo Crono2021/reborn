@@ -138,7 +138,7 @@ async fn full_worker_flow_over_http() {
             .header("x-csrf-token", &csrf)
     };
     let r: Value = admin("/jobs/import")
-        .json(&json!({"text": "https://hoster.example/a\nhttps://hoster.example/a"}))
+        .json(&json!({"kind": "movie", "text": "tmdb,enlace,prioridad,calidad,audio\n78,https://hoster.example/a,0,1080p,spa\n78,https://hoster.example/a,0,1080p,spa\nhttps://hoster.example/b\n78,https://hoster.example/c,0,1080p,"}))
         .send()
         .await
         .unwrap()
@@ -147,6 +147,19 @@ async fn full_worker_flow_over_http() {
         .unwrap();
     assert_eq!(r["added"], 1);
     assert_eq!(r["duplicates"], 1);
+    // incomplete lines are rejected, with the line and the reason
+    assert_eq!(r["invalid"], 2);
+    assert_eq!(
+        r["rejected"],
+        json!([{"line": 4, "problem": "columns"}, {"line": 5, "problem": "audio"}])
+    );
+    // without a kind nothing is imported
+    let r = admin("/jobs/import")
+        .json(&json!({"text": "https://hoster.example/d"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_client_error(), "{}", r.status());
     let enr: Value = admin("/enrollment-tokens")
         .json(&json!({"label": "laptop"}))
         .send()

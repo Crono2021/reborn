@@ -584,6 +584,7 @@ async fn session(
 #[derive(Deserialize)]
 struct JobsQuery {
     state: Option<String>,
+    kind: Option<crate::media::Kind>,
     search: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
@@ -596,9 +597,10 @@ async fn list_jobs(
     let jobs = st
         .store
         .run(move |s| {
-            s.list_jobs(
+            s.list_jobs_in(
                 q.state.as_deref(),
                 q.search.as_deref(),
+                q.kind,
                 q.limit.unwrap_or(100),
                 q.offset.unwrap_or(0),
             )
@@ -610,8 +612,8 @@ async fn list_jobs(
 #[derive(Deserialize)]
 struct ImportBody {
     text: String,
-    #[serde(default)]
-    priority: i64,
+    /// Films or series: decides the column format (see `media`).
+    kind: crate::media::Kind,
 }
 
 async fn import_links(
@@ -621,7 +623,7 @@ async fn import_links(
     let n = now();
     Ok(Json(
         st.store
-            .run(move |s| s.import_links(&b.text, b.priority, n))
+            .run(move |s| s.import_typed(&b.text, b.kind, n))
             .await?,
     ))
 }
@@ -629,6 +631,31 @@ async fn import_links(
 async fn cancel_job(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let n = now();
     st.store.run(move |s| s.cancel_job(&id, n)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_job_meta(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(m): Json<crate::media::MediaMeta>,
+) -> ApiResult<StatusCode> {
+    let n = now();
+    st.store.run(move |s| s.set_job_meta(&id, m, n)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_catalog_meta(
+    State(st): State<Shared>,
+    Path(id): Path<i64>,
+    Json(m): Json<crate::media::MediaMeta>,
+) -> ApiResult<StatusCode> {
+    st.store.run(move |s| s.set_catalog_meta(id, m)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_job(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    let n = now();
+    st.store.run(move |s| s.delete_job(&id, n)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -706,6 +733,7 @@ async fn create_enrollment(
 struct CatalogQuery {
     search: Option<String>,
     confidence: Option<String>,
+    kind: Option<crate::media::Kind>,
     limit: Option<i64>,
 }
 
@@ -716,9 +744,10 @@ async fn catalog(
     let c = st
         .store
         .run(move |s| {
-            s.catalog(
+            s.catalog_in(
                 q.search.as_deref(),
                 q.confidence.as_deref(),
+                q.kind,
                 q.limit.unwrap_or(100),
             )
         })
@@ -1025,7 +1054,9 @@ pub fn router(state: Shared) -> Router {
             "/jobs/import",
             post(import_links).layer(DefaultBodyLimit::max(17 * 1024 * 1024)),
         )
+        .route("/jobs/{id}", delete(delete_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
+        .route("/jobs/{id}/meta", post(set_job_meta))
         .route("/jobs/{id}/retry", post(retry_job))
         .route("/jobs/{id}/priority", post(set_priority))
         .route("/queue/pause", post(pause_queue))
@@ -1044,6 +1075,7 @@ pub fn router(state: Shared) -> Router {
         .route("/search/import", post(import_candidate))
         .route("/catalog/{id}", delete(delete_catalog))
         .route("/catalog/{id}/review", post(review))
+        .route("/catalog/{id}/meta", post(set_catalog_meta))
         .route("/export", get(export))
         .route("/settings", get(get_settings).post(save_settings))
         .route("/telegram/test", post(telegram_test))

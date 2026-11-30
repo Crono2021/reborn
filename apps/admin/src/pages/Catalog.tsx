@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api, type CatalogRow } from "../lib/api";
 import { stateTone } from "../lib/format";
+import { KindTabs, MetaCell, type KindTab } from "../components/Media";
 
 export default function Catalog() {
   const { t } = useTranslation();
@@ -10,13 +11,15 @@ export default function Catalog() {
   const [search, setSearch] = useState("");
   const [conf, setConf] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
-  const load = () => api.catalog(search || undefined, conf || undefined).then((r) => setRows(r.files));
+  const [tab, setTab] = useState<KindTab>("movie");
+  const load = () => api.catalog(search || undefined, conf || undefined, tab || undefined).then((r) => setRows(r.files));
   useEffect(() => {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [search, conf]);
+  }, [search, conf, tab]);
   return (
     <Card className="p-0">
+      <KindTabs value={tab} onChange={setTab} />
       <div className="flex flex-wrap items-center gap-2 p-4">
         <Input className="max-w-sm" placeholder={t("catalog.search")} value={search} onChange={(e) => setSearch(e.target.value)} />
         <select className="h-9 rounded-md border border-slate-300 bg-transparent px-2 text-sm dark:border-slate-700" value={conf} onChange={(e) => setConf(e.target.value)}>
@@ -64,6 +67,14 @@ export default function Catalog() {
                 <td className="max-w-xs p-3">
                   <div className="truncate">{r.original_name}</div>
                   {r.sha256 && <div className="truncate font-mono text-xs text-slate-500">{r.sha256}</div>}
+                  <MetaCell
+                    m={r}
+                    fallbackKind={tab || "movie"}
+                    save={async (m) => {
+                      await api.setCatalogMeta(r.id, m);
+                      await load();
+                    }}
+                  />
                 </td>
                 <td className="whitespace-nowrap p-3">{formatBytes(r.size)}</td>
                 <td className="p-3">

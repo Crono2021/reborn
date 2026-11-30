@@ -51,7 +51,11 @@ fn import_normalizes_and_deduplicates() {
         ImportReport {
             added: 3,
             duplicates: 2,
-            invalid: 1
+            invalid: 1,
+            rejected: vec![Rejected {
+                line: 6,
+                problem: reborn_coordinator::media::Problem::Link
+            }]
         }
     );
     let jobs = s.list_jobs(None, None, 100, 0).unwrap();
@@ -388,4 +392,136 @@ fn revoking_on_last_attempt_fails_the_job() {
         "failed",
         "no job stuck in retrying without attempts"
     );
+}
+
+#[test]
+fn delete_job_keeps_catalog_and_frees_the_link() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    s.import_links("https://hoster.example/1\nhttps://hoster.example/2", 0, T0)
+        .unwrap();
+    let (w, _) = worker(&s, "w");
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    // in progress: must be cancelled first
+    assert!(matches!(
+        s.delete_job(&a.job_id, T0 + 1),
+        Err(StoreError::Invalid(_))
+    ));
+    s.complete(&w, &complete_req(&a, &"ab".repeat(32)), dir.path(), T0 + 2)
+        .unwrap();
+    s.delete_job(&a.job_id, T0 + 3).unwrap();
+    assert!(matches!(
+        s.delete_job(&a.job_id, T0 + 4),
+        Err(StoreError::NotFound)
+    ));
+    let cat = s.catalog(None, None, 10).unwrap();
+    assert_eq!(cat.len(), 1, "published content stays in the catalog");
+    assert!(cat[0].job_id.is_none());
+    // a pending job can be deleted too
+    let other = s.list_jobs(None, None, 10, 0).unwrap();
+    assert_eq!(other.len(), 1);
+    s.delete_job(&other[0].id, T0 + 5).unwrap();
+    // both links can be imported again
+    let r = s
+        .import_links(
+            "https://hoster.example/1\nhttps://hoster.example/2",
+            0,
+            T0 + 6,
+        )
+        .unwrap();
+    assert_eq!(r.added, 2);
+}
+
+#[test]
+fn typed_import_completion_and_edits() {
+    use reborn_coordinator::media::{Kind, MediaMeta};
+    let s = Store::open_in_memory(settings()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let r = s
+        .import_typed(
+            "tmdb,temporada,episodio,enlace,prioridad,calidad,audio\n\
+             1399,1,3,https://hoster.example/got,3,1080p,\"spa, eng\"\n\
+             1399,1,https://hoster.example/bad,0,1080p,spa\n",
+            Kind::Series,
+            T0,
+        )
+        .unwrap();
+    assert_eq!((r.added, r.invalid), (1, 1));
+    assert_eq!(r.rejected[0].line, 3);
+    s.import_typed(
+        "78,https://hoster.example/blade,0,2160p,spa",
+        Kind::Movie,
+        T0,
+    )
+    .unwrap();
+    let show = s
+        .list_jobs_in(None, None, Some(Kind::Series), 10, 0)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(show.kind, Some(Kind::Series));
+    assert_eq!(
+        (show.tmdb_id, show.season, show.episode),
+        (Some(1399), Some(1), Some(3))
+    );
+    assert_eq!(show.priority, 3);
+    assert_eq!(show.audio.as_deref(), Some("spa, eng"));
+    assert_eq!(
+        s.list_jobs_in(None, None, Some(Kind::Movie), 10, 0)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // the catalog entry takes what the job is
+    let (w, _) = worker(&s, "w");
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    assert_eq!(a.job_id, show.id, "higher priority first");
+    s.complete(&w, &complete_req(&a, &"cd".repeat(32)), dir.path(), T0 + 1)
+        .unwrap();
+    let cat = s.catalog_in(None, None, Some(Kind::Series), 10).unwrap();
+    assert_eq!(cat.len(), 1);
+    assert_eq!(
+        (cat[0].tmdb_id, cat[0].season, cat[0].episode),
+        (Some(1399), Some(1), Some(3))
+    );
+    assert_eq!(cat[0].quality.as_deref(), Some("1080p"));
+
+    // edits are validated and reach the catalog entries
+    let edit = MediaMeta {
+        kind: Kind::Series,
+        tmdb_id: 1399,
+        season: Some(1),
+        episode: Some(4),
+        quality: "720p".into(),
+        audio: "spa".into(),
+    };
+    s.set_job_meta(&show.id, edit.clone(), T0 + 2).unwrap();
+    let cat = s.catalog_in(None, None, Some(Kind::Series), 10).unwrap();
+    assert_eq!(
+        (cat[0].episode, cat[0].quality.as_deref()),
+        (Some(4), Some("720p"))
+    );
+    let no_season = MediaMeta {
+        season: None,
+        ..edit.clone()
+    };
+    assert!(matches!(
+        s.set_job_meta(&show.id, no_season, T0 + 3),
+        Err(StoreError::Invalid(_))
+    ));
+    s.set_catalog_meta(
+        cat[0].id,
+        MediaMeta {
+            kind: Kind::Movie,
+            ..edit.clone()
+        },
+    )
+    .unwrap();
+    let moved = s.catalog_in(None, None, Some(Kind::Movie), 10).unwrap();
+    assert_eq!(moved[0].season, None, "films have no season");
+    assert!(matches!(
+        s.set_job_meta("nope", edit, T0),
+        Err(StoreError::NotFound)
+    ));
 }

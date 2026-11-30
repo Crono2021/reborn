@@ -133,8 +133,12 @@ impl Env {
     }
     /// Registers a worker, queues `links` and returns the worker token.
     async fn worker(&self, links: &str, version: &str) -> String {
+        let text: String = links
+            .lines()
+            .map(|l| format!("78,{l},0,1080p,spa\n"))
+            .collect();
         self.admin_post("/jobs/import")
-            .json(&json!({"text": links}))
+            .json(&json!({"kind": "movie", "text": text}))
             .send()
             .await
             .unwrap();

@@ -10,6 +10,7 @@
 //! * assignment-scoped writes check `assignment_id + lease token hash +
 //!   state = active + not expired` in the same transaction (fencing).
 
+use crate::media::{self, Kind, MediaMeta, Problem};
 use reborn_core::ids::random_token;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rusqlite_migration::{M, Migrations};
@@ -18,7 +19,8 @@ use sha2::Digest;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE jobs (
     id TEXT PRIMARY KEY,
@@ -118,7 +120,25 @@ CREATE TABLE admin_sessions (
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
 );
-"#];
+"#,
+    // What each link is: film or series episode, TMDB id, quality and audio.
+    r#"
+ALTER TABLE jobs ADD COLUMN kind TEXT CHECK (kind IN ('movie','series'));
+ALTER TABLE jobs ADD COLUMN tmdb_id INTEGER;
+ALTER TABLE jobs ADD COLUMN season INTEGER;
+ALTER TABLE jobs ADD COLUMN episode INTEGER;
+ALTER TABLE jobs ADD COLUMN quality TEXT;
+ALTER TABLE jobs ADD COLUMN audio TEXT;
+ALTER TABLE catalog_files ADD COLUMN kind TEXT CHECK (kind IN ('movie','series'));
+ALTER TABLE catalog_files ADD COLUMN tmdb_id INTEGER;
+ALTER TABLE catalog_files ADD COLUMN season INTEGER;
+ALTER TABLE catalog_files ADD COLUMN episode INTEGER;
+ALTER TABLE catalog_files ADD COLUMN quality TEXT;
+ALTER TABLE catalog_files ADD COLUMN audio TEXT;
+CREATE INDEX jobs_kind ON jobs(kind, tmdb_id, season, episode);
+CREATE INDEX catalog_kind ON catalog_files(kind, tmdb_id, season, episode);
+"#,
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -166,7 +186,18 @@ pub struct ImportReport {
     pub added: usize,
     pub duplicates: usize,
     pub invalid: usize,
+    /// Why lines were rejected (first 100), by line number (1-based).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<Rejected>,
 }
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Rejected {
+    pub line: usize,
+    pub problem: Problem,
+}
+
+const MAX_REJECTED: usize = 100;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct JobRow {
@@ -186,6 +217,12 @@ pub struct JobRow {
     pub created_at: i64,
     pub updated_at: i64,
     pub completed_at: Option<i64>,
+    pub kind: Option<Kind>,
+    pub tmdb_id: Option<i64>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub quality: Option<String>,
+    pub audio: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -218,6 +255,12 @@ pub struct CatalogRow {
     pub confidence: String,
     pub worker_id: Option<String>,
     pub published_at: i64,
+    pub kind: Option<Kind>,
+    pub tmdb_id: Option<i64>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub quality: Option<String>,
+    pub audio: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -269,12 +312,29 @@ fn job_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         created_at: r.get(13)?,
         updated_at: r.get(14)?,
         completed_at: r.get(15)?,
+        kind: kind_at(r, 16)?,
+        tmdb_id: r.get(17)?,
+        season: r.get(18)?,
+        episode: r.get(19)?,
+        quality: r.get(20)?,
+        audio: r.get(21)?,
     })
 }
 
 const JOB_COLS: &str =
     "id, link, normalized_link, source_id, priority, state, attempts, max_attempts, last_error,
-    worker_id, nzb_id, bytes_total, bytes_confirmed, created_at, updated_at, completed_at";
+    worker_id, nzb_id, bytes_total, bytes_confirmed, created_at, updated_at, completed_at,
+    kind, tmdb_id, season, episode, quality, audio";
+
+fn invalid_meta(p: Problem) -> StoreError {
+    StoreError::Invalid(format!("invalid {}", p.as_str()))
+}
+
+fn kind_at(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<Kind>> {
+    Ok(r.get::<_, Option<String>>(i)?
+        .as_deref()
+        .and_then(Kind::parse))
+}
 
 impl Store {
     pub fn open(path: &Path, settings: QueueSettings) -> Result<Self, StoreError> {
@@ -437,47 +497,106 @@ impl Store {
 
     // ───────────── links / jobs ─────────────
 
-    /// Adds links (one per line; CSV `link,priority` accepted). Lines starting
-    /// with `#` and blank lines are ignored. Duplicates are detected by the
-    /// normalized form.
+    /// Adds bare links without metadata (CSV `link,priority` accepted). Only for
+    /// tests and tooling: the admin API requires [`Store::import_typed`].
+    /// Lines starting with `#` and blank lines are ignored. Duplicates are
+    /// detected by the normalized form.
     pub fn import_links(
         &self,
         text: &str,
         default_priority: i64,
         now: i64,
     ) -> Result<ImportReport, StoreError> {
-        if text.len() > 16 * 1024 * 1024 {
-            return Err(StoreError::Invalid("import too large".into()));
-        }
-        let mut rep = ImportReport::default();
-        let mut c = self.conn.lock().unwrap();
-        let tx = c.transaction()?;
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty()
-                || line.starts_with('#')
-                || line.eq_ignore_ascii_case("link,priority")
-            {
-                continue;
+        self.import_lines(text, now, |line| {
+            if line.eq_ignore_ascii_case("link,priority") {
+                return Err(None);
             }
-            // CSV: `link,priority` (priority = integer after the last comma).
             let (link, prio) = match line.rsplit_once(',') {
                 Some((l, p)) if p.trim().parse::<i64>().is_ok() => {
                     (l.trim().trim_matches('"'), p.trim().parse().unwrap())
                 }
                 _ => (line.trim_matches('"'), default_priority),
             };
-            let Some(norm) = reborn_provider_alldebrid::normalize_link(link) else {
-                rep.invalid += 1;
+            Ok((link.to_string(), prio.clamp(-1000, 1000), None))
+        })
+    }
+
+    /// Adds films or series episodes, every line complete (see
+    /// [`crate::media`] for the formats). Incomplete lines are rejected and
+    /// reported with the reason.
+    pub fn import_typed(
+        &self,
+        text: &str,
+        kind: Kind,
+        now: i64,
+    ) -> Result<ImportReport, StoreError> {
+        self.import_lines(text, now, |line| {
+            if media::is_header(line) {
+                return Err(None);
+            }
+            let (link, prio, meta) = media::parse_line(line, kind).map_err(Some)?;
+            Ok((link, prio, Some(meta)))
+        })
+    }
+
+    /// `parse` returns `Err(None)` to skip a line, `Err(Some(p))` to reject it.
+    fn import_lines(
+        &self,
+        text: &str,
+        now: i64,
+        parse: impl Fn(&str) -> Result<(String, i64, Option<MediaMeta>), Option<Problem>>,
+    ) -> Result<ImportReport, StoreError> {
+        if text.len() > 16 * 1024 * 1024 {
+            return Err(StoreError::Invalid("import too large".into()));
+        }
+        let mut rep = ImportReport::default();
+        let reject = |rep: &mut ImportReport, line: usize, problem: Problem| {
+            rep.invalid += 1;
+            if rep.rejected.len() < MAX_REJECTED {
+                rep.rejected.push(Rejected { line, problem });
+            }
+        };
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        for (n, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (link, prio, meta) = match parse(line) {
+                Ok(v) => v,
+                Err(None) => continue,
+                Err(Some(p)) => {
+                    reject(&mut rep, n + 1, p);
+                    continue;
+                }
+            };
+            let Some(norm) = reborn_provider_alldebrid::normalize_link(&link) else {
+                reject(&mut rep, n + 1, Problem::Link);
                 continue;
             };
-            let prio = prio.clamp(-1000, 1000);
-            let n = tx.execute(
-                "INSERT INTO jobs (id, link, normalized_link, priority, state, max_attempts, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?6) ON CONFLICT(normalized_link) DO NOTHING",
-                params![new_id(), link, norm, prio, self.settings.max_attempts, now],
+            let m = meta.as_ref();
+            let inserted = tx.execute(
+                "INSERT INTO jobs (id, link, normalized_link, priority, state, max_attempts, created_at, updated_at,
+                    kind, tmdb_id, season, episode, quality, audio)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(normalized_link) DO NOTHING",
+                params![
+                    new_id(),
+                    link,
+                    norm,
+                    prio,
+                    self.settings.max_attempts,
+                    now,
+                    m.map(|m| m.kind.as_str()),
+                    m.map(|m| m.tmdb_id),
+                    m.and_then(|m| m.season),
+                    m.and_then(|m| m.episode),
+                    m.map(|m| m.quality.as_str()),
+                    m.map(|m| m.audio.as_str())
+                ],
             )?;
-            if n == 1 {
+            if inserted == 1 {
                 rep.added += 1
             } else {
                 rep.duplicates += 1
@@ -505,17 +624,73 @@ impl Store {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<JobRow>, StoreError> {
+        self.list_jobs_in(state, search, None, limit, offset)
+    }
+
+    /// Like [`Store::list_jobs`], optionally only films or only series.
+    pub fn list_jobs_in(
+        &self,
+        state: Option<&str>,
+        search: Option<&str>,
+        kind: Option<Kind>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<JobRow>, StoreError> {
         let c = self.conn.lock().unwrap();
         let mut st = c.prepare(&format!(
             "SELECT {JOB_COLS} FROM jobs WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR link LIKE '%' || ?2 || '%')
+               AND (?5 IS NULL OR kind = ?5)
              ORDER BY created_at DESC LIMIT ?3 OFFSET ?4"
         ))?;
         Ok(st
             .query_map(
-                params![state, search, limit.clamp(1, 1000), offset.max(0)],
+                params![
+                    state,
+                    search,
+                    limit.clamp(1, 1000),
+                    offset.max(0),
+                    kind.map(Kind::as_str)
+                ],
                 job_from_row,
             )?
             .collect::<Result<_, _>>()?)
+    }
+
+    /// Sets what a job is (validated) and copies it to its catalog entries.
+    pub fn set_job_meta(&self, id: &str, meta: MediaMeta, now: i64) -> Result<(), StoreError> {
+        let m = meta.validate().map_err(invalid_meta)?;
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "UPDATE jobs SET kind = ?2, tmdb_id = ?3, season = ?4, episode = ?5, quality = ?6, audio = ?7,
+                updated_at = ?8 WHERE id = ?1",
+            params![id, m.kind.as_str(), m.tmdb_id, m.season, m.episode, m.quality, m.audio, now],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.execute(
+            "UPDATE catalog_files SET kind = ?2, tmdb_id = ?3, season = ?4, episode = ?5, quality = ?6, audio = ?7
+             WHERE job_id = ?1",
+            params![id, m.kind.as_str(), m.tmdb_id, m.season, m.episode, m.quality, m.audio],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Sets what one catalog entry is (validated).
+    pub fn set_catalog_meta(&self, id: i64, meta: MediaMeta) -> Result<(), StoreError> {
+        let m = meta.validate().map_err(invalid_meta)?;
+        let n = self.conn.lock().unwrap().execute(
+            "UPDATE catalog_files SET kind = ?2, tmdb_id = ?3, season = ?4, episode = ?5, quality = ?6, audio = ?7
+             WHERE id = ?1",
+            params![id, m.kind.as_str(), m.tmdb_id, m.season, m.episode, m.quality, m.audio],
+        )?;
+        if n == 0 {
+            Err(StoreError::NotFound)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn set_priority(&self, id: &str, priority: i64, now: i64) -> Result<(), StoreError> {
@@ -547,6 +722,39 @@ impl Store {
             params![id, now],
         )?;
         Self::event(&tx, now, Some(id), None, "cancelled", None);
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes a job that no worker is working on. Its published NZB and
+    /// catalog entries stay (they are removed from the catalog); the link can
+    /// be imported again afterwards.
+    pub fn delete_job(&self, id: &str, now: i64) -> Result<(), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let busy: bool = tx
+            .query_row(
+                "SELECT state IN ('assigned','running')
+                    OR EXISTS (SELECT 1 FROM assignments WHERE job_id = ?1 AND state = 'active')
+                 FROM jobs WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        if busy {
+            return Err(StoreError::Invalid(
+                "the job is in progress: cancel it first".into(),
+            ));
+        }
+        tx.execute("DELETE FROM assignments WHERE job_id = ?1", [id])?;
+        tx.execute(
+            "UPDATE catalog_files SET job_id = NULL WHERE job_id = ?1",
+            [id],
+        )?;
+        tx.execute("UPDATE nzbs SET job_id = NULL WHERE job_id = ?1", [id])?;
+        tx.execute("DELETE FROM jobs WHERE id = ?1", [id])?;
+        Self::event(&tx, now, Some(id), None, "deleted", None);
         tx.commit()?;
         Ok(())
     }
@@ -860,8 +1068,12 @@ impl Store {
                 .optional()?;
             if let Some(o) = other {
                 tx.execute(
-                    "UPDATE jobs SET state = 'reused', nzb_id = (SELECT nzb_id FROM jobs WHERE id = ?2), completed_at = ?3,
-                        updated_at = ?3 WHERE id = ?1",
+                    "UPDATE jobs SET state = 'reused', nzb_id = o.nzb_id, completed_at = ?3, updated_at = ?3,
+                        kind = COALESCE(jobs.kind, o.kind), tmdb_id = COALESCE(jobs.tmdb_id, o.tmdb_id),
+                        season = COALESCE(jobs.season, o.season), episode = COALESCE(jobs.episode, o.episode),
+                        quality = COALESCE(jobs.quality, o.quality), audio = COALESCE(jobs.audio, o.audio)
+                     FROM (SELECT nzb_id, kind, tmdb_id, season, episode, quality, audio FROM jobs WHERE id = ?2) AS o
+                     WHERE jobs.id = ?1",
                     params![job, o, now],
                 )?;
                 tx.execute(
@@ -942,11 +1154,13 @@ impl Store {
              VALUES (?1, ?2, 'local_generated', 'complete', ?3, ?4, ?5)",
             params![nzb_id, job, req.nzb_xml.len() as i64, xml_sha, now],
         )?;
+        // The catalog entries take what the job is (set at import).
         for f in &req.files {
             tx.execute(
                 "INSERT INTO catalog_files (job_id, nzb_id, original_name, publish_name, size, sha256, provenance,
-                    confidence, worker_id, published_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'local_generated', 'confirmed', ?7, ?8)",
+                    confidence, worker_id, published_at, kind, tmdb_id, season, episode, quality, audio)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'local_generated', 'confirmed', ?7, ?8,
+                    kind, tmdb_id, season, episode, quality, audio FROM jobs WHERE id = ?1",
                 params![job, nzb_id, f.original_name, f.publish_name, f.size as i64, f.sha256.to_ascii_lowercase(), worker_id, now],
             )?;
         }
@@ -1171,27 +1385,54 @@ impl Store {
         confidence: Option<&str>,
         limit: i64,
     ) -> Result<Vec<CatalogRow>, StoreError> {
+        self.catalog_in(search, confidence, None, limit)
+    }
+
+    /// Like [`Store::catalog`], optionally only films or only series.
+    pub fn catalog_in(
+        &self,
+        search: Option<&str>,
+        confidence: Option<&str>,
+        kind: Option<Kind>,
+        limit: i64,
+    ) -> Result<Vec<CatalogRow>, StoreError> {
         let c = self.conn.lock().unwrap();
         let mut st = c.prepare(
-            "SELECT id, job_id, nzb_id, original_name, publish_name, size, sha256, provenance, confidence, worker_id, published_at
+            "SELECT id, job_id, nzb_id, original_name, publish_name, size, sha256, provenance, confidence, worker_id, published_at,
+                kind, tmdb_id, season, episode, quality, audio
              FROM catalog_files WHERE (?1 IS NULL OR original_name LIKE '%' || ?1 || '%' OR sha256 = ?1)
-               AND (?2 IS NULL OR confidence = ?2) ORDER BY published_at DESC LIMIT ?3",
+               AND (?2 IS NULL OR confidence = ?2) AND (?4 IS NULL OR kind = ?4)
+             ORDER BY published_at DESC LIMIT ?3",
         )?;
-        let rows = st.query_map(params![search, confidence, limit.clamp(1, 1000)], |r| {
-            Ok(CatalogRow {
-                id: r.get(0)?,
-                job_id: r.get(1)?,
-                nzb_id: r.get(2)?,
-                original_name: r.get(3)?,
-                publish_name: r.get(4)?,
-                size: r.get(5)?,
-                sha256: r.get(6)?,
-                provenance: r.get(7)?,
-                confidence: r.get(8)?,
-                worker_id: r.get(9)?,
-                published_at: r.get(10)?,
-            })
-        })?;
+        let rows = st.query_map(
+            params![
+                search,
+                confidence,
+                limit.clamp(1, 1000),
+                kind.map(Kind::as_str)
+            ],
+            |r| {
+                Ok(CatalogRow {
+                    id: r.get(0)?,
+                    job_id: r.get(1)?,
+                    nzb_id: r.get(2)?,
+                    original_name: r.get(3)?,
+                    publish_name: r.get(4)?,
+                    size: r.get(5)?,
+                    sha256: r.get(6)?,
+                    provenance: r.get(7)?,
+                    confidence: r.get(8)?,
+                    worker_id: r.get(9)?,
+                    published_at: r.get(10)?,
+                    kind: kind_at(r, 11)?,
+                    tmdb_id: r.get(12)?,
+                    season: r.get(13)?,
+                    episode: r.get(14)?,
+                    quality: r.get(15)?,
+                    audio: r.get(16)?,
+                })
+            },
+        )?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

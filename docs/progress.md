@@ -70,6 +70,14 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   (`DELETE /api/v1/admin/catalog/{id}`): si era el último archivo de su NZB,
   borra también el NZB y deja el trabajo como fallido para reintentarlo. El
   mensaje de Telegram ya no repite nombre y tamaño cuando hay un solo archivo.
+  Borrado de trabajos que no están en curso (`DELETE /api/v1/admin/jobs/{id}`):
+  lo publicado sigue en el catálogo y el enlace se puede volver a importar.
+- Cada enlace se importa como película (`tmdb,enlace,prioridad,calidad,audio`)
+  o episodio (`tmdb,temporada,episodio,enlace,prioridad,calidad,audio`); todos
+  los campos son obligatorios y las líneas incompletas se rechazan indicando
+  línea y motivo. El catálogo hereda esos datos; se pueden editar (validados)
+  en Trabajos y Catálogo, con pestañas Películas / Series. **Simulado**
+  (pruebas de store/API y panel revisado en local); sin desplegar.
   **Simulado** (pruebas de API); sin probar en el despliegue real.
 - Revisión de seguridad independiente: 0 críticos/altos; 6 defectos medios/bajos corregidos con pruebas (ver docs/security.md).
 

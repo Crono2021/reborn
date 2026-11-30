@@ -42,15 +42,19 @@ export const api = {
     csrf = null;
   },
   stats: () => req<Stats>("GET", "/stats"),
-  jobs: (state?: string, search?: string) => {
+  jobs: (state?: string, search?: string, kind?: Kind) => {
     const q = new URLSearchParams();
     if (state) q.set("state", state);
+    if (kind) q.set("kind", kind);
     if (search) q.set("search", search);
     return req<{ jobs: Job[] }>("GET", `/jobs?${q}`);
   },
-  importLinks: (text: string, priority: number) => req<ImportReport>("POST", "/jobs/import", { text, priority }),
+  importLinks: (text: string, kind: Kind) => req<ImportReport>("POST", "/jobs/import", { text, kind }),
+  setJobMeta: (id: string, meta: MediaMeta) => req("POST", `/jobs/${encodeURIComponent(id)}/meta`, meta),
+  setCatalogMeta: (id: number, meta: MediaMeta) => req("POST", `/catalog/${id}/meta`, meta),
   cancel: (id: string) => req("POST", `/jobs/${encodeURIComponent(id)}/cancel`),
   retry: (id: string) => req("POST", `/jobs/${encodeURIComponent(id)}/retry`),
+  deleteJob: (id: string) => req("DELETE", `/jobs/${encodeURIComponent(id)}`),
   priority: (id: string, priority: number) => req("POST", `/jobs/${encodeURIComponent(id)}/priority`, { priority }),
   pauseQueue: () => req("POST", "/queue/pause"),
   resumeQueue: () => req("POST", "/queue/resume"),
@@ -58,8 +62,9 @@ export const api = {
   revoke: (id: string) => req("POST", `/workers/${encodeURIComponent(id)}/revoke`),
   enroll: (label: string, ttl_hours: number) =>
     req<{ enrollment_token: string; expires_in_secs: number }>("POST", "/enrollment-tokens", { label, ttl_hours }),
-  catalog: (search?: string, confidence?: string) => {
+  catalog: (search?: string, confidence?: string, kind?: Kind) => {
     const q = new URLSearchParams();
+    if (kind) q.set("kind", kind);
     if (search) q.set("search", search);
     if (confidence) q.set("confidence", confidence);
     return req<{ files: CatalogRow[] }>("GET", `/catalog?${q}`);
@@ -117,6 +122,12 @@ export interface Job {
   created_at: number;
   updated_at: number;
   completed_at: number | null;
+  kind: Kind | null;
+  tmdb_id: number | null;
+  season: number | null;
+  episode: number | null;
+  quality: string | null;
+  audio: string | null;
 }
 export interface Worker {
   id: string;
@@ -144,11 +155,30 @@ export interface CatalogRow {
   confidence: string;
   worker_id: string | null;
   published_at: number;
+  kind: Kind | null;
+  tmdb_id: number | null;
+  season: number | null;
+  episode: number | null;
+  quality: string | null;
+  audio: string | null;
 }
+export type Kind = "movie" | "series";
+/** What a link is. Every field is required (season/episode only for series). */
+export interface MediaMeta {
+  kind: Kind;
+  tmdb_id: number;
+  season: number | null;
+  episode: number | null;
+  quality: string;
+  audio: string;
+}
+/** Fields as stored on a row (empty for links imported before metadata existed). */
+export type RowMeta = { [K in keyof MediaMeta]: MediaMeta[K] | null };
 export interface ImportReport {
   added: number;
   duplicates: number;
   invalid: number;
+  rejected?: { line: number; problem: string }[];
 }
 export interface SearchResult {
   internal: CatalogRow[];
