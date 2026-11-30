@@ -48,7 +48,7 @@ Descarga el instalador de tu sistema (cuando haya releases) y sigue el asistente
 reborn setup alldebrid                      # pide la clave sin mostrarla
 reborn setup usenet --host news.example.com --user USUARIO --group alt.binaries.test
 reborn check
-reborn transfer "https://hoster.example/archivo" --random-names
+reborn transfer "https://hoster.example/archivo"   # siempre con nombres aleatorios
 reborn download salida.nzb --out ./recuperado   # verifica SHA-256
 reborn restore salida.manifest.json ./recuperado
 ```

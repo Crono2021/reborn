@@ -22,22 +22,21 @@ fn nntp_cfg(m: &MockNntp) -> NntpConfig {
     NntpConfig::new("127.0.0.1", m.addr.port(), false).with_credentials("user", Secret::new("pass"))
 }
 
-fn engine_cfg(naming: NamingMode) -> EngineConfig {
+fn engine_cfg() -> EngineConfig {
     EngineConfig {
         segment_size: SEG,
         buffer_budget: 8 * 1024 * 1024,
         nntp_connections: 4,
         newsgroups: vec!["alt.binaries.test".into()],
-        naming,
         backoff_base: Duration::from_millis(10),
         backoff_max: Duration::from_millis(100),
         ..Default::default()
     }
 }
 
-fn engine(m: &MockNntp, store: CheckpointStore, naming: NamingMode) -> Engine {
+fn engine(m: &MockNntp, store: CheckpointStore) -> Engine {
     Engine::new(
-        engine_cfg(naming),
+        engine_cfg(),
         nntp_cfg(m),
         store,
         Arc::new(Limits::unlimited()),
@@ -80,16 +79,11 @@ async fn transfers_and_reconstructs_identical_bytes() {
     let m = MockNntp::start(MockNntpConfig::default()).await;
     let size = 2_345_678; // not a multiple of the segment size
     origin.add("movie.mkv", FileSpec::new(size, 42));
-    let e = engine(
-        &m,
-        CheckpointStore::open_in_memory().unwrap(),
-        NamingMode::Original,
-    );
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
     let p = Arc::new(Progress::default());
     let out = transfer_job(
         &e,
         "job-1",
-        Some("movie"),
         vec![input(&origin, "movie.mkv", size, "f1")],
         &TransferControl::new(),
         std::slice::from_ref(&p),
@@ -114,9 +108,14 @@ async fn transfers_and_reconstructs_identical_bytes() {
     let snap = p.snapshot();
     assert_eq!(snap.bytes_confirmed, size);
     assert_eq!(snap.segments_confirmed, total);
-    // headers use the original name in Original mode
+    // The default engine never publishes the original name (D29): only the
+    // random identifier plus the extension.
     let first = &out.nzb.files[0].segments[0].message_id;
-    assert!(m.article(first).unwrap().headers.contains("movie.mkv"));
+    let headers = &m.article(first).unwrap().headers;
+    assert!(!headers.contains("movie"), "headers leak the original name");
+    assert!(headers.contains(&out.files[0].record.publish_name));
+    assert!(out.files[0].record.publish_name.ends_with(".mkv"));
+    assert!(!xml.contains("movie"), "NZB leaks the original name");
     assert!(m.state.max_concurrent_connections.load(Ordering::SeqCst) <= 4);
 }
 
@@ -125,15 +124,10 @@ async fn random_names_hide_original_and_manifest_restores() {
     let origin = HttpOrigin::start().await;
     let m = MockNntp::start(MockNntpConfig::default()).await;
     origin.add("Private Name.iso", FileSpec::new(300_000, 7));
-    let e = engine(
-        &m,
-        CheckpointStore::open_in_memory().unwrap(),
-        NamingMode::Random,
-    );
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
     let out = transfer_job(
         &e,
         "job-1",
-        Some("Private Name"),
         vec![input(&origin, "Private Name.iso", 300_000, "f1")],
         &TransferControl::new(),
         &[Arc::new(Progress::default())],
@@ -185,15 +179,10 @@ async fn ambiguous_posts_are_reconciled_without_duplicates() {
         None,
         Some(Fault::AcceptThenDrop),
     ]);
-    let e = engine(
-        &m,
-        CheckpointStore::open_in_memory().unwrap(),
-        NamingMode::Original,
-    );
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
     let out = transfer_job(
         &e,
         "j",
-        None,
         vec![input(&origin, "a.bin", size, "f1")],
         &TransferControl::new(),
         &[Arc::new(Progress::default())],
@@ -227,7 +216,7 @@ async fn resume_case(range_support: bool) {
 
     // First run: cancel part-way ("app closed").
     {
-        let e = engine(&m, CheckpointStore::open(&db).unwrap(), NamingMode::Random);
+        let e = engine(&m, CheckpointStore::open(&db).unwrap());
         let ctl = TransferControl::new();
         let p = Arc::new(Progress::default());
         let c2 = ctl.clone();
@@ -241,7 +230,6 @@ async fn resume_case(range_support: bool) {
         let r = transfer_job(
             &e,
             "j",
-            None,
             vec![input(&origin, "r.bin", size, "f1")],
             &ctl,
             &[p],
@@ -264,11 +252,10 @@ async fn resume_case(range_support: bool) {
     // Second run from the checkpoint (fresh process state, same DB).
     origin.update("r.bin", |s| s.throttle_bps = 0);
     let served_before = origin.state.bytes_served.load(Ordering::Relaxed);
-    let e = engine(&m, CheckpointStore::open(&db).unwrap(), NamingMode::Random);
+    let e = engine(&m, CheckpointStore::open(&db).unwrap());
     let out = transfer_job(
         &e,
         "j",
-        None,
         vec![input(&origin, "r.bin", size, "f1")],
         &TransferControl::new(),
         &[Arc::new(Progress::default())],
@@ -333,13 +320,12 @@ async fn completed_file_is_idempotent() {
     let m = MockNntp::start(MockNntpConfig::default()).await;
     origin.add("x.bin", FileSpec::new(250_000, 3));
     let store = CheckpointStore::open_in_memory().unwrap();
-    let e = engine(&m, store.clone(), NamingMode::Original);
+    let e = engine(&m, store.clone());
     let ctl = TransferControl::new();
     let progress = [Arc::new(Progress::default())];
     let a = transfer_job(
         &e,
         "j",
-        None,
         vec![input(&origin, "x.bin", 250_000, "f1")],
         &ctl,
         &progress,
@@ -350,7 +336,6 @@ async fn completed_file_is_idempotent() {
     let b = transfer_job(
         &e,
         "j",
-        None,
         vec![input(&origin, "x.bin", 250_000, "f1")],
         &ctl,
         &progress,
@@ -376,7 +361,7 @@ async fn detects_changed_source_on_resume() {
     spec.etag = None; // weak origin: only CRC comparison can detect the change
     origin.add("c.bin", spec);
     let store = CheckpointStore::open_in_memory().unwrap();
-    let e = engine(&m, store.clone(), NamingMode::Original);
+    let e = engine(&m, store.clone());
     let ctl = TransferControl::new();
     let p = Arc::new(Progress::default());
     let (c2, p2) = (ctl.clone(), Arc::clone(&p));
@@ -389,7 +374,6 @@ async fn detects_changed_source_on_resume() {
     let _ = transfer_job(
         &e,
         "j",
-        None,
         vec![input(&origin, "c.bin", size, "f1")],
         &ctl,
         &[p],
@@ -402,7 +386,6 @@ async fn detects_changed_source_on_resume() {
     let r = transfer_job(
         &e,
         "j",
-        None,
         vec![input(&origin, "c.bin", size, "f1")],
         &TransferControl::new(),
         &[Arc::new(Progress::default())],
@@ -415,7 +398,6 @@ async fn detects_changed_source_on_resume() {
     let out = transfer_job(
         &e,
         "j",
-        None,
         vec![input(&origin, "c.bin", size, "f1")],
         &TransferControl::new(),
         &[Arc::new(Progress::default())],
@@ -436,11 +418,7 @@ async fn pause_stops_progress_and_resume_continues() {
     let mut spec = FileSpec::new(size, 1);
     spec.throttle_bps = 4_000_000;
     origin.add("p.bin", spec);
-    let e = engine(
-        &m,
-        CheckpointStore::open_in_memory().unwrap(),
-        NamingMode::Original,
-    );
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
     let ctl = TransferControl::new();
     let p = Arc::new(Progress::default());
     let (c2, p2) = (ctl.clone(), Arc::clone(&p));
@@ -459,7 +437,6 @@ async fn pause_stops_progress_and_resume_continues() {
     let out = transfer_job(
         &e,
         "j",
-        None,
         vec![input(&origin, "p.bin", size, "f1")],
         &ctl,
         &[p],
@@ -483,7 +460,7 @@ async fn bad_usenet_credentials_stop_with_account_error() {
     let mut nntp = nntp_cfg(&m);
     nntp.password = Some(Secret::new("wrong"));
     let e = Engine::new(
-        engine_cfg(NamingMode::Original),
+        engine_cfg(),
         nntp,
         CheckpointStore::open_in_memory().unwrap(),
         Arc::new(Limits::unlimited()),
@@ -492,7 +469,6 @@ async fn bad_usenet_credentials_stop_with_account_error() {
     let r = transfer_job(
         &e,
         "j",
-        None,
         vec![input(&origin, "a.bin", 200_000, "f1")],
         &TransferControl::new(),
         &[Arc::new(Progress::default())],
@@ -511,7 +487,7 @@ async fn upload_rate_limit_is_respected_and_adjustable() {
     origin.add("l.bin", FileSpec::new(size, 2));
     let limits = Arc::new(Limits::new(ByteRate::UNLIMITED, ByteRate(1_000_000)));
     let e = Engine::new(
-        engine_cfg(NamingMode::Original),
+        engine_cfg(),
         nntp_cfg(&m),
         CheckpointStore::open_in_memory().unwrap(),
         Arc::clone(&limits),
@@ -521,7 +497,6 @@ async fn upload_rate_limit_is_respected_and_adjustable() {
     transfer_job(
         &e,
         "j",
-        None,
         vec![input(&origin, "l.bin", size, "f1")],
         &TransferControl::new(),
         &[Arc::new(Progress::default())],
@@ -544,7 +519,6 @@ async fn upload_rate_limit_is_respected_and_adjustable() {
     transfer_job(
         &e,
         "j2",
-        None,
         vec![input(&origin, "l2.bin", size, "f2")],
         &TransferControl::new(),
         &[Arc::new(Progress::default())],
@@ -566,11 +540,7 @@ async fn multi_file_job_and_mid_stream_disconnect() {
     a.failures_remaining = 2; // two broken downloads, reconnects via Range
     origin.add("part1.rar", a);
     origin.add("part2.rar", FileSpec::new(123_457, 22));
-    let e = engine(
-        &m,
-        CheckpointStore::open_in_memory().unwrap(),
-        NamingMode::Original,
-    );
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
     let mut f1 = input(&origin, "part1.rar", 700_000, "f1");
     let mut f2 = input(&origin, "part2.rar", 123_457, "f2");
     f1.file_count = 2;
@@ -579,7 +549,6 @@ async fn multi_file_job_and_mid_stream_disconnect() {
     let out = transfer_job(
         &e,
         "j",
-        Some("set"),
         vec![f1, f2],
         &TransferControl::new(),
         &[Arc::new(Progress::default()), Arc::new(Progress::default())],
@@ -587,10 +556,13 @@ async fn multi_file_job_and_mid_stream_disconnect() {
     .await
     .unwrap();
     assert_eq!(out.nzb.files.len(), 2);
+    // subject carries the file counter and the random name, not the original
+    let publish = &out.files[0].record.publish_name;
+    assert_ne!(publish, "part1.rar");
     assert!(
         out.nzb.files[0]
             .subject
-            .starts_with("[1/2] - \"part1.rar\"")
+            .starts_with(&format!("[1/2] - \"{publish}\""))
     );
     let shas = roundtrip_sha(&m, &out.nzb.to_xml().unwrap()).await;
     assert_eq!(
@@ -607,15 +579,10 @@ async fn empty_file() {
     let origin = HttpOrigin::start().await;
     let m = MockNntp::start(MockNntpConfig::default()).await;
     origin.add("empty.txt", FileSpec::new(0, 1));
-    let e = engine(
-        &m,
-        CheckpointStore::open_in_memory().unwrap(),
-        NamingMode::Original,
-    );
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
     let out = transfer_job(
         &e,
         "j",
-        None,
         vec![input(&origin, "empty.txt", 0, "f1")],
         &TransferControl::new(),
         &[Arc::new(Progress::default())],
@@ -637,15 +604,10 @@ async fn duplicate_looking_rejections_are_verified_with_stat() {
     origin.add("d.bin", FileSpec::new(size, 77));
     // The server says "duplicate" but did NOT store the article.
     m.push_faults([Some(Fault::Reject(441, "435 duplicate article".into()))]);
-    let e = engine(
-        &m,
-        CheckpointStore::open_in_memory().unwrap(),
-        NamingMode::Original,
-    );
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
     let out = transfer_job(
         &e,
         "j",
-        None,
         vec![input(&origin, "d.bin", size, "f1")],
         &TransferControl::new(),
         &[Arc::new(Progress::default())],

@@ -38,77 +38,72 @@ async fn main() {
     }
     let nntp_cfg =
         NntpConfig::new("127.0.0.1", port, false).with_credentials("user", Secret::new("pass"));
-    for (mode, tag) in [
-        (NamingMode::Original, "original"),
-        (NamingMode::Random, "random"),
+    // Names are always random (D29); outputs keep the `random-` prefix.
+    let tag = "random";
+    let cfg = EngineConfig {
+        newsgroups: vec!["alt.binaries.test".into()],
+        ..Default::default()
+    };
+    let engine = Engine::new(
+        cfg,
+        nntp_cfg.clone(),
+        CheckpointStore::open_in_memory().unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap();
+    // single file; RAR volume set; set of same-extension files
+    for (job, idxs) in [
+        ("single", vec![0usize]),
+        ("set", vec![1, 2]),
+        ("episodes", vec![3, 4]),
     ] {
-        let cfg = EngineConfig {
-            newsgroups: vec!["alt.binaries.test".into()],
-            naming: mode,
-            ..Default::default()
-        };
-        let engine = Engine::new(
-            cfg,
-            nntp_cfg.clone(),
-            CheckpointStore::open_in_memory().unwrap(),
-            Arc::new(Limits::unlimited()),
+        let inputs: Vec<FileInput> = idxs
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| {
+                let (name, size, seed) = files[k];
+                let src = HttpByteSource::new(
+                    Secret::new(origin.url(&seed.to_string())),
+                    HttpClientOptions {
+                        policy: NetPolicy::LOCAL_TESTING,
+                    },
+                )
+                .unwrap();
+                FileInput {
+                    file_id: format!("{tag}-{job}-{k}"),
+                    job_id: format!("{tag}-{job}"),
+                    file_index: i,
+                    file_count: idxs.len(),
+                    original_name: name.into(),
+                    path: vec![],
+                    size,
+                    source: Arc::new(src),
+                }
+            })
+            .collect();
+        let progress: Vec<_> = inputs
+            .iter()
+            .map(|_| Arc::new(Progress::default()))
+            .collect();
+        let r = transfer_job(
+            &engine,
+            &format!("{tag}-{job}"),
+            inputs,
+            &TransferControl::new(),
+            &progress,
+        )
+        .await
+        .unwrap();
+        std::fs::write(
+            out.join(format!("{tag}-{job}.nzb")),
+            r.nzb.to_xml().unwrap(),
         )
         .unwrap();
-        // single file; RAR volume set; set of same-extension files
-        for (job, idxs) in [
-            ("single", vec![0usize]),
-            ("set", vec![1, 2]),
-            ("episodes", vec![3, 4]),
-        ] {
-            let inputs: Vec<FileInput> = idxs
-                .iter()
-                .enumerate()
-                .map(|(i, &k)| {
-                    let (name, size, seed) = files[k];
-                    let src = HttpByteSource::new(
-                        Secret::new(origin.url(&seed.to_string())),
-                        HttpClientOptions {
-                            policy: NetPolicy::LOCAL_TESTING,
-                        },
-                    )
-                    .unwrap();
-                    FileInput {
-                        file_id: format!("{tag}-{job}-{k}"),
-                        job_id: format!("{tag}-{job}"),
-                        file_index: i,
-                        file_count: idxs.len(),
-                        original_name: name.into(),
-                        path: vec![],
-                        size,
-                        source: Arc::new(src),
-                    }
-                })
-                .collect();
-            let progress: Vec<_> = inputs
-                .iter()
-                .map(|_| Arc::new(Progress::default()))
-                .collect();
-            let r = transfer_job(
-                &engine,
-                &format!("{tag}-{job}"),
-                Some(job),
-                inputs,
-                &TransferControl::new(),
-                &progress,
-            )
-            .await
-            .unwrap();
-            std::fs::write(
-                out.join(format!("{tag}-{job}.nzb")),
-                r.nzb.to_xml().unwrap(),
-            )
-            .unwrap();
-            std::fs::write(
-                out.join(format!("{tag}-{job}.manifest.json")),
-                serde_json::to_vec_pretty(&r.manifest).unwrap(),
-            )
-            .unwrap();
-        }
+        std::fs::write(
+            out.join(format!("{tag}-{job}.manifest.json")),
+            serde_json::to_vec_pretty(&r.manifest).unwrap(),
+        )
+        .unwrap();
     }
     std::fs::write(
         out.join("expected.json"),

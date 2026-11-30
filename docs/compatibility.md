@@ -33,8 +33,9 @@ Todos los archivos descargados son idénticos bit a bit al original (SHA-256).
   cliente). Los volúmenes `.rar`, `.7z`, `.zip` y `.par2` no se renombran
   (`RenameIgnoreExt`). El código de la rama de desarrollo de NZBGet ya evita
   colisiones (`.duplicateN`) y omite colecciones ambiguas.
-  **Recomendación**: desactiva `RenameAfterUnpack` al descargar NZB publicados
-  con nombres aleatorios que contengan varios archivos del mismo tipo. La CLI
+  **Recomendación**: desactiva `RenameAfterUnpack` al descargar NZB que
+  contengan varios archivos del mismo tipo (todo se publica con nombres
+  aleatorios, D29). La CLI
   y la aplicación avisan cuando un trabajo está en ese caso.
 
 ## Esquema de nombres aleatorios

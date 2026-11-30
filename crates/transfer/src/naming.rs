@@ -1,7 +1,10 @@
 //! Publication names, subjects and the private name manifest.
 //!
-//! In [`NamingMode::Random`] the name visible on Usenet (yEnc `name=`,
-//! subject, NZB) is a 128-bit random identifier. The mapping to the
+//! Every file is published under a random name: the name visible on Usenet
+//! (yEnc `name=`, subject, NZB) is a 128-bit random identifier. There is
+//! deliberately no option to publish original names (see D29 in
+//! docs/decisions.md): a single unchecked box or old config file would be
+//! enough to expose a private file name forever. The mapping to the
 //! original name lives only in the local checkpoint DB and in a private
 //! manifest (JSON) that the user keeps next to the NZB. Standard NZB clients
 //! (SABnzbd, NZBGet) download the file under the random name; `reborn nzb
@@ -11,14 +14,6 @@
 //! evading moderation or takedowns (see docs/security.md).
 
 use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum NamingMode {
-    #[default]
-    Original,
-    Random,
-}
 
 /// Makes an untrusted provider file name safe for headers, NZB and file
 /// systems: no control characters, no path separators, no leading dots
@@ -97,35 +92,22 @@ pub fn volume_suffix(original: &str) -> (String, bool) {
 /// Chooses the published name for a new file (persisted by the caller and
 /// reused for every retry/resume).
 ///
-/// Random mode: `job_id` is a random identifier shared by all files of the
+/// `job_random_id` is a random identifier shared by all files of the
 /// job (so multi-volume archives keep matching names), followed by the
 /// volume suffix / extension; non-volume files of multi-file jobs get an
 /// index so names never collide (some clients rename obfuscated files and
 /// would otherwise overwrite one with another).
 pub fn choose_publish_name(
-    mode: NamingMode,
     original: &str,
     job_random_id: &str,
     file_index: usize,
     file_count: usize,
 ) -> String {
-    match mode {
-        NamingMode::Original => {
-            let s = sanitize_file_name(original);
-            if s.is_empty() {
-                reborn_core::ids::random_name_id()
-            } else {
-                s
-            }
-        }
-        NamingMode::Random => {
-            let (suffix, volume) = volume_suffix(original);
-            if file_count > 1 && !volume {
-                format!("{job_random_id}-{}{suffix}", file_index + 1)
-            } else {
-                format!("{job_random_id}{suffix}")
-            }
-        }
+    let (suffix, volume) = volume_suffix(original);
+    if file_count > 1 && !volume {
+        format!("{job_random_id}-{}{suffix}", file_index + 1)
+    } else {
+        format!("{job_random_id}{suffix}")
     }
 }
 
@@ -134,8 +116,8 @@ pub fn choose_publish_name(
 /// and its default `RenameAfterUnpack=yes`; see docs/compatibility.md).
 pub const COLLISION_WARNING: &str = "random_names_same_type";
 
-pub fn collision_risk(mode: NamingMode, originals: &[&str]) -> bool {
-    if mode != NamingMode::Random || originals.len() < 2 {
+pub fn collision_risk(originals: &[&str]) -> bool {
+    if originals.len() < 2 {
         return false;
     }
     let mut seen = std::collections::HashSet::new();
@@ -210,30 +192,27 @@ mod tests {
     #[test]
     fn random_names_never_leak_original() {
         let id = reborn_core::ids::random_name_id();
-        let n = choose_publish_name(NamingMode::Random, "secret holiday video.mkv", &id, 0, 1);
+        let n = choose_publish_name("secret holiday video.mkv", &id, 0, 1);
         assert!(!n.contains("secret") && !n.contains("holiday"));
         assert_eq!(n, format!("{id}.mkv"));
     }
 
     #[test]
     fn collision_risk_detection() {
-        let r = NamingMode::Random;
-        assert!(collision_risk(r, &["Episode 1.mkv", "Episode 2.mkv"]));
-        assert!(!collision_risk(
-            r,
-            &["a.part1.rar", "a.part2.rar", "a.vol0+1.par2"]
-        ));
-        assert!(!collision_risk(r, &["a.mkv", "a.srt"]));
-        assert!(!collision_risk(
-            NamingMode::Original,
-            &["Episode 1.mkv", "Episode 2.mkv"]
-        ));
+        assert!(collision_risk(&["Episode 1.mkv", "Episode 2.mkv"]));
+        assert!(!collision_risk(&[
+            "a.part1.rar",
+            "a.part2.rar",
+            "a.vol0+1.par2"
+        ]));
+        assert!(!collision_risk(&["a.mkv", "a.srt"]));
+        assert!(!collision_risk(&["Episode 1.mkv"]));
     }
 
     #[test]
     fn random_names_keep_volume_structure() {
         let id = "abc";
-        let r = |name: &str, i, n| choose_publish_name(NamingMode::Random, name, id, i, n);
+        let r = |name: &str, i, n| choose_publish_name(name, id, i, n);
         assert_eq!(r("My.Backup.part01.rar", 0, 3), "abc.part01.rar");
         assert_eq!(r("My.Backup.part02.rar", 1, 3), "abc.part02.rar");
         assert_eq!(r("My.Backup.vol00+01.PAR2", 2, 3), "abc.vol00+01.par2");

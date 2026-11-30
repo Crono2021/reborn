@@ -2,7 +2,7 @@
 
 use crate::control::{Progress, TransferControl};
 use crate::engine::{Engine, FileInput, FileOutcome, TransferError};
-use crate::naming::{MANIFEST_FORMAT, Manifest, ManifestFile, NamingMode};
+use crate::naming::{MANIFEST_FORMAT, Manifest, ManifestFile};
 use reborn_nzb::{Nzb, NzbState};
 use std::sync::Arc;
 
@@ -23,7 +23,6 @@ pub struct JobOutcome {
 pub async fn transfer_job(
     engine: &Engine,
     job_id: &str,
-    title: Option<&str>,
     files: Vec<FileInput>,
     control: &TransferControl,
     progress: &[Arc<Progress>],
@@ -38,7 +37,7 @@ pub async fn transfer_job(
     }
     let names: Vec<&str> = files.iter().map(|f| f.original_name.as_str()).collect();
     let mut warnings = vec![];
-    if crate::naming::collision_risk(engine.cfg.naming, &names) {
+    if crate::naming::collision_risk(&names) {
         warnings.push(crate::naming::COLLISION_WARNING.to_string());
     }
     let mut outcomes = Vec::with_capacity(files.len());
@@ -52,14 +51,9 @@ pub async fn transfer_job(
                 .await?,
         );
     }
-    let mut meta = vec![];
-    if engine.cfg.naming == NamingMode::Original
-        && let Some(t) = title
-    {
-        meta.push(("title".to_string(), crate::naming::sanitize_file_name(t)));
-    }
+    // No `title` meta: the NZB must not reveal the original name.
     let nzb = Nzb {
-        meta,
+        meta: vec![],
         files: outcomes.iter().map(|o| o.nzb_file.clone()).collect(),
     };
     nzb.validate()

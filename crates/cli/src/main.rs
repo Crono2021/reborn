@@ -6,7 +6,7 @@
 
 use clap::{Parser, Subcommand};
 use reborn_core::{ByteRate, ByteSize, Secret};
-use reborn_transfer::{NamingMode, TransferControl};
+use reborn_transfer::TransferControl;
 use reborn_worker::secrets::{LayeredStore, SecretStore, names};
 use reborn_worker::{Paths, UsenetProfile, WorkerConfig, WorkerContext, runner};
 use std::path::PathBuf;
@@ -37,8 +37,9 @@ enum Cmd {
     /// Transfer the files behind one or more links and write NZB + manifest.
     Transfer {
         links: Vec<String>,
-        /// Publish with random identifiers instead of original names.
-        #[arg(long)]
+        /// No effect: files are always published under random names (D29).
+        /// Still accepted so existing scripts keep working.
+        #[arg(long, hide = true)]
         random_names: bool,
         /// e.g. "10 MB/s", "80 Mbps" (overrides the saved setting).
         #[arg(long)]
@@ -371,7 +372,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         Cmd::Transfer {
             links,
-            random_names,
+            random_names: _,
             max_download,
             max_upload,
             out,
@@ -379,9 +380,6 @@ async fn run(cli: Cli) -> Result<(), String> {
         } => {
             if links.is_empty() {
                 return Err("give at least one link".into());
-            }
-            if random_names {
-                config.naming = NamingMode::Random;
             }
             if let Some(d) = max_download {
                 config.limits.download = d;

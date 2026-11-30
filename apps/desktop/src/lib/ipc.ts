@@ -88,7 +88,6 @@ export interface WorkerConfig {
   language: string;
   usenet_profiles: UsenetProfile[];
   active_usenet_profile: string | null;
-  naming: "original" | "random";
   limits: { download: number; upload: number; buffer_budget: number; max_concurrent_jobs: number };
   schedule: SchedulePolicy;
   coordinator: { enabled: boolean; url: string | null; worker_id: string | null; consent_at: number | null };
@@ -120,7 +119,7 @@ export const ipc = {
   setSecret: (kind: "alldebrid" | "usenet", value: string, profile?: string) => invoke<void>("set_secret", { kind, value, profile }),
   checkAlldebrid: () => invoke<{ username: string; premium: boolean; premium_until: number | null }>("check_alldebrid"),
   checkUsenet: () => invoke<{ connected: boolean; authenticated: boolean; posting_allowed: boolean | null }>("check_usenet"),
-  startTransfer: (link: string, randomNames?: boolean) => invoke<string>("start_transfer", { link, randomNames }),
+  startTransfer: (link: string) => invoke<string>("start_transfer", { link }),
   listTransfers: () => invoke<TransferView[]>("list_transfers"),
   control: (id: string, action: "pause" | "resume" | "cancel") => invoke<void>("control_transfer", { id, action }),
   listNzbs: () => invoke<NzbEntry[]>("list_nzbs"),

@@ -107,7 +107,7 @@ también en docs/security.md):
 
 ## Nombres aleatorios
 
-- `NamingMode::Random`: el nombre publicado (yEnc `name=`, subject, NZB) es un
+- Siempre (D29): el nombre publicado (yEnc `name=`, subject, NZB) es un
   identificador aleatorio de 128 bits (base32) **por trabajo**, seguido del
   sufijo de volumen o la extensión (`<id>.part01.rar`, `<id>.mkv`,
   `<id>-2.mkv`…). Ver docs/compatibility.md.
