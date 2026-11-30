@@ -34,6 +34,13 @@ pub use article::{Article, ArticleError, validate_header_value};
 pub const MAX_STATUS_LINE: usize = 4096;
 pub const DEFAULT_MAX_BODY: usize = 16 * 1024 * 1024;
 
+/// Read buffer of the connection (responses are short status lines).
+const READ_BUF: usize = 64 * 1024;
+/// Write buffer of the connection. Tokio's default (8 KiB) splits each
+/// ~700 KiB article into ~90 small writes/TLS records; a larger buffer keeps
+/// the socket fed between them.
+const WRITE_BUF: usize = 256 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NntpConfig {
     pub host: String,
@@ -243,7 +250,7 @@ impl NntpConnection {
             Box::new(tcp)
         };
         let mut conn = NntpConnection {
-            stream: BufStream::new(io),
+            stream: BufStream::with_capacity(READ_BUF, WRITE_BUF, io),
             io_timeout: Duration::from_secs(cfg.io_timeout_secs.max(1)),
             info: ServerInfo::default(),
             max_body: DEFAULT_MAX_BODY,
@@ -360,7 +367,12 @@ impl NntpConnection {
         // From here on, any I/O failure is ambiguous: the server may have
         // received and accepted the full article.
         let send = async {
-            article.write_dot_stuffed(&mut self.stream).await?;
+            // Build the whole dot-stuffed article first and hand it to the
+            // socket in one write, instead of one `write_all` per line
+            // (~5,600 per 700 KiB article).
+            let mut buf = Vec::with_capacity(article.size() as usize + 1024);
+            article.write_dot_stuffed(&mut buf).await?;
+            self.stream.write_all(&buf).await?;
             self.stream.flush().await
         };
         match tokio::time::timeout(self.io_timeout, send).await {

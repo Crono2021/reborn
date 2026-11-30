@@ -207,11 +207,7 @@ async fn each_job_posts_under_its_own_random_identity() {
     origin.add("a.part1.rar", FileSpec::new(250_000, 1));
     origin.add("a.part2.rar", FileSpec::new(150_000, 2));
     origin.add("b.mkv", FileSpec::new(120_000, 3));
-    let e = engine(
-        &m,
-        CheckpointStore::open_in_memory().unwrap(),
-        NamingMode::Random,
-    );
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
     let ctl = TransferControl::new();
     let mut files = vec![
         input(&origin, "a.part1.rar", 250_000, "a1"),
@@ -225,7 +221,6 @@ async fn each_job_posts_under_its_own_random_identity() {
     let a = transfer_job(
         &e,
         "job-a",
-        None,
         files,
         &ctl,
         &[Arc::new(Progress::default()), Arc::new(Progress::default())],
@@ -237,7 +232,6 @@ async fn each_job_posts_under_its_own_random_identity() {
     let b = transfer_job(
         &e,
         "job-b",
-        None,
         vec![b_in],
         &ctl,
         &[Arc::new(Progress::default())],
