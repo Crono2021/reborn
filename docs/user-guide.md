@@ -6,7 +6,8 @@ Necesitas:
 1. Una cuenta de **AllDebrid** y su clave de API (alldebrid.com/apikeys).
 2. Una cuenta de **Usenet que permita publicar** (subir). Muchas cuentas sólo
    permiten descargar: consúltalo con tu proveedor.
-3. Un **grupo de noticias** en el que estés autorizado a publicar.
+3. Un **grupo de noticias** en el que estés autorizado a publicar. Por defecto
+   se propone `alt.binaries.flowed`; `alt.binaries.test` es sólo para pruebas.
 4. Contenido que tengas derecho a descargar y redistribuir.
 
 No necesitas un indexador: es opcional.

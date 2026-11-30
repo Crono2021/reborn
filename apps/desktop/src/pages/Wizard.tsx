@@ -18,7 +18,9 @@ export default function Wizard({ onDone, keyring }: { onDone: () => void; keyrin
   const [cfg, setCfg] = useState<WorkerConfig | null>(null);
   const [apikey, setApikey] = useState("");
   const [adMsg, setAdMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [nn, setNn] = useState({ host: "", port: 563, tls: true, user: "", pass: "", group: "alt.binaries.test", conns: 8 });
+  // Default group (D30): alt.binaries.flowed is a regular binaries group
+  // where most posts are obfuscated; alt.binaries.test is meant for tests.
+  const [nn, setNn] = useState({ host: "", port: 563, tls: true, user: "", pass: "", group: "alt.binaries.flowed", conns: 8 });
   const [nnMsg, setNnMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [mode, setMode] = useState<"standalone" | "collab">("standalone");
   const [down, setDown] = useState(0);
