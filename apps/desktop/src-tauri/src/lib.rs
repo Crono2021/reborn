@@ -9,7 +9,7 @@
 //!   NZB folder.
 
 use reborn_core::Secret;
-use reborn_transfer::{NamingMode, ProgressSnapshot, TransferControl};
+use reborn_transfer::{ProgressSnapshot, TransferControl};
 use reborn_worker::config::Paths;
 use reborn_worker::runner::{self, RunObserver};
 use reborn_worker::secrets::{LayeredStore, SecretStore, names};
@@ -284,24 +284,10 @@ async fn check_usenet(app: State<'_, Arc<App>>) -> Res<reborn_nntp::ConnectionCh
 async fn start_transfer(
     app: State<'_, Arc<App>>,
     link: String,
-    random_names: Option<bool>,
 ) -> Res<String> {
-    let mut ctx = app.ctx.read().await.clone();
-    if let Some(r) = random_names {
-        let mut cfg = ctx.config.clone();
-        cfg.naming = if r {
-            NamingMode::Random
-        } else {
-            NamingMode::Original
-        };
-        let mut c =
-            WorkerContext::open(app.paths.clone(), cfg, app.secrets.clone()).map_err(err)?;
-        c.limits = Arc::clone(&ctx.limits);
-        c.scheduler = Arc::clone(&ctx.scheduler);
-        c.job_slots = Arc::clone(&ctx.job_slots);
-        c.status = Arc::clone(&ctx.status);
-        ctx = Arc::new(c);
-    }
+    // Files are always published under random names (D29): there is no
+    // per-transfer or global option to publish original names.
+    let ctx = app.ctx.read().await.clone();
     let id = reborn_core::ids::random_name_id();
     let control = TransferControl::new();
     let observer = Arc::new(RunObserver::default());

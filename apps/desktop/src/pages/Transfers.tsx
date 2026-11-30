@@ -14,7 +14,6 @@ export default function Transfers() {
   const { t } = useTranslation();
   const [list, setList] = useState<TransferView[]>([]);
   const [link, setLink] = useState("");
-  const [random, setRandom] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const prev = useRef<Record<string, { d: number; u: number; c: number; at: number }>>({});
   const [speeds, setSpeeds] = useState<Record<string, { d: number; u: number; c: number }>>({});
@@ -48,7 +47,7 @@ export default function Transfers() {
             e.preventDefault();
             setError(null);
             try {
-              await ipc.startTransfer(link.trim(), random);
+              await ipc.startTransfer(link.trim());
               setLink("");
             } catch (err) {
               setError(String(err));
@@ -58,9 +57,6 @@ export default function Transfers() {
           <Input placeholder={t("tr.link")} value={link} onChange={(e) => setLink(e.target.value)} />
           <Button disabled={!link.trim()}>{t("tr.start")}</Button>
         </form>
-        <label className="mt-2 flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={random} onChange={(e) => setRandom(e.target.checked)} /> {t("tr.random")}
-        </label>
         <p className="mt-2 text-xs text-slate-500">{t("tr.legal")}</p>
         {error && <p className="mt-2 text-sm text-red-600">{error}</p>}
       </Card>

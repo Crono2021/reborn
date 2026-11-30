@@ -155,10 +155,7 @@ export default function Settings({ onSaved }: { onSaved: () => void }) {
         <div className="grid gap-3 sm:grid-cols-2">
           <div>
             <Label>{t("set.naming")}</Label>
-            <select className="h-9 w-full rounded-md border border-slate-300 bg-transparent px-2 text-sm dark:border-slate-700" value={cfg.naming} onChange={(e) => setCfg({ ...cfg, naming: e.target.value as "original" | "random" })}>
-              <option value="original">{t("set.original")}</option>
-              <option value="random">{t("set.random")}</option>
-            </select>
+            <p className="text-sm">{t("set.randomAlways")}</p>
           </div>
           {profile && (
             <div>

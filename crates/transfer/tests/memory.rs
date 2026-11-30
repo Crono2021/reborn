@@ -153,7 +153,6 @@ async fn memory_stays_bounded_for_large_files() {
     let out = transfer_job(
         &e,
         "j",
-        None,
         vec![input],
         &TransferControl::new(),
         &[progress],

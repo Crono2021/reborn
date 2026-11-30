@@ -29,7 +29,8 @@ En «Transferencias», pega un enlace o magnet y pulsa «Transferir». Puedes
 pausar, reanudar o cancelar. Si cierras la aplicación o se corta la conexión,
 la transferencia continúa donde se quedó sin volver a publicar lo ya publicado.
 
-**Ocultar nombres**: publica con identificadores aleatorios. Se genera un
+**Nombres ocultos**: todo se publica siempre con identificadores aleatorios
+(no hay opción para publicar con el nombre original). Se genera un
 **manifiesto privado** junto al NZB con los nombres originales y su SHA-256.
 Tras descargar con cualquier cliente NZB, `reborn restore manifiesto.json carpeta`
 renombra los archivos verificando su integridad. No compartas el manifiesto.

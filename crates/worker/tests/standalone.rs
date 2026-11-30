@@ -5,7 +5,7 @@ use reborn_testkit::alldebrid_mock::{AllDebridMock, MOCK_API_KEY, MockLink};
 use reborn_testkit::http_origin::{FileSpec, HttpOrigin};
 use reborn_testkit::nntp_server::{MockNntp, MockNntpConfig};
 use reborn_testkit::synthetic;
-use reborn_transfer::{NamingMode, TransferControl};
+use reborn_transfer::TransferControl;
 use reborn_worker::runner::Overrides;
 use reborn_worker::schedule::Availability;
 use reborn_worker::secrets::{MemorySecretStore, SecretStore, names};
@@ -21,7 +21,7 @@ struct Env {
     ctx: WorkerContext,
 }
 
-async fn env(naming: NamingMode, schedule: schedule::SchedulePolicy) -> Env {
+async fn env(schedule: schedule::SchedulePolicy) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let ad = AllDebridMock::start().await;
     let origin = HttpOrigin::start().await;
@@ -41,7 +41,6 @@ async fn env(naming: NamingMode, schedule: schedule::SchedulePolicy) -> Env {
         message_id_domain: "reborn.invalid".into(),
     });
     cfg.active_usenet_profile = Some("main".into());
-    cfg.naming = naming;
     cfg.schedule = schedule;
     cfg.limits.buffer_budget = ByteSize(4 * 1024 * 1024);
     let secrets = Arc::new(MemorySecretStore::default());
@@ -69,7 +68,7 @@ async fn env(naming: NamingMode, schedule: schedule::SchedulePolicy) -> Env {
 
 #[tokio::test]
 async fn link_to_nzb_on_disk() {
-    let e = env(NamingMode::Random, Default::default()).await;
+    let e = env(Default::default()).await;
     let url = e.origin.add("f", FileSpec::new(777_777, 3));
     e.ad.add_link(
         "https://hoster.example/abc",
@@ -130,7 +129,7 @@ async fn quota_pauses_transfer_until_reset() {
         daily_download_limit: Some(ByteSize(300_000)),
         ..Default::default()
     };
-    let e = env(NamingMode::Original, policy).await;
+    let e = env(policy).await;
     let mut spec = FileSpec::new(1_000_000, 4);
     spec.throttle_bps = 2_000_000;
     let url = e.origin.add("q", spec);
@@ -199,7 +198,7 @@ async fn missing_configuration_is_reported() {
 
 #[tokio::test]
 async fn bad_alldebrid_key_stops_worker() {
-    let e = env(NamingMode::Original, Default::default()).await;
+    let e = env(Default::default()).await;
     e.ctx
         .secrets
         .set(names::ALLDEBRID_API_KEY, &Secret::new("bad"))
@@ -214,7 +213,7 @@ async fn bad_alldebrid_key_stops_worker() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_transfer_at_a_time_by_default() {
-    let e = env(NamingMode::Original, Default::default()).await;
+    let e = env(Default::default()).await;
     assert_eq!(e.ctx.config.limits.max_concurrent_jobs, 1);
     for (i, link) in ["https://hoster.example/s1", "https://hoster.example/s2"]
         .iter()
@@ -273,7 +272,7 @@ async fn one_transfer_at_a_time_by_default() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn changed_source_is_restarted_once_with_fresh_ids() {
-    let e = env(NamingMode::Original, Default::default()).await;
+    let e = env(Default::default()).await;
     let size = 1_500_000;
     let mut spec = FileSpec::new(size, 61);
     spec.throttle_bps = 1_000_000;
@@ -326,7 +325,7 @@ async fn changed_source_is_restarted_once_with_fresh_ids() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wrong_announced_size_uses_the_server_size() {
     // AllDebrid metadata says 42 bytes; the download server has the real file.
-    let e = env(NamingMode::Original, Default::default()).await;
+    let e = env(Default::default()).await;
     let size = 650_000;
     let url = e.origin.add("ws", FileSpec::new(size, 71));
     e.ad.add_link(

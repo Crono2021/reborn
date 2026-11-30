@@ -4,7 +4,6 @@
 
 use crate::schedule::SchedulePolicy;
 use reborn_core::{ByteRate, ByteSize};
-use reborn_transfer::NamingMode;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -68,7 +67,9 @@ pub struct WorkerConfig {
     pub language: String,
     pub usenet_profiles: Vec<UsenetProfile>,
     pub active_usenet_profile: Option<String>,
-    pub naming: NamingMode,
+    // There is no `naming` field: files are always published under random
+    // names (D29). Old config files that still contain `"naming"` load fine
+    // and the value is ignored.
     pub limits: ResourceLimits,
     pub schedule: SchedulePolicy,
     pub coordinator: CoordinatorSettings,
@@ -83,7 +84,6 @@ impl Default for WorkerConfig {
             language: "es".into(),
             usenet_profiles: vec![],
             active_usenet_profile: None,
-            naming: NamingMode::Original,
             limits: ResourceLimits::default(),
             schedule: SchedulePolicy::default(),
             coordinator: CoordinatorSettings::default(),
@@ -294,5 +294,22 @@ mod tests {
             WorkerConfig::load(Path::new("/nonexistent/x.json")).unwrap()
                 == WorkerConfig::default()
         );
+    }
+
+    /// Config files written before D29 may still say `"naming": "original"`.
+    /// They must keep loading, and the old value must not survive a save.
+    #[test]
+    fn old_naming_field_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        let mut v = serde_json::to_value(WorkerConfig::default()).unwrap();
+        v["naming"] = serde_json::json!("original");
+        std::fs::create_dir_all(p.config_file.parent().unwrap()).unwrap();
+        std::fs::write(&p.config_file, serde_json::to_vec(&v).unwrap()).unwrap();
+        let c = WorkerConfig::load(&p.config_file).unwrap();
+        assert_eq!(c, WorkerConfig::default());
+        c.save(&p.config_file).unwrap();
+        let text = std::fs::read_to_string(&p.config_file).unwrap();
+        assert!(!text.contains("naming"));
     }
 }

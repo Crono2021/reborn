@@ -22,7 +22,7 @@
 use crate::checkpoint::{CheckpointStore, FileRecord, FileStatus, SegmentRecord, StoreError};
 use crate::control::{Progress, TransferControl};
 use crate::limiter::Limits;
-use crate::naming::{self, NamingMode};
+use crate::naming;
 use bytes::{Buf, Bytes};
 use futures::StreamExt;
 use reborn_core::{ResumableSha256, Sha256State};
@@ -50,7 +50,6 @@ pub struct EngineConfig {
     pub poster: String,
     /// Right-hand side of generated Message-IDs.
     pub message_id_domain: String,
-    pub naming: NamingMode,
     pub max_post_attempts: u32,
     pub max_source_reopens: u32,
     pub line_len: usize,
@@ -67,7 +66,6 @@ impl Default for EngineConfig {
             newsgroups: vec![],
             poster: "reborn <poster@reborn.invalid>".into(),
             message_id_domain: "reborn.invalid".into(),
-            naming: NamingMode::Original,
             max_post_attempts: 6,
             max_source_reopens: 5,
             line_len: reborn_yenc::DEFAULT_LINE_LEN,
@@ -296,7 +294,7 @@ impl Engine {
             status: FileStatus::InProgress,
             resets: 0,
         };
-        // Random mode: one random id per job, persisted through the first
+        // One random id per job, persisted through the first
         // file record of the job (reused on retries and resumes).
         let mut candidate = candidate;
         let job_random_id = {
@@ -311,7 +309,6 @@ impl Engine {
                 .unwrap_or_else(reborn_core::ids::random_name_id)
         };
         candidate.publish_name = naming::choose_publish_name(
-            self.cfg.naming,
             &input.original_name,
             &job_random_id,
             input.file_index,

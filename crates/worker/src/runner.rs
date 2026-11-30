@@ -203,7 +203,6 @@ impl WorkerContext {
             newsgroups: p.newsgroups.clone(),
             poster: p.poster.clone(),
             message_id_domain: p.message_id_domain.clone(),
-            naming: self.config.naming,
             ..Default::default()
         };
         Ok(Engine::new(
@@ -316,8 +315,7 @@ impl WorkerContext {
                         source: src,
                     });
                 }
-                let title = resolved.files.first().map(|f| f.name.clone());
-                match transfer_job(&engine, &job_id, title.as_deref(), inputs, control, &progress).await {
+                match transfer_job(&engine, &job_id, inputs, control, &progress).await {
                     Ok(o) => return Ok(o),
                     Err(e) if e.is_account_problem() => return Err(WorkerError::AccountProblem(e.to_string())),
                     Err(TransferError::SourceChanged(why)) if !reset_done && !control.is_cancelled() => {
@@ -474,19 +472,7 @@ impl WorkerContext {
     fn export(&self, job_id: String, outcome: JobOutcome) -> Result<JobResult, WorkerError> {
         let dir = self.output_dir();
         std::fs::create_dir_all(&dir)?;
-        let base = match self.config.naming {
-            NamingMode::Original => {
-                let n = reborn_transfer::naming::sanitize_file_name(
-                    &outcome.manifest.files[0].original_name,
-                );
-                if n.is_empty() {
-                    job_id.clone()
-                } else {
-                    format!("{n}-{}", &job_id[..8])
-                }
-            }
-            NamingMode::Random => job_id.clone(),
-        };
+        let base = job_id.clone();
         let nzb_path = dir.join(format!("{base}.nzb"));
         let manifest_path = dir.join(format!("{base}.manifest.json"));
         let xml = outcome

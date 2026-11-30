@@ -111,6 +111,11 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   login de administración OK (contraseña correcta 200, incorrecta 401).
   Aún sin workers reales conectados.
 
+- **Nombres siempre aleatorios** (D29): eliminada la opción de publicar con el
+  nombre original en la app, la CLI y la configuración. Pruebas: el motor por
+  defecto no deja el nombre en cabeceras ni NZB; una configuración antigua con
+  `"naming": "original"` carga y se ignora.
+
 ## Pendiente (sin bloqueo)
 
 - Verificación completa de coincidencias descargando en streaming desde la UI

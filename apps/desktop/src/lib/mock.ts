@@ -8,7 +8,7 @@ export function installMocks() {
   mockWindows("main");
   let setup = new URLSearchParams(location.search).has("setup");
   const cfg = {
-    version: 1, language: "es", usenet_profiles: [], active_usenet_profile: null, naming: "original",
+    version: 1, language: "es", usenet_profiles: [], active_usenet_profile: null,
     limits: { download: 0, upload: 5_000_000, buffer_budget: 67108864, max_concurrent_jobs: 1 },
     schedule: { break_after_job_minutes: 5, break_after_bytes: null, break_after_active_minutes: null, break_minutes: null, max_active_minutes_per_day: null, daily_download_limit: 200e9, daily_upload_limit: null, allowed_windows: [{ start: "01:00:00", end: "08:00:00" }], allowed_days: [], timezone: "Europe/Madrid" },
     coordinator: { enabled: false, url: null, worker_id: null, consent_at: null }, output_dir: null,
