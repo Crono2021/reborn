@@ -62,6 +62,10 @@ pub enum Problem {
     Priority,
     Quality,
     Audio,
+    /// The line has the columns of a film but series was chosen.
+    LooksLikeMovie,
+    /// The line has the columns of a series episode but films was chosen.
+    LooksLikeSeries,
 }
 
 impl Problem {
@@ -75,6 +79,8 @@ impl Problem {
             Problem::Priority => "priority",
             Problem::Quality => "quality",
             Problem::Audio => "audio",
+            Problem::LooksLikeMovie => "looks_like_movie",
+            Problem::LooksLikeSeries => "looks_like_series",
         }
     }
 }
@@ -122,8 +128,16 @@ impl MediaMeta {
     }
 }
 
+/// Typographic quotes that editors put instead of `"` (“ ” „ « »).
+const QUOTE_LIKE: &[char] = &['\u{201c}', '\u{201d}', '\u{201e}', '\u{ab}', '\u{bb}'];
+
 /// Splits a CSV line honouring double quotes (`""` is a literal quote).
+/// Typographic quotes count as `"`.
 fn csv_fields(line: &str) -> Vec<String> {
+    let line: String = line
+        .chars()
+        .map(|c| if QUOTE_LIKE.contains(&c) { '"' } else { c })
+        .collect();
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -154,6 +168,14 @@ pub fn parse_line(line: &str, kind: Kind) -> Result<(String, i64, MediaMeta), Pr
     let (tmdb, season, episode, rest) = match kind {
         Kind::Movie if f.len() == 5 => (&f[0], None, None, &f[1..]),
         Kind::Series if f.len() == 7 => (&f[0], Some(&f[1]), Some(&f[2]), &f[3..]),
+        Kind::Movie
+            if f.len() == 7 && f[1].parse::<i64>().is_ok() && f[2].parse::<i64>().is_ok() =>
+        {
+            return Err(Problem::LooksLikeSeries);
+        }
+        Kind::Series if f.len() == 5 && f[2].parse::<i64>().is_ok() => {
+            return Err(Problem::LooksLikeMovie);
+        }
         _ => return Err(Problem::Columns),
     };
     let tmdb_id = int(tmdb, Problem::Tmdb)?;
@@ -218,10 +240,32 @@ mod tests {
         let (_, _, m) = parse_line("1399,1,3,https://x/got,0,720p,spa", Kind::Series).unwrap();
         assert_eq!((m.season, m.episode), (Some(1), Some(3)));
         let bad = |l: &str| parse_line(l, Kind::Series).unwrap_err();
-        assert_eq!(bad("1399,https://x/got,0,720p,spa"), Problem::Columns);
+        assert_eq!(bad("1399,https://x/got,0,720p"), Problem::Columns);
         assert_eq!(bad("1399,,3,https://x/got,0,720p,spa"), Problem::Season);
         assert_eq!(bad("1399,1,x,https://x/got,0,720p,spa"), Problem::Episode);
         assert_eq!(bad("1399,-1,3,https://x/got,0,720p,spa"), Problem::Season);
+        // a film line while "series" is chosen, and the other way round
+        assert_eq!(bad("78,https://x/a,0,1080p,spa"), Problem::LooksLikeMovie);
+        let line = r#"95396,1,1,https://1fichier.com/?mqqkqsm134ewmpyqsrzr,0,1080p,"eng,esp""#;
+        assert_eq!(
+            parse_line(line, Kind::Movie).unwrap_err(),
+            Problem::LooksLikeSeries
+        );
+        assert_eq!(parse_line(line, Kind::Series).unwrap().2.audio, "eng,esp");
+        // quotes typed by an editor (“ ”) work like "
+        let smart = "95396,1,1,https://x/e1,0,1080p,\u{201c}eng, esp\u{201d}";
+        assert_eq!(parse_line(smart, Kind::Series).unwrap().2.audio, "eng, esp");
+        // spaces need no quotes; only commas do
+        assert_eq!(
+            parse_line(
+                "95396,1,2,https://x/e2,0,1080p WEB-DL,eng esp",
+                Kind::Series
+            )
+            .unwrap()
+            .2
+            .audio,
+            "eng esp"
+        );
     }
 
     #[test]

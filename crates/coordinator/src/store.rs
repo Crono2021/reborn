@@ -138,6 +138,12 @@ ALTER TABLE catalog_files ADD COLUMN audio TEXT;
 CREATE INDEX jobs_kind ON jobs(kind, tmdb_id, season, episode);
 CREATE INDEX catalog_kind ON catalog_files(kind, tmdb_id, season, episode);
 "#,
+    // Paging the jobs list (newest first) without sorting the whole table.
+    r#"
+CREATE INDEX jobs_created ON jobs(created_at);
+CREATE INDEX jobs_kind_created ON jobs(kind, created_at);
+CREATE INDEX jobs_state_created ON jobs(state, created_at);
+"#,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -892,8 +898,9 @@ impl Store {
     }
 
     /// Applies one action to the selected jobs (explicit ids, or every job
-    /// matching a filter) in a single transaction. Jobs the action does not
-    /// apply to (e.g. deleting one in progress) are skipped and counted.
+    /// matching a filter) in a single transaction, with set-based SQL so even
+    /// hundreds of thousands of jobs take little time. Jobs the action does
+    /// not apply to (e.g. deleting one in progress) are skipped and counted.
     pub fn bulk_jobs(
         &self,
         selection: &JobSelection,
@@ -902,30 +909,79 @@ impl Store {
     ) -> Result<BulkReport, StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
-        let ids: Vec<String> = match selection {
-            JobSelection::Ids(ids) => ids.iter().take(MAX_BULK).cloned().collect(),
-            JobSelection::Filter(f) => {
-                let mut st = tx.prepare(&format!("SELECT id FROM jobs WHERE {JOB_FILTER}"))?;
-                st.query_map(f.params(), |r| r.get(0))?
-                    .collect::<Result<_, _>>()?
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS bulk_ids (id TEXT PRIMARY KEY); DELETE FROM bulk_ids;",
+        )?;
+        let selected = match selection {
+            JobSelection::Ids(ids) => {
+                let mut ins = tx.prepare("INSERT OR IGNORE INTO bulk_ids (id) VALUES (?1)")?;
+                for id in ids.iter().take(MAX_BULK) {
+                    ins.execute([id])?;
+                }
+                ids.len().min(MAX_BULK)
             }
+            JobSelection::Filter(f) => tx.execute(
+                &format!("INSERT INTO bulk_ids (id) SELECT id FROM jobs WHERE {JOB_FILTER}"),
+                f.params(),
+            )?,
         };
-        let mut rep = BulkReport::default();
-        for id in &ids {
-            let r = match action {
-                BulkAction::Delete => Self::delete_tx(&tx, id, now),
-                BulkAction::Cancel => Self::cancel_tx(&tx, id, now),
-                BulkAction::Retry => Self::retry_tx(&tx, id, now),
-                BulkAction::Priority(p) => Self::priority_tx(&tx, id, p, now),
-            };
-            match r {
-                Ok(()) => rep.done += 1,
-                Err(StoreError::NotFound | StoreError::Invalid(_)) => rep.skipped += 1,
-                Err(e) => return Err(e),
+        const IN_BULK: &str = "id IN (SELECT id FROM bulk_ids)";
+        let done = match action {
+            BulkAction::Delete => {
+                // never a job a worker holds
+                tx.execute(
+                    "DELETE FROM bulk_ids WHERE id IN (SELECT id FROM jobs WHERE state IN ('assigned','running'))
+                        OR id IN (SELECT job_id FROM assignments WHERE state = 'active')",
+                    [],
+                )?;
+                tx.execute("DELETE FROM assignments WHERE job_id IN (SELECT id FROM bulk_ids)", [])?;
+                tx.execute(
+                    "UPDATE catalog_files SET job_id = NULL WHERE job_id IN (SELECT id FROM bulk_ids)",
+                    [],
+                )?;
+                tx.execute("UPDATE nzbs SET job_id = NULL WHERE job_id IN (SELECT id FROM bulk_ids)", [])?;
+                tx.execute(&format!("DELETE FROM jobs WHERE {IN_BULK}"), [])?
             }
-        }
+            BulkAction::Cancel => {
+                let open = "state NOT IN ('completed','reused','cancelled')";
+                tx.execute(
+                    &format!(
+                        "UPDATE assignments SET state = 'cancelled', ended_at = ?1 WHERE state = 'active'
+                         AND job_id IN (SELECT id FROM jobs WHERE {IN_BULK} AND {open})"
+                    ),
+                    [now],
+                )?;
+                tx.execute(
+                    &format!("UPDATE jobs SET state = 'cancelled', updated_at = ?1 WHERE {IN_BULK} AND {open}"),
+                    [now],
+                )?
+            }
+            BulkAction::Retry => tx.execute(
+                &format!(
+                    "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL, updated_at = ?1
+                     WHERE {IN_BULK} AND state IN ('failed','cancelled')"
+                ),
+                [now],
+            )?,
+            BulkAction::Priority(p) => tx.execute(
+                &format!("UPDATE jobs SET priority = ?1, updated_at = ?2 WHERE {IN_BULK}"),
+                params![p.clamp(-1000, 1000), now],
+            )?,
+        };
+        tx.execute("DELETE FROM bulk_ids", [])?;
+        Self::event(
+            &tx,
+            now,
+            None,
+            None,
+            "bulk",
+            Some(&format!("{action:?}: {done} of {selected}")),
+        );
         tx.commit()?;
-        Ok(rep)
+        Ok(BulkReport {
+            done,
+            skipped: selected.saturating_sub(done),
+        })
     }
 
     // ───────────── workers ─────────────
@@ -1083,6 +1139,45 @@ impl Store {
     // ───────────── assignments (pull + leases) ─────────────
 
     /// Atomically assigns the highest-priority runnable job to `worker_id`.
+    /// Next job to hand out: new content first, repeated content only when no
+    /// new content is waiting; then priority and age. One query per state so
+    /// SQLite walks the `jobs_queue` index in order and stops at the first
+    /// match instead of sorting every pending job.
+    fn next_job(tx: &Connection) -> Result<Option<(String, String, i64)>, StoreError> {
+        for only_new in [true, false] {
+            let mut best: Option<(i64, i64, String, String, i64)> = None;
+            for state in ["pending", "retrying"] {
+                let sql = format!(
+                    "SELECT priority, created_at, id, link, attempts FROM jobs
+                     WHERE state = ?1 AND attempts < max_attempts
+                       AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.job_id = jobs.id AND a.state = 'active')
+                       {}
+                     ORDER BY priority DESC, created_at ASC LIMIT 1",
+                    if only_new {
+                        format!("AND NOT {REPEATED}")
+                    } else {
+                        String::new()
+                    }
+                );
+                let row: Option<(i64, i64, String, String, i64)> = tx
+                    .query_row(&sql, [state], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })
+                    .optional()?;
+                // higher priority, then older
+                if let Some(r) = row
+                    && best.as_ref().is_none_or(|b| (-r.0, r.1) < (-b.0, b.1))
+                {
+                    best = Some(r);
+                }
+            }
+            if let Some((_, _, id, link, attempts)) = best {
+                return Ok(Some((id, link, attempts)));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn claim(
         &self,
         worker_id: &str,
@@ -1110,19 +1205,7 @@ impl Store {
         if busy > 0 {
             return Ok(None);
         }
-        // New content first, repeated content after; then priority and age.
-        let job: Option<(String, String, i64)> = tx
-            .query_row(
-                &format!(
-                    "SELECT id, link, attempts FROM jobs
-                     WHERE state IN ('pending','retrying') AND attempts < max_attempts
-                       AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.job_id = jobs.id AND a.state = 'active')
-                     ORDER BY {REPEATED} ASC, priority DESC, created_at ASC LIMIT 1"
-                ),
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
+        let job = Self::next_job(&tx)?;
         let Some((job_id, link, attempts)) = job else {
             return Ok(None);
         };

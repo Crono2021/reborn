@@ -84,7 +84,13 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 - Prioridad por contenido (TMDB; en series + temporada y episodio): lo nuevo
   se reparte antes que lo repetido (ya en el catálogo o subiéndose/subido por
   otro trabajo); los repetidos se importan igual, se marcan «Repetido» y se
-  suben al final. **Simulado** (pruebas y panel en local); sin desplegar.
+  suben al final. **Simulado** (pruebas y panel en local).
+- Importación de archivos de cualquier tamaño: el panel los envía por partes
+  de ~2 MB con progreso; se aceptan comillas tipográficas y se avisa si la
+  línea es del otro tipo. Índices para paginar y reparto por estado: con
+  ~600 000 trabajos en local, importar 36 MB ≈ 13 s, cada página 20–100 ms,
+  elegir el siguiente trabajo < 1 ms y eliminar todos ≈ 4 s. **Simulado**
+  (medido en local, compilación release); sin desplegar.
   **Simulado** (pruebas de API); sin probar en el despliegue real.
 - Revisión de seguridad independiente: 0 críticos/altos; 6 defectos medios/bajos corregidos con pruebas (ver docs/security.md).
 

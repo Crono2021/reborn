@@ -1,7 +1,7 @@
-import { Badge, Button, Card, CardTitle, Input, Label, Progress, Textarea } from "@reborn/ui";
+import { Badge, Button, Card, CardTitle, Input, Label, Progress, Textarea, formatBytes } from "@reborn/ui";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { api, type BulkAction, type ImportReport, type Job, type JobFilter, type Kind } from "../lib/api";
+import { api, importInChunks, type BulkAction, type ImportReport, type Job, type JobFilter, type Kind } from "../lib/api";
 import { ago, stateTone } from "../lib/format";
 import { IMPORT_FORMAT, KindTabs, MetaCell, type KindTab } from "../components/Media";
 
@@ -17,6 +17,14 @@ export default function Jobs() {
   const [importKind, setImportKind] = useState<Kind>("movie");
   const [tab, setTab] = useState<KindTab>("movie");
   const [report, setReport] = useState<ImportReport | null>(null);
+  // A chosen file is imported straight from disk (any size), not via the text box.
+  const [file, setFile] = useState<File | null>(null);
+  const [fileKey, setFileKey] = useState(0);
+  const [progress, setProgress] = useState<[number, number] | null>(null);
+  const clearFile = () => {
+    setFile(null);
+    setFileKey((k) => k + 1);
+  };
   const [error, setError] = useState<string | null>(null);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(0);
@@ -110,32 +118,53 @@ export default function Jobs() {
           {"\n"}
           {fmt.example}
         </pre>
-        <Textarea value={text} onChange={(e) => setText(e.target.value)} placeholder={fmt.example} />
+        <Textarea value={text} onChange={(e) => setText(e.target.value)} placeholder={fmt.example} disabled={!!file || !!progress} />
         <div className="mt-3 flex flex-wrap items-end gap-3">
           <div>
             <Label>{t("jobs.file")}</Label>
             <input
+              key={fileKey}
               type="file"
               accept=".txt,.csv,text/plain,text/csv"
               className="text-sm"
-              onChange={async (e) => {
-                const f = e.target.files?.[0];
-                if (f && f.size < 16 * 1024 * 1024) setText(await f.text());
+              disabled={!!progress}
+              onChange={(e) => {
+                setReport(null);
+                setFile(e.target.files?.[0] ?? null);
               }}
             />
+            {file && (
+              <span className="ml-2 text-sm text-slate-500">
+                {formatBytes(file.size)}{" "}
+                <button type="button" className="underline" onClick={clearFile} disabled={!!progress}>
+                  {t("jobs.removeFile")}
+                </button>
+              </span>
+            )}
           </div>
           <Button
-            disabled={!text.trim()}
+            disabled={(!file && !text.trim()) || !!progress}
             onClick={() =>
               act(async () => {
-                const r = await api.importLinks(text, importKind);
-                setReport(r);
-                if (r.invalid === 0) setText("");
+                try {
+                  const source = file ? await file.text() : text;
+                  const r = await importInChunks(source, importKind, (d, n) => setProgress([d, n]));
+                  setReport(r);
+                  if (r.invalid === 0) {
+                    setText("");
+                    clearFile();
+                  }
+                } finally {
+                  setProgress(null);
+                }
               })
             }
           >
             {t("jobs.add")}
           </Button>
+          {progress && progress[1] > 1 && (
+            <span className="text-sm text-slate-500">{t("jobs.importing", { done: progress[0], total: progress[1] })}</span>
+          )}
         </div>
         {report && (
           <div className="mt-2 text-sm">

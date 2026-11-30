@@ -202,3 +202,48 @@ export interface SearchResult {
   errors: string[];
   indexers_configured: number;
 }
+
+/** Characters per import request (the server accepts up to 16 MB per request). */
+const IMPORT_CHUNK_CHARS = 2_000_000;
+const MAX_REJECTED_SHOWN = 200;
+
+/**
+ * Imports a text of any size in consecutive requests of whole lines. The
+ * report adds up every part, and rejected line numbers refer to the whole
+ * text.
+ */
+export async function importInChunks(
+  text: string,
+  kind: Kind,
+  onProgress: (done: number, total: number) => void,
+): Promise<ImportReport> {
+  const lines = text.split(/\r?\n/);
+  const chunks: { start: number; text: string }[] = [];
+  let start = 0;
+  let buf: string[] = [];
+  let size = 0;
+  lines.forEach((l, i) => {
+    if (size + l.length + 1 > IMPORT_CHUNK_CHARS && buf.length > 0) {
+      chunks.push({ start, text: buf.join("\n") });
+      start = i;
+      buf = [];
+      size = 0;
+    }
+    buf.push(l);
+    size += l.length + 1;
+  });
+  if (buf.length > 0) chunks.push({ start, text: buf.join("\n") });
+  const total: ImportReport = { added: 0, duplicates: 0, invalid: 0, existing: 0, rejected: [] };
+  for (const [n, c] of chunks.entries()) {
+    onProgress(n + 1, chunks.length);
+    const r = await api.importLinks(c.text, kind);
+    total.added += r.added;
+    total.duplicates += r.duplicates;
+    total.invalid += r.invalid;
+    total.existing += r.existing;
+    for (const x of r.rejected ?? []) {
+      if (total.rejected!.length < MAX_REJECTED_SHOWN) total.rejected!.push({ line: c.start + x.line, problem: x.problem });
+    }
+  }
+  return total;
+}
