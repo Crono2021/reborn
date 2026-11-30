@@ -52,6 +52,7 @@ fn import_normalizes_and_deduplicates() {
             added: 3,
             duplicates: 2,
             invalid: 1,
+            existing: 0,
             rejected: vec![Rejected {
                 line: 6,
                 problem: reborn_coordinator::media::Problem::Link
@@ -524,4 +525,132 @@ fn typed_import_completion_and_edits() {
         s.set_job_meta("nope", edit, T0),
         Err(StoreError::NotFound)
     ));
+}
+
+#[test]
+fn pagination_and_bulk_actions() {
+    use reborn_coordinator::media::Kind;
+    let s = Store::open_in_memory(settings()).unwrap();
+    let films: String = (1..=25)
+        .map(|i| format!("{i},https://hoster.example/f{i},0,1080p,spa\n"))
+        .collect();
+    assert_eq!(s.import_typed(&films, Kind::Movie, T0).unwrap().added, 25);
+    s.import_typed(
+        "99,1,1,https://hoster.example/s1,0,720p,spa",
+        Kind::Series,
+        T0,
+    )
+    .unwrap();
+    let movies = JobFilter {
+        kind: Some(Kind::Movie),
+        ..Default::default()
+    };
+    let (page, total) = s.jobs_page(&movies, 10, 20).unwrap();
+    assert_eq!((page.len(), total), (5, 25));
+    let (all, total) = s.jobs_page(&JobFilter::default(), 1000, 0).unwrap();
+    assert_eq!((all.len(), total), (26, 26));
+
+    // one film in progress: "delete all films" skips it
+    let (w, _) = worker(&s, "w");
+    let running = s.claim(&w, T0 + 1).unwrap().unwrap().assignment.job_id;
+    let r = s
+        .bulk_jobs(
+            &JobSelection::Filter(movies.clone()),
+            BulkAction::Delete,
+            T0 + 2,
+        )
+        .unwrap();
+    assert_eq!(
+        r,
+        BulkReport {
+            done: 24,
+            skipped: 1
+        }
+    );
+    assert_eq!(s.jobs_page(&movies, 10, 0).unwrap().1, 1);
+    assert_eq!(s.job(&running).unwrap().state, "assigned");
+
+    // by ids: cancel then retry, priority
+    let series = s
+        .jobs_page(
+            &JobFilter {
+                kind: Some(Kind::Series),
+                ..Default::default()
+            },
+            10,
+            0,
+        )
+        .unwrap()
+        .0;
+    let ids = JobSelection::Ids(vec![series[0].id.clone(), "nope".into()]);
+    assert_eq!(
+        s.bulk_jobs(&ids, BulkAction::Cancel, T0 + 3).unwrap(),
+        BulkReport {
+            done: 1,
+            skipped: 1
+        }
+    );
+    s.bulk_jobs(&ids, BulkAction::Retry, T0 + 4).unwrap();
+    s.bulk_jobs(&ids, BulkAction::Priority(7), T0 + 5).unwrap();
+    let j = s.job(&series[0].id).unwrap();
+    assert_eq!((j.state.as_str(), j.priority), ("pending", 7));
+}
+
+#[test]
+fn new_content_goes_before_repeated_content() {
+    use reborn_coordinator::media::Kind;
+    let s = Store::open_in_memory(settings()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // two links of the same film (the 2160p one with more priority) and an episode
+    s.import_typed(
+        "78,https://hoster.example/br-1080,0,1080p,spa\n78,https://hoster.example/br-2160,5,2160p,spa",
+        Kind::Movie,
+        T0,
+    )
+    .unwrap();
+    s.import_typed(
+        "1399,1,3,https://hoster.example/got,0,720p,spa",
+        Kind::Series,
+        T0,
+    )
+    .unwrap();
+    let (w1, _) = worker(&s, "w1");
+    let (w2, _) = worker(&s, "w2");
+    let (w3, _) = worker(&s, "w3");
+    let link = |id: &str| s.job(id).unwrap().link;
+    let a = s.claim(&w1, T0).unwrap().unwrap().assignment;
+    assert_eq!(
+        link(&a.job_id),
+        "https://hoster.example/br-2160",
+        "priority"
+    );
+    let by_link = |l: &str| s.list_jobs(None, Some(l), 10, 0).unwrap().pop().unwrap();
+    assert!(by_link("br-1080").repeated, "same film is being uploaded");
+    assert!(!by_link("got").repeated);
+    // the episode is new content: it goes before the repeated film
+    let b = s.claim(&w2, T0 + 1).unwrap().unwrap().assignment;
+    assert_eq!(link(&b.job_id), "https://hoster.example/got");
+    // with nothing new left, the repeated one is uploaded too
+    let c = s.claim(&w3, T0 + 2).unwrap().unwrap().assignment;
+    assert_eq!(link(&c.job_id), "https://hoster.example/br-1080");
+    s.complete(&w1, &complete_req(&a, &"ab".repeat(32)), dir.path(), T0 + 3)
+        .unwrap();
+    // importing it again: added and counted as repeated; a new film imported
+    // later still goes first
+    let r = s
+        .import_typed(
+            "78,https://hoster.example/br-720,9,720p,spa\n550,https://hoster.example/fight,0,1080p,spa",
+            Kind::Movie,
+            T0 + 4,
+        )
+        .unwrap();
+    assert_eq!((r.added, r.existing), (2, 1));
+    let d = s.claim(&w1, T0 + 5).unwrap().unwrap().assignment;
+    assert_eq!(link(&d.job_id), "https://hoster.example/fight");
+    assert!(by_link("br-720").repeated);
+    assert_eq!(
+        by_link("br-720").state,
+        "pending",
+        "not skipped, just later"
+    );
 }

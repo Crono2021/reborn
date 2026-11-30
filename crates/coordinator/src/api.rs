@@ -594,19 +594,69 @@ async fn list_jobs(
     State(st): State<Shared>,
     Query(q): Query<JobsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let jobs = st
+    let f = crate::store::JobFilter {
+        state: q.state.filter(|v| !v.is_empty()),
+        search: q.search.filter(|v| !v.is_empty()),
+        kind: q.kind,
+    };
+    let (jobs, total) = st
         .store
-        .run(move |s| {
-            s.list_jobs_in(
-                q.state.as_deref(),
-                q.search.as_deref(),
-                q.kind,
-                q.limit.unwrap_or(100),
-                q.offset.unwrap_or(0),
-            )
-        })
+        .run(move |s| s.jobs_page(&f, q.limit.unwrap_or(100), q.offset.unwrap_or(0)))
         .await?;
-    Ok(Json(serde_json::json!({ "jobs": jobs })))
+    Ok(Json(serde_json::json!({ "jobs": jobs, "total": total })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum BulkActionBody {
+    Delete,
+    Cancel,
+    Retry,
+    Priority,
+}
+
+/// Either `ids`, or `all: true` with the list filter (`state`, `search`, `kind`).
+#[derive(Deserialize)]
+struct BulkBody {
+    action: BulkActionBody,
+    #[serde(default)]
+    ids: Vec<String>,
+    #[serde(default)]
+    all: bool,
+    state: Option<String>,
+    search: Option<String>,
+    kind: Option<crate::media::Kind>,
+    priority: Option<i64>,
+}
+
+async fn bulk_jobs(
+    State(st): State<Shared>,
+    Json(b): Json<BulkBody>,
+) -> ApiResult<Json<crate::store::BulkReport>> {
+    use crate::store::{BulkAction, JobFilter, JobSelection};
+    let action = match b.action {
+        BulkActionBody::Delete => BulkAction::Delete,
+        BulkActionBody::Cancel => BulkAction::Cancel,
+        BulkActionBody::Retry => BulkAction::Retry,
+        BulkActionBody::Priority => {
+            BulkAction::Priority(b.priority.ok_or_else(|| bad("priority required"))?)
+        }
+    };
+    let selection = match (b.all, b.ids.is_empty()) {
+        (true, true) => JobSelection::Filter(JobFilter {
+            state: b.state.filter(|v| !v.is_empty()),
+            search: b.search.filter(|v| !v.is_empty()),
+            kind: b.kind,
+        }),
+        (false, false) => JobSelection::Ids(b.ids),
+        _ => return Err(bad("give either ids or all")),
+    };
+    let n = now();
+    Ok(Json(
+        st.store
+            .run(move |s| s.bulk_jobs(&selection, action, n))
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1054,6 +1104,7 @@ pub fn router(state: Shared) -> Router {
             "/jobs/import",
             post(import_links).layer(DefaultBodyLimit::max(17 * 1024 * 1024)),
         )
+        .route("/jobs/bulk", post(bulk_jobs))
         .route("/jobs/{id}", delete(delete_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/jobs/{id}/meta", post(set_job_meta))

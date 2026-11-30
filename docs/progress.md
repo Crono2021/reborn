@@ -77,7 +77,14 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   los campos son obligatorios y las líneas incompletas se rechazan indicando
   línea y motivo. El catálogo hereda esos datos; se pueden editar (validados)
   en Trabajos y Catálogo, con pestañas Películas / Series. **Simulado**
-  (pruebas de store/API y panel revisado en local); sin desplegar.
+  (pruebas de store/API y panel revisado en local).
+- Trabajos: paginación con total y tamaño de página; acciones masivas
+  (eliminar, cancelar, reintentar, prioridad) sobre los seleccionados o sobre
+  todos los que coinciden con el filtro (los que no aplican se saltan).
+- Prioridad por contenido (TMDB; en series + temporada y episodio): lo nuevo
+  se reparte antes que lo repetido (ya en el catálogo o subiéndose/subido por
+  otro trabajo); los repetidos se importan igual, se marcan «Repetido» y se
+  suben al final. **Simulado** (pruebas y panel en local); sin desplegar.
   **Simulado** (pruebas de API); sin probar en el despliegue real.
 - Revisión de seguridad independiente: 0 críticos/altos; 6 defectos medios/bajos corregidos con pruebas (ver docs/security.md).
 

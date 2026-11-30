@@ -42,13 +42,20 @@ export const api = {
     csrf = null;
   },
   stats: () => req<Stats>("GET", "/stats"),
-  jobs: (state?: string, search?: string, kind?: Kind) => {
-    const q = new URLSearchParams();
-    if (state) q.set("state", state);
-    if (kind) q.set("kind", kind);
-    if (search) q.set("search", search);
-    return req<{ jobs: Job[] }>("GET", `/jobs?${q}`);
+  jobs: (f: JobFilter = {}, limit = 100, offset = 0) => {
+    const q = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (f.state) q.set("state", f.state);
+    if (f.kind) q.set("kind", f.kind);
+    if (f.search) q.set("search", f.search);
+    return req<{ jobs: Job[]; total: number }>("GET", `/jobs?${q}`);
   },
+  /** On the given ids, or on every job matching the filter. */
+  bulk: (action: BulkAction, target: { ids: string[] } | { all: true; filter: JobFilter }, priority?: number) =>
+    req<{ done: number; skipped: number }>(
+      "POST",
+      "/jobs/bulk",
+      "ids" in target ? { action, ids: target.ids, priority } : { action, all: true, ...target.filter, priority },
+    ),
   importLinks: (text: string, kind: Kind) => req<ImportReport>("POST", "/jobs/import", { text, kind }),
   setJobMeta: (id: string, meta: MediaMeta) => req("POST", `/jobs/${encodeURIComponent(id)}/meta`, meta),
   setCatalogMeta: (id: number, meta: MediaMeta) => req("POST", `/catalog/${id}/meta`, meta),
@@ -128,6 +135,8 @@ export interface Job {
   episode: number | null;
   quality: string | null;
   audio: string | null;
+  /** Content already uploaded or being uploaded: waits until new content is done. */
+  repeated: boolean;
 }
 export interface Worker {
   id: string;
@@ -163,6 +172,12 @@ export interface CatalogRow {
   audio: string | null;
 }
 export type Kind = "movie" | "series";
+export type BulkAction = "delete" | "cancel" | "retry" | "priority";
+export interface JobFilter {
+  state?: string;
+  search?: string;
+  kind?: Kind;
+}
 /** What a link is. Every field is required (season/episode only for series). */
 export interface MediaMeta {
   kind: Kind;
@@ -178,6 +193,7 @@ export interface ImportReport {
   added: number;
   duplicates: number;
   invalid: number;
+  existing: number;
   rejected?: { line: number; problem: string }[];
 }
 export interface SearchResult {

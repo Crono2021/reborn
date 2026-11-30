@@ -378,3 +378,66 @@ async fn unauthenticated_uploads_are_rejected_before_reading_the_body() {
         Err(e) => assert!(e.is_request(), "unexpected error: {e}"),
     }
 }
+
+#[tokio::test]
+async fn paginated_list_and_bulk_actions() {
+    let s = start().await;
+    let c = client();
+    let (session, csrf) = login(&c, &s.base).await;
+    let post = |p: &str| {
+        c.post(format!("{}/api/v1/admin{p}", s.base))
+            .header("cookie", &session)
+            .header("x-csrf-token", &csrf)
+    };
+    let text: String = (1..=30)
+        .map(|i| format!("{i},https://hoster.example/m{i},0,1080p,spa\n"))
+        .collect();
+    let r: Value = post("/jobs/import")
+        .json(&json!({"kind": "movie", "text": text}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["added"], 30);
+    let page: Value = c
+        .get(format!(
+            "{}/api/v1/admin/jobs?kind=movie&limit=10&offset=25",
+            s.base
+        ))
+        .header("cookie", &session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["total"], 30);
+    assert_eq!(page["jobs"].as_array().unwrap().len(), 5);
+    // neither ids nor all → rejected
+    let r = post("/jobs/bulk")
+        .json(&json!({"action": "delete"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let r: Value = post("/jobs/bulk")
+        .json(&json!({"action": "delete", "all": true, "kind": "movie", "search": "m1"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["done"], 11, "m1, m10…m19");
+    let r: Value = post("/jobs/bulk")
+        .json(&json!({"action": "delete", "all": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["done"], 19);
+}

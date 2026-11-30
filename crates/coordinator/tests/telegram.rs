@@ -133,9 +133,11 @@ impl Env {
     }
     /// Registers a worker, queues `links` and returns the worker token.
     async fn worker(&self, links: &str, version: &str) -> String {
+        // a different TMDB id per link: each one is distinct content
         let text: String = links
             .lines()
-            .map(|l| format!("78,{l},0,1080p,spa\n"))
+            .enumerate()
+            .map(|(i, l)| format!("{},{l},0,1080p,spa\n", 1000 + i))
             .collect();
         self.admin_post("/jobs/import")
             .json(&json!({"kind": "movie", "text": text}))

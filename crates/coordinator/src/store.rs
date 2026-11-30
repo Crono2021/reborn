@@ -186,6 +186,9 @@ pub struct ImportReport {
     pub added: usize,
     pub duplicates: usize,
     pub invalid: usize,
+    /// Added lines whose content was already uploaded or being uploaded
+    /// (they go after the new content).
+    pub existing: usize,
     /// Why lines were rejected (first 100), by line number (1-based).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rejected: Vec<Rejected>,
@@ -198,6 +201,58 @@ pub struct Rejected {
 }
 
 const MAX_REJECTED: usize = 100;
+const MAX_BULK: usize = 10_000;
+
+/// Filter of the jobs list (also "every job matching" for bulk actions).
+#[derive(Debug, Clone, Default)]
+pub struct JobFilter {
+    pub state: Option<String>,
+    pub search: Option<String>,
+    pub kind: Option<Kind>,
+}
+
+/// `?1` state, `?2` search, `?3` kind.
+const JOB_FILTER: &str = "(?1 IS NULL OR state = ?1) AND (?2 IS NULL OR link LIKE '%' || ?2 || '%')
+    AND (?3 IS NULL OR kind = ?3)";
+
+impl JobFilter {
+    fn params(&self) -> (Option<&str>, Option<&str>, Option<&'static str>) {
+        (
+            self.state.as_deref(),
+            self.search.as_deref(),
+            self.kind.map(Kind::as_str),
+        )
+    }
+}
+
+pub enum JobSelection {
+    Ids(Vec<String>),
+    Filter(JobFilter),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BulkAction {
+    Delete,
+    Cancel,
+    Retry,
+    Priority(i64),
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct BulkReport {
+    pub done: usize,
+    pub skipped: usize,
+}
+
+/// Whether a job's content is repeated: already in the catalog (from another
+/// job or an import) or being/already uploaded by another job. Same content =
+/// same kind and TMDB id, and for series the same season and episode (quality
+/// and audio do not matter). Repeated jobs are uploaded too, after the new ones.
+const REPEATED: &str = "(jobs.kind IS NOT NULL AND (
+    EXISTS (SELECT 1 FROM catalog_files c WHERE c.job_id IS NOT jobs.id
+        AND c.kind = jobs.kind AND c.tmdb_id = jobs.tmdb_id AND c.season IS jobs.season AND c.episode IS jobs.episode)
+    OR EXISTS (SELECT 1 FROM jobs o WHERE o.id != jobs.id AND o.state IN ('assigned','running','completed','reused')
+        AND o.kind = jobs.kind AND o.tmdb_id = jobs.tmdb_id AND o.season IS jobs.season AND o.episode IS jobs.episode)))";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct JobRow {
@@ -223,6 +278,9 @@ pub struct JobRow {
     pub episode: Option<i64>,
     pub quality: Option<String>,
     pub audio: Option<String>,
+    /// Content already uploaded or being uploaded by another job: this job
+    /// waits until the new content is done.
+    pub repeated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -318,13 +376,18 @@ fn job_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         episode: r.get(19)?,
         quality: r.get(20)?,
         audio: r.get(21)?,
+        repeated: r.get(22)?,
     })
 }
 
-const JOB_COLS: &str =
-    "id, link, normalized_link, source_id, priority, state, attempts, max_attempts, last_error,
-    worker_id, nzb_id, bytes_total, bytes_confirmed, created_at, updated_at, completed_at,
-    kind, tmdb_id, season, episode, quality, audio";
+/// Columns of [`JobRow`], read `FROM jobs` (the table must not be aliased).
+static JOB_COLS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "id, link, normalized_link, source_id, priority, state, attempts, max_attempts, last_error,
+        worker_id, nzb_id, bytes_total, bytes_confirmed, created_at, updated_at, completed_at,
+        kind, tmdb_id, season, episode, quality, audio, {REPEATED}"
+    )
+});
 
 fn invalid_meta(p: Problem) -> StoreError {
     StoreError::Invalid(format!("invalid {}", p.as_str()))
@@ -576,6 +639,21 @@ impl Store {
                 continue;
             };
             let m = meta.as_ref();
+            // Repeated content is added too (it goes after the new content);
+            // the report only says how many.
+            if let Some(m) = m {
+                let uploaded: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM catalog_files
+                        WHERE kind = ?1 AND tmdb_id = ?2 AND season IS ?3 AND episode IS ?4)
+                     OR EXISTS (SELECT 1 FROM jobs WHERE state IN ('assigned','running','completed','reused')
+                        AND kind = ?1 AND tmdb_id = ?2 AND season IS ?3 AND episode IS ?4)",
+                    params![m.kind.as_str(), m.tmdb_id, m.season, m.episode],
+                    |r| r.get(0),
+                )?;
+                if uploaded {
+                    rep.existing += 1;
+                }
+            }
             let inserted = tx.execute(
                 "INSERT INTO jobs (id, link, normalized_link, priority, state, max_attempts, created_at, updated_at,
                     kind, tmdb_id, season, episode, quality, audio)
@@ -609,7 +687,7 @@ impl Store {
     pub fn job(&self, id: &str) -> Result<JobRow, StoreError> {
         let c = self.conn.lock().unwrap();
         c.query_row(
-            &format!("SELECT {JOB_COLS} FROM jobs WHERE id = ?1"),
+            &format!("SELECT {} FROM jobs WHERE id = ?1", *JOB_COLS),
             [id],
             job_from_row,
         )
@@ -636,24 +714,45 @@ impl Store {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<JobRow>, StoreError> {
+        let f = JobFilter {
+            state: state.map(Into::into),
+            search: search.map(Into::into),
+            kind,
+        };
+        Ok(self.jobs_page(&f, limit, offset)?.0)
+    }
+
+    /// One page of the jobs matching `f` (newest first) and how many match.
+    pub fn jobs_page(
+        &self,
+        f: &JobFilter,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<JobRow>, i64), StoreError> {
         let c = self.conn.lock().unwrap();
+        let total: i64 = c.query_row(
+            &format!("SELECT COUNT(*) FROM jobs WHERE {JOB_FILTER}"),
+            f.params(),
+            |r| r.get(0),
+        )?;
         let mut st = c.prepare(&format!(
-            "SELECT {JOB_COLS} FROM jobs WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR link LIKE '%' || ?2 || '%')
-               AND (?5 IS NULL OR kind = ?5)
-             ORDER BY created_at DESC LIMIT ?3 OFFSET ?4"
+            "SELECT {} FROM jobs WHERE {JOB_FILTER}
+             ORDER BY created_at DESC, rowid DESC LIMIT ?4 OFFSET ?5",
+            *JOB_COLS
         ))?;
-        Ok(st
+        let rows = st
             .query_map(
                 params![
-                    state,
-                    search,
+                    f.state.as_deref(),
+                    f.search.as_deref(),
+                    f.kind.map(Kind::as_str),
                     limit.clamp(1, 1000),
-                    offset.max(0),
-                    kind.map(Kind::as_str)
+                    offset.max(0)
                 ],
                 job_from_row,
             )?
-            .collect::<Result<_, _>>()?)
+            .collect::<Result<_, _>>()?;
+        Ok((rows, total))
     }
 
     /// Sets what a job is (validated) and copies it to its catalog entries.
@@ -694,7 +793,11 @@ impl Store {
     }
 
     pub fn set_priority(&self, id: &str, priority: i64, now: i64) -> Result<(), StoreError> {
-        let n = self.conn.lock().unwrap().execute(
+        Self::priority_tx(&self.conn.lock().unwrap(), id, priority, now)
+    }
+
+    fn priority_tx(c: &Connection, id: &str, priority: i64, now: i64) -> Result<(), StoreError> {
+        let n = c.execute(
             "UPDATE jobs SET priority = ?2, updated_at = ?3 WHERE id = ?1",
             params![id, priority.clamp(-1000, 1000), now],
         )?;
@@ -710,8 +813,15 @@ impl Store {
     pub fn cancel_job(&self, id: &str, now: i64) -> Result<(), StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
+        Self::cancel_tx(&tx, id, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn cancel_tx(tx: &Connection, id: &str, now: i64) -> Result<(), StoreError> {
         let n = tx.execute(
-            "UPDATE jobs SET state = 'cancelled', updated_at = ?2 WHERE id = ?1 AND state NOT IN ('completed','reused')",
+            "UPDATE jobs SET state = 'cancelled', updated_at = ?2 WHERE id = ?1
+                AND state NOT IN ('completed','reused','cancelled')",
             params![id, now],
         )?;
         if n == 0 {
@@ -721,8 +831,7 @@ impl Store {
             "UPDATE assignments SET state = 'cancelled', ended_at = ?2 WHERE job_id = ?1 AND state = 'active'",
             params![id, now],
         )?;
-        Self::event(&tx, now, Some(id), None, "cancelled", None);
-        tx.commit()?;
+        Self::event(tx, now, Some(id), None, "cancelled", None);
         Ok(())
     }
 
@@ -732,6 +841,12 @@ impl Store {
     pub fn delete_job(&self, id: &str, now: i64) -> Result<(), StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
+        Self::delete_tx(&tx, id, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn delete_tx(tx: &Connection, id: &str, now: i64) -> Result<(), StoreError> {
         let busy: bool = tx
             .query_row(
                 "SELECT state IN ('assigned','running')
@@ -754,14 +869,17 @@ impl Store {
         )?;
         tx.execute("UPDATE nzbs SET job_id = NULL WHERE job_id = ?1", [id])?;
         tx.execute("DELETE FROM jobs WHERE id = ?1", [id])?;
-        Self::event(&tx, now, Some(id), None, "deleted", None);
-        tx.commit()?;
+        Self::event(tx, now, Some(id), None, "deleted", None);
         Ok(())
     }
 
     /// Puts a failed/cancelled job back in the queue with a fresh attempt budget.
     pub fn retry_job(&self, id: &str, now: i64) -> Result<(), StoreError> {
-        let n = self.conn.lock().unwrap().execute(
+        Self::retry_tx(&self.conn.lock().unwrap(), id, now)
+    }
+
+    fn retry_tx(c: &Connection, id: &str, now: i64) -> Result<(), StoreError> {
+        let n = c.execute(
             "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL, updated_at = ?2
              WHERE id = ?1 AND state IN ('failed','cancelled')",
             params![id, now],
@@ -771,6 +889,43 @@ impl Store {
         } else {
             Ok(())
         }
+    }
+
+    /// Applies one action to the selected jobs (explicit ids, or every job
+    /// matching a filter) in a single transaction. Jobs the action does not
+    /// apply to (e.g. deleting one in progress) are skipped and counted.
+    pub fn bulk_jobs(
+        &self,
+        selection: &JobSelection,
+        action: BulkAction,
+        now: i64,
+    ) -> Result<BulkReport, StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let ids: Vec<String> = match selection {
+            JobSelection::Ids(ids) => ids.iter().take(MAX_BULK).cloned().collect(),
+            JobSelection::Filter(f) => {
+                let mut st = tx.prepare(&format!("SELECT id FROM jobs WHERE {JOB_FILTER}"))?;
+                st.query_map(f.params(), |r| r.get(0))?
+                    .collect::<Result<_, _>>()?
+            }
+        };
+        let mut rep = BulkReport::default();
+        for id in &ids {
+            let r = match action {
+                BulkAction::Delete => Self::delete_tx(&tx, id, now),
+                BulkAction::Cancel => Self::cancel_tx(&tx, id, now),
+                BulkAction::Retry => Self::retry_tx(&tx, id, now),
+                BulkAction::Priority(p) => Self::priority_tx(&tx, id, p, now),
+            };
+            match r {
+                Ok(()) => rep.done += 1,
+                Err(StoreError::NotFound | StoreError::Invalid(_)) => rep.skipped += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        tx.commit()?;
+        Ok(rep)
     }
 
     // ───────────── workers ─────────────
@@ -955,12 +1110,15 @@ impl Store {
         if busy > 0 {
             return Ok(None);
         }
+        // New content first, repeated content after; then priority and age.
         let job: Option<(String, String, i64)> = tx
             .query_row(
-                "SELECT id, link, attempts FROM jobs
-                 WHERE state IN ('pending','retrying') AND attempts < max_attempts
-                   AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.job_id = jobs.id AND a.state = 'active')
-                 ORDER BY priority DESC, created_at ASC LIMIT 1",
+                &format!(
+                    "SELECT id, link, attempts FROM jobs
+                     WHERE state IN ('pending','retrying') AND attempts < max_attempts
+                       AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.job_id = jobs.id AND a.state = 'active')
+                     ORDER BY {REPEATED} ASC, priority DESC, created_at ASC LIMIT 1"
+                ),
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
