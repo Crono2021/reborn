@@ -94,6 +94,10 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   **Simulado** (pruebas de API); sin probar en el despliegue real.
 - Revisión de seguridad independiente: 0 críticos/altos; 6 defectos medios/bajos corregidos con pruebas (ver docs/security.md).
 
+- **NZB comprimidos en el coordinador** (D33): `nzb/{id}.nzb.zst` con zstd -3,
+  ~4,2× más pequeños (estudio en `docs/nzb-compression.md`). La descarga
+  devuelve XML normal y los `{id}.nzb` antiguos siguen funcionando.
+
 ## Bloqueos (requieren al usuario)
 
 1. **Cuenta Usenet con permiso de publicación** + autorización expresa para una

@@ -255,7 +255,15 @@ async fn full_worker_flow_over_http() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers()["content-disposition"],
+        format!("attachment; filename=\"{nzb_id}.nzb\"").as_str()
+    );
     assert_eq!(r.text().await.unwrap(), xml);
+    // Stored compressed on disk; the download above is plain XML.
+    let stored =
+        std::fs::read(s._dir.path().join("nzb").join(format!("{nzb_id}.nzb.zst"))).unwrap();
+    assert!(reborn_coordinator::nzb_storage::is_compressed(&stored));
     // path traversal attempts never reach the filesystem
     let r = c
         .get(format!("{}/api/v1/admin/nzbs/..%2F..%2Fc.db", s.base))

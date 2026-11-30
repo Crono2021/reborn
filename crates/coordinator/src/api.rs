@@ -814,15 +814,18 @@ async fn download_nzb(State(st): State<Shared>, Path(id): Path<String>) -> ApiRe
         return Err(StoreError::NotFound.into());
     }
     let dir = st.cfg.nzb_dir.clone();
+    let name = format!("{id}.nzb");
     let path = st.store.run(move |s| s.nzb_path(&dir, &id)).await?;
-    let bytes = tokio::fs::read(&path)
+    let stored = tokio::fs::read(&path)
         .await
         .map_err(|_| ApiError::from(StoreError::NotFound))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("download.nzb")
-        .to_string();
+    // Stored compressed (zstd); clients always get plain XML.
+    let bytes = tokio::task::spawn_blocking(move || {
+        crate::nzb_storage::decode(&stored, proto::MAX_NZB_BYTES)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string()))?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/x-nzb".to_string()),
@@ -967,11 +970,14 @@ async fn delete_catalog(State(st): State<Shared>, Path(id): Path<i64>) -> ApiRes
     let n = now();
     let removed = st.store.run(move |s| s.delete_catalog(id, n)).await?;
     if let Some(nzb) = removed {
-        let path = st.cfg.nzb_dir.join(format!("{nzb}.nzb"));
-        if let Err(e) = tokio::fs::remove_file(&path).await
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(error = %e, nzb = %nzb, "cannot delete NZB file");
+        // Current compressed file, or a plain one stored by older versions.
+        for name in [crate::nzb_storage::file_name(&nzb), format!("{nzb}.nzb")] {
+            let path = st.cfg.nzb_dir.join(name);
+            if let Err(e) = tokio::fs::remove_file(&path).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(error = %e, nzb = %nzb, "cannot delete NZB file");
+            }
         }
     }
     Ok(StatusCode::NO_CONTENT)
