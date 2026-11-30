@@ -285,6 +285,45 @@ async fn full_worker_flow_over_http() {
         .await
         .unwrap();
     assert!(!wl.contains("token"));
+    // deleting a bad upload from the catalog removes its NZB and frees the job
+    let get = |p: &str| {
+        c.get(format!("{}/api/v1/admin{p}", s.base))
+            .header("cookie", &session)
+    };
+    let cat: Value = get("/catalog").send().await.unwrap().json().await.unwrap();
+    let entry = cat["files"][0]["id"].as_i64().unwrap();
+    let del = |id: i64| {
+        c.delete(format!("{}/api/v1/admin/catalog/{id}", s.base))
+            .header("cookie", &session)
+    };
+    assert_eq!(del(entry).send().await.unwrap().status(), 403, "needs CSRF");
+    let r = del(entry)
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    let r = del(entry)
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let cat: Value = get("/catalog").send().await.unwrap().json().await.unwrap();
+    assert!(cat["files"].as_array().unwrap().is_empty());
+    let r = get(&format!("/nzbs/{nzb_id}")).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    let jobs: Value = get("/jobs").send().await.unwrap().json().await.unwrap();
+    assert_eq!(jobs["jobs"][0]["state"], "failed");
+    assert!(jobs["jobs"][0]["nzb_id"].is_null());
+    let r = admin(&format!(
+        "/jobs/{}/retry",
+        jobs["jobs"][0]["id"].as_str().unwrap()
+    ))
+    .send()
+    .await
+    .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
 }
 
 #[tokio::test]

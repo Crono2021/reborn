@@ -7,7 +7,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use reborn_protocol as proto;
 use serde::Deserialize;
@@ -884,6 +884,20 @@ async fn review(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn delete_catalog(State(st): State<Shared>, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+    let n = now();
+    let removed = st.store.run(move |s| s.delete_catalog(id, n)).await?;
+    if let Some(nzb) = removed {
+        let path = st.cfg.nzb_dir.join(format!("{nzb}.nzb"));
+        if let Err(e) = tokio::fs::remove_file(&path).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(error = %e, nzb = %nzb, "cannot delete NZB file");
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 const KEY_LATEST_VERSION: &str = "latest_worker_version";
 
 #[derive(serde::Serialize)]
@@ -1028,6 +1042,7 @@ pub fn router(state: Shared) -> Router {
         .route("/stats", get(stats))
         .route("/search", get(search))
         .route("/search/import", post(import_candidate))
+        .route("/catalog/{id}", delete(delete_catalog))
         .route("/catalog/{id}/review", post(review))
         .route("/export", get(export))
         .route("/settings", get(get_settings).post(save_settings))

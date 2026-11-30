@@ -66,6 +66,11 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   servidor de Telegram, coordinador y worker de prueba) y UI revisada en el
   navegador con IPC simulado; sin probar con Telegram real ni en la app
   compilada.
+- Borrado de entradas del catálogo desde el panel del coordinador
+  (`DELETE /api/v1/admin/catalog/{id}`): si era el último archivo de su NZB,
+  borra también el NZB y deja el trabajo como fallido para reintentarlo. El
+  mensaje de Telegram ya no repite nombre y tamaño cuando hay un solo archivo.
+  **Simulado** (pruebas de API); sin probar en el despliegue real.
 - Revisión de seguridad independiente: 0 críticos/altos; 6 defectos medios/bajos corregidos con pruebas (ver docs/security.md).
 
 ## Bloqueos (requieren al usuario)

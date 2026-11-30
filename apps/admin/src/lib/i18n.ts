@@ -29,6 +29,7 @@ const es = {
     search: "Buscar por nombre o SHA-256", confidence: "Confianza", name: "Nombre", size: "Tamaño", origin: "Procedencia",
     download: "Descargar NZB", confirm: "Confirmar", reject: "Descartar", importNzb: "Importar NZB", shaPrompt: "SHA-256 verificado del contenido:",
     empty: "El catálogo está vacío.",
+    delete: "Eliminar", deleteConfirm: "¿Eliminar «{{name}}» del catálogo? Si era el único archivo de su NZB, también se borra el NZB y el trabajo queda como fallido para poder reintentarlo.",
   },
   search: {
     placeholder: "Nombre del contenido autorizado", go: "Buscar", internal: "Catálogo interno", external: "Indexadores",
@@ -75,6 +76,7 @@ const en: typeof es = {
     search: "Search by name or SHA-256", confidence: "Confidence", name: "Name", size: "Size", origin: "Origin",
     download: "Download NZB", confirm: "Confirm", reject: "Reject", importNzb: "Import NZB", shaPrompt: "Verified SHA-256 of the content:",
     empty: "The catalog is empty.",
+    delete: "Delete", deleteConfirm: "Delete “{{name}}” from the catalog? If it was the only file of its NZB, the NZB is deleted too and the job is marked failed so it can be retried.",
   },
   search: {
     placeholder: "Name of the authorized content", go: "Search", internal: "Internal catalog", external: "Indexers",

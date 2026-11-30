@@ -1127,6 +1127,44 @@ impl Store {
         }
     }
 
+    /// Removes a catalog entry (e.g. a bad upload). When it was the last entry
+    /// of its NZB, the NZB record goes too and the jobs that pointed to it are
+    /// marked failed so they can be retried. Returns the id of the removed NZB,
+    /// whose file the caller deletes.
+    pub fn delete_catalog(&self, id: i64, now: i64) -> Result<Option<String>, StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let (nzb_id, name): (String, String) = tx
+            .query_row(
+                "SELECT nzb_id, original_name FROM catalog_files WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        tx.execute("DELETE FROM catalog_files WHERE id = ?1", [id])?;
+        let left: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM catalog_files WHERE nzb_id = ?1",
+            [&nzb_id],
+            |r| r.get(0),
+        )?;
+        let removed = if left == 0 {
+            tx.execute(
+                "UPDATE jobs SET state = 'failed', nzb_id = NULL, last_error = 'removed from catalog',
+                    completed_at = NULL, updated_at = ?2
+                 WHERE nzb_id = ?1 AND state IN ('completed','reused')",
+                params![nzb_id, now],
+            )?;
+            tx.execute("DELETE FROM nzbs WHERE id = ?1", [&nzb_id])?;
+            Some(nzb_id)
+        } else {
+            None
+        };
+        Self::event(&tx, now, None, None, "catalog_deleted", Some(&name));
+        tx.commit()?;
+        Ok(removed)
+    }
+
     pub fn catalog(
         &self,
         search: Option<&str>,

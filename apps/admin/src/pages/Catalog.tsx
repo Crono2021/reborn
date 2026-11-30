@@ -102,6 +102,22 @@ export default function Catalog() {
                       )}
                     </>
                   )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="text-red-600"
+                    onClick={async () => {
+                      if (!confirm(t("catalog.deleteConfirm", { name: r.original_name }))) return;
+                      try {
+                        await api.deleteCatalog(r.id);
+                        load();
+                      } catch (err) {
+                        setMsg(String((err as Error).message));
+                      }
+                    }}
+                  >
+                    {t("catalog.delete")}
+                  </Button>
                 </td>
               </tr>
             ))}

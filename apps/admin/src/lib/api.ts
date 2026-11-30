@@ -65,6 +65,7 @@ export const api = {
     return req<{ files: CatalogRow[] }>("GET", `/catalog?${q}`);
   },
   review: (id: number, confirm: boolean, sha256?: string) => req("POST", `/catalog/${id}/review`, { confirm, sha256 }),
+  deleteCatalog: (id: number) => req("DELETE", `/catalog/${id}`),
   importNzb: (xml: string) => req<{ nzb_id: string }>("POST", "/nzbs/import", xml, true),
   search: (q: string) => req<SearchResult>("GET", `/search?q=${encodeURIComponent(q)}`),
   importCandidate: (indexer: string, guid: string) => req<{ nzb_id: string }>("POST", "/search/import", { indexer, guid }),

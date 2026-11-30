@@ -148,13 +148,20 @@ pub fn caption(title: &str, files: &[BackupFile], published_at: i64) -> String {
         },
         human_size(total)
     );
-    for f in files {
-        s.push_str(&format!(
-            "\n• {} — {}\n  SHA-256 {}",
-            f.name,
-            human_size(f.size),
-            f.sha256
-        ));
+    match files {
+        // One file: its name and size are already in the header.
+        [f] if f.name == title => s.push_str(&format!("\nSHA-256 {}", f.sha256)),
+        [f] => s.push_str(&format!("\n{}\nSHA-256 {}", f.name, f.sha256)),
+        _ => {
+            for f in files {
+                s.push_str(&format!(
+                    "\n• {} — {}\n  SHA-256 {}",
+                    f.name,
+                    human_size(f.size),
+                    f.sha256
+                ));
+            }
+        }
     }
     if s.chars().count() > MAX_CAPTION_CHARS {
         s = s.chars().take(MAX_CAPTION_CHARS - 1).collect::<String>() + "…";
@@ -318,6 +325,8 @@ mod tests {
         let c = caption("Atmósfera cero (1981).mkv", &files, 1_796_000_000);
         assert!(c.contains("1 archivo · 5.21 GB"), "{c}");
         assert!(c.contains(&"ab".repeat(32)));
+        // A single file named like the title is not listed again.
+        assert_eq!(c.matches("Atmósfera cero").count(), 1, "{c}");
         assert_eq!(nzb_file_name("a/b:c"), "a_b_c.nzb");
         assert_eq!(nzb_file_name("  "), "reborn.nzb");
         let many: Vec<_> = (0..100)
