@@ -19,7 +19,9 @@
 //!   and re-posts reuse them (servers reject duplicate IDs), and ambiguous
 //!   outcomes are reconciled with `STAT`. See docs/architecture.md.
 
-use crate::checkpoint::{CheckpointStore, FileRecord, FileStatus, SegmentRecord, StoreError};
+use crate::checkpoint::{
+    CheckpointStore, FileRecord, FileStatus, PosterIdentity, SegmentRecord, StoreError,
+};
 use crate::control::{Progress, TransferControl};
 use crate::limiter::Limits;
 use crate::naming;
@@ -46,10 +48,8 @@ pub struct EngineConfig {
     pub buffer_budget: u64,
     pub nntp_connections: usize,
     pub newsgroups: Vec<String>,
-    /// `From:` header, e.g. `poster <poster@example.invalid>`.
-    pub poster: String,
-    /// Right-hand side of generated Message-IDs.
-    pub message_id_domain: String,
+    // There is deliberately no `From:` or Message-ID domain setting: each
+    // job gets a random [`PosterIdentity`] (D32).
     pub max_post_attempts: u32,
     pub max_source_reopens: u32,
     pub line_len: usize,
@@ -64,8 +64,6 @@ impl Default for EngineConfig {
             buffer_budget: DEFAULT_BUFFER_BUDGET,
             nntp_connections: 4,
             newsgroups: vec![],
-            poster: "reborn <poster@reborn.invalid>".into(),
-            message_id_domain: "reborn.invalid".into(),
             max_post_attempts: 6,
             max_source_reopens: 5,
             line_len: reborn_yenc::DEFAULT_LINE_LEN,
@@ -93,10 +91,6 @@ impl EngineConfig {
         if self.newsgroups.is_empty() {
             return cfg("at least one newsgroup is required");
         }
-        reborn_core::ids::validate_domain(&self.message_id_domain)
-            .map_err(|_| TransferError::Config("invalid Message-ID domain".into()))?;
-        reborn_nntp::validate_header_value(&self.poster)
-            .map_err(|_| TransferError::Config("invalid poster".into()))?;
         let need = self.segment_cost_kib() as u64 * 1024 * 2;
         if self.buffer_budget < need {
             return Err(TransferError::Config(format!(
@@ -211,6 +205,8 @@ struct Ctx {
     progress: Arc<Progress>,
     file_id: String,
     publish_name: String,
+    /// Random `From:` and Message-ID domain of this job.
+    identity: PosterIdentity,
     file_index: usize,
     file_count: usize,
     size: u64,
@@ -318,6 +314,15 @@ impl Engine {
             .store
             .run(move |s| s.get_or_create_file(&candidate))
             .await?;
+        // Random poster identity, one per job, persisted like the random
+        // name so retries and resumes keep it (D32).
+        let identity = {
+            let job = input.job_id.clone();
+            let fresh = PosterIdentity::random();
+            self.store
+                .run(move |s| s.job_identity(&job, &fresh))
+                .await?
+        };
         progress.total_bytes.store(rec.size, Ordering::Relaxed);
         progress.total_segments.store(total, Ordering::Relaxed);
 
@@ -331,6 +336,7 @@ impl Engine {
             progress: Arc::clone(&progress),
             file_id: rec.file_id.clone(),
             publish_name: rec.publish_name.clone(),
+            identity,
             file_index: input.file_index,
             file_count: input.file_count,
             size: rec.size,
@@ -511,7 +517,7 @@ impl Engine {
 
 fn build_nzb_file(ctx: &Ctx, segs: &[SegmentRecord]) -> NzbFile {
     NzbFile {
-        poster: ctx.cfg.poster.clone(),
+        poster: ctx.identity.poster.clone(),
         date: reborn_core::now_unix(),
         subject: naming::subject(
             &ctx.publish_name,
@@ -738,7 +744,7 @@ async fn read_loop(
             }
             Some(s) => (s.message_id, true),
             None => {
-                let mid = reborn_core::ids::new_message_id(&ctx.cfg.message_id_domain)
+                let mid = reborn_core::ids::new_message_id(&ctx.identity.message_id_domain)
                     .map_err(|e| TransferError::Config(e.to_string()))?;
                 let seg = SegmentRecord {
                     idx,
@@ -828,7 +834,7 @@ fn build_article(ctx: &Ctx, job: &SegJob) -> Result<Article, TransferError> {
         ctx.total as u32,
     );
     Article::new(
-        &ctx.cfg.poster,
+        &ctx.identity.poster,
         &ctx.cfg.newsgroups,
         &subject,
         &job.message_id,

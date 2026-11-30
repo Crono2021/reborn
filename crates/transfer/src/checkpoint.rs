@@ -19,7 +19,8 @@ use rusqlite_migration::{M, Migrations};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE files (
     file_id TEXT PRIMARY KEY,
     job_id TEXT NOT NULL,
@@ -61,7 +62,17 @@ CREATE TABLE orphan_segments (
     reason TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
-"#];
+"#,
+    // D32: random poster identity per job, reused on retries and resumes.
+    r#"
+CREATE TABLE job_identity (
+    job_id TEXT PRIMARY KEY,
+    poster TEXT NOT NULL,
+    message_id_domain TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+"#,
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -122,6 +133,27 @@ pub struct SegmentRecord {
     pub crc32: u32,
     pub article_bytes: Option<u64>,
     pub confirmed: bool,
+}
+
+/// `From:` header and Message-ID domain used for every article of one job.
+///
+/// Chosen at random for each job (never a fixed value shared by all
+/// uploads, which would link them together) and persisted so that a retried
+/// or resumed job keeps posting under the same identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PosterIdentity {
+    pub poster: String,
+    pub message_id_domain: String,
+}
+
+impl PosterIdentity {
+    pub fn random() -> Self {
+        let message_id_domain = reborn_core::ids::random_domain();
+        Self {
+            poster: reborn_core::ids::random_poster(&message_id_domain),
+            message_id_domain,
+        }
+    }
 }
 
 /// Thread-safe handle. Methods are synchronous; async callers should use
@@ -200,6 +232,33 @@ impl CheckpointStore {
             )));
         }
         Ok(stored)
+    }
+
+    /// Returns the job's stored poster identity, storing `candidate` first if
+    /// the job has none yet (first file of a new job, or a job started
+    /// before identities were recorded).
+    pub fn job_identity(
+        &self,
+        job_id: &str,
+        candidate: &PosterIdentity,
+    ) -> Result<PosterIdentity, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO job_identity (job_id, poster, message_id_domain, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(job_id) DO NOTHING",
+            params![job_id, candidate.poster, candidate.message_id_domain, now()],
+        )?;
+        Ok(conn.query_row(
+            "SELECT poster, message_id_domain FROM job_identity WHERE job_id = ?1",
+            [job_id],
+            |r| {
+                Ok(PosterIdentity {
+                    poster: r.get(0)?,
+                    message_id_domain: r.get(1)?,
+                })
+            },
+        )?)
     }
 
     pub fn file(&self, file_id: &str) -> Result<Option<FileRecord>, StoreError> {
@@ -537,5 +596,56 @@ mod tests {
         assert_eq!(f.confirmed_contiguous, 1);
         assert_eq!(f.crc_state, Some(99));
         assert_eq!(s.segment("f1", 0).unwrap().unwrap().message_id, "m0@x");
+    }
+
+    #[test]
+    fn job_identity_is_chosen_once_per_job_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cp.db");
+        let first = PosterIdentity::random();
+        {
+            let s = CheckpointStore::open(&p).unwrap();
+            assert_eq!(s.job_identity("j1", &first).unwrap(), first);
+            // A later candidate for the same job is ignored.
+            assert_eq!(
+                s.job_identity("j1", &PosterIdentity::random()).unwrap(),
+                first
+            );
+        }
+        let s = CheckpointStore::open(&p).unwrap();
+        assert_eq!(
+            s.job_identity("j1", &PosterIdentity::random()).unwrap(),
+            first,
+            "survives reopen (resume after restart)"
+        );
+        let other = s.job_identity("j2", &PosterIdentity::random()).unwrap();
+        assert_ne!(other.poster, first.poster);
+        assert_ne!(other.message_id_domain, first.message_id_domain);
+    }
+
+    #[test]
+    fn database_from_previous_version_is_upgraded_keeping_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cp.db");
+        {
+            // Schema as created by releases before D32 (first migration only).
+            let mut conn = Connection::open(&p).unwrap();
+            Migrations::new(vec![M::up(MIGRATIONS[0])])
+                .to_latest(&mut conn)
+                .unwrap();
+            let s = CheckpointStore {
+                conn: Arc::new(Mutex::new(conn)),
+            };
+            s.get_or_create_file(&rec()).unwrap();
+            s.plan_segment("f1", &seg(0, "m0@x")).unwrap();
+        }
+        let s = CheckpointStore::open(&p).unwrap();
+        assert_eq!(
+            s.file("f1").unwrap().unwrap().publish_name,
+            rec().publish_name
+        );
+        assert_eq!(s.segment("f1", 0).unwrap().unwrap().message_id, "m0@x");
+        let id = PosterIdentity::random();
+        assert_eq!(s.job_identity("j1", &id).unwrap(), id);
     }
 }

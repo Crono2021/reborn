@@ -64,6 +64,41 @@ fn input(origin: &HttpOrigin, name: &str, size: u64, file_id: &str) -> FileInput
     }
 }
 
+/// Value of header `name` (e.g. `"From"`) in a stored article.
+fn header(m: &MockNntp, message_id: &str, name: &str) -> String {
+    let a = m.article(message_id).expect("article stored");
+    let prefix = format!("{name}: ");
+    a.headers
+        .lines()
+        .find_map(|l| l.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("no {name} header"))
+        .to_string()
+}
+
+/// The single `From:` used by every article of `nzb` (panics if mixed),
+/// checked against the NZB `poster` and the Message-ID domains.
+fn job_poster(m: &MockNntp, nzb: &reborn_nzb::Nzb) -> (String, String) {
+    let poster = nzb.files[0].poster.clone();
+    let domain = poster
+        .rsplit_once('@')
+        .unwrap()
+        .1
+        .trim_end_matches('>')
+        .to_string();
+    for f in &nzb.files {
+        assert_eq!(f.poster, poster, "one poster per job");
+        for s in &f.segments {
+            assert_eq!(header(m, &s.message_id, "From"), poster);
+            assert_eq!(
+                s.message_id.rsplit_once('@').unwrap().1,
+                domain,
+                "Message-ID domain is the job's"
+            );
+        }
+    }
+    (poster, domain)
+}
+
 async fn roundtrip_sha(m: &MockNntp, nzb_xml: &str) -> Vec<String> {
     let nzb = Nzb::parse(nzb_xml.as_bytes()).expect("valid NZB");
     let mut out = vec![];
@@ -162,6 +197,65 @@ async fn random_names_hide_original_and_manifest_restores() {
     assert_eq!(
         d.sha256, mf.sha256,
         "manifest hash lets the user verify and rename"
+    );
+}
+
+#[tokio::test]
+async fn each_job_posts_under_its_own_random_identity() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    origin.add("a.part1.rar", FileSpec::new(250_000, 1));
+    origin.add("a.part2.rar", FileSpec::new(150_000, 2));
+    origin.add("b.mkv", FileSpec::new(120_000, 3));
+    let e = engine(
+        &m,
+        CheckpointStore::open_in_memory().unwrap(),
+        NamingMode::Random,
+    );
+    let ctl = TransferControl::new();
+    let mut files = vec![
+        input(&origin, "a.part1.rar", 250_000, "a1"),
+        input(&origin, "a.part2.rar", 150_000, "a2"),
+    ];
+    files[1].file_index = 1;
+    for f in &mut files {
+        f.job_id = "job-a".into();
+        f.file_count = 2;
+    }
+    let a = transfer_job(
+        &e,
+        "job-a",
+        None,
+        files,
+        &ctl,
+        &[Arc::new(Progress::default()), Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    let mut b_in = input(&origin, "b.mkv", 120_000, "b1");
+    b_in.job_id = "job-b".into();
+    let b = transfer_job(
+        &e,
+        "job-b",
+        None,
+        vec![b_in],
+        &ctl,
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+
+    let (pa, da) = job_poster(&m, &a.nzb);
+    let (pb, db) = job_poster(&m, &b.nzb);
+    assert_ne!(pa, pb, "different jobs, different From");
+    assert_ne!(da, db, "different jobs, different Message-ID domain");
+    for p in [&pa, &pb] {
+        assert!(!p.contains("reborn"), "no fixed, shared marker: {p}");
+        assert!(!p.contains(".invalid"), "{p}");
+    }
+    assert_eq!(
+        roundtrip_sha(&m, &b.nzb.to_xml().unwrap()).await,
+        vec![synthetic::sha256_hex(3, 120_000)]
     );
 }
 
@@ -273,6 +367,8 @@ async fn resume_case(range_support: bool) {
         out.files[0].record.publish_name, publish_name_first,
         "random name persists across resume"
     );
+    // Articles posted before and after the interruption share one From.
+    job_poster(&m, &out.nzb);
     assert_eq!(out.files[0].posted + out.files[0].skipped, total);
     assert!(
         out.files[0].skipped >= 8,

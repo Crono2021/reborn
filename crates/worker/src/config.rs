@@ -20,17 +20,9 @@ pub struct UsenetProfile {
     /// Private CA (PEM) for self-hosted servers; validation stays on.
     #[serde(default)]
     pub ca_pem: Option<String>,
-    #[serde(default = "default_poster")]
-    pub poster: String,
-    #[serde(default = "default_msgid_domain")]
-    pub message_id_domain: String,
-}
-
-fn default_poster() -> String {
-    "reborn <poster@reborn.invalid>".into()
-}
-fn default_msgid_domain() -> String {
-    "reborn.invalid".into()
+    // No `poster` / `message_id_domain` here any more: every job posts under
+    // a random identity (D32). Older config files that still contain those
+    // keys load fine (unknown keys are ignored) and lose them on next save.
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -249,9 +241,28 @@ mod tests {
             newsgroups: vec!["alt.binaries.test".into()],
             segment_size: ByteSize(716_800),
             ca_pem: None,
-            poster: default_poster(),
-            message_id_domain: default_msgid_domain(),
         }
+    }
+
+    #[test]
+    fn old_config_with_fixed_poster_still_loads_and_drops_it_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+        let mut c = WorkerConfig::default();
+        c.usenet_profiles.push(profile());
+        c.active_usenet_profile = Some("main".into());
+        // A file written by a release before D32.
+        let mut json = serde_json::to_value(&c).unwrap();
+        let prof = &mut json["usenet_profiles"][0];
+        prof["poster"] = "reborn <poster@reborn.invalid>".into();
+        prof["message_id_domain"] = "reborn.invalid".into();
+        std::fs::write(&p.config_file, serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let loaded = WorkerConfig::load(&p.config_file).unwrap();
+        assert_eq!(loaded, c);
+        loaded.save(&p.config_file).unwrap();
+        let text = std::fs::read_to_string(&p.config_file).unwrap();
+        assert!(!text.contains("reborn.invalid"), "{text}");
     }
 
     #[test]
