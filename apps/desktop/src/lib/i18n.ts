@@ -52,7 +52,7 @@ const es = {
     join: "Unirme", leave: "Dejar de colaborar", start: "Empezar a trabajar", stop: "Detener", joined: "Unido a {{url}}", running: "Trabajando para el coordinador",
   },
   set: {
-    title: "Ajustes", save: "Guardar", saved: "Guardado", accounts: "Cuentas", changeKey: "Cambiar clave de AllDebrid", changePass: "Cambiar contraseña de Usenet", usenet: "Usenet", groups: "Grupos de noticias (separados por comas)",
+    title: "Ajustes", save: "Guardar", saved: "Guardado", accounts: "Cuentas", changeKey: "Cambiar clave de AllDebrid", changePass: "Cambiar contraseña de Usenet", usenet: "Usenet", groups: "Grupos de noticias (separados por comas)", testUsenet: "Guardar y probar conexión",
     speed: "Velocidad y recursos", down: "Descarga máxima", up: "Subida máxima", buffer: "Memoria para transferencias (MB)",
     breaks: "Descansos", afterJob: "Descanso tras cada trabajo (min)", afterGb: "Descanso tras transferir (GB)", afterActive: "Descanso tras actividad continua (min)", breakLen: "Duración del descanso (min)",
     quotas: "Cuotas diarias", maxDown: "Descarga diaria máx. (GB)", maxUp: "Subida diaria máx. (GB)", maxActive: "Actividad diaria máx. (min)",
@@ -115,7 +115,7 @@ const en: typeof es = {
     join: "Join", leave: "Stop collaborating", start: "Start working", stop: "Stop", joined: "Joined {{url}}", running: "Working for the coordinator",
   },
   set: {
-    title: "Settings", save: "Save", saved: "Saved", accounts: "Accounts", changeKey: "Change AllDebrid key", changePass: "Change Usenet password", usenet: "Usenet", groups: "Newsgroups (comma-separated)",
+    title: "Settings", save: "Save", saved: "Saved", accounts: "Accounts", changeKey: "Change AllDebrid key", changePass: "Change Usenet password", usenet: "Usenet", groups: "Newsgroups (comma-separated)", testUsenet: "Save and test connection",
     speed: "Speed and resources", down: "Max download", up: "Max upload", buffer: "Transfer memory (MB)",
     breaks: "Breaks", afterJob: "Break after each job (min)", afterGb: "Break after transferring (GB)", afterActive: "Break after continuous activity (min)", breakLen: "Break length (min)",
     quotas: "Daily quotas", maxDown: "Max daily download (GB)", maxUp: "Max daily upload (GB)", maxActive: "Max daily activity (min)",

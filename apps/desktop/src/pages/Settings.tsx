@@ -38,6 +38,8 @@ export default function Settings({ onSaved }: { onSaved: () => void }) {
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [newKey, setNewKey] = useState("");
   const [newPass, setNewPass] = useState("");
+  const [nnMsg, setNnMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [testing, setTesting] = useState(false);
   useEffect(() => {
     ipc.getConfig().then(setCfg);
   }, []);
@@ -49,18 +51,40 @@ export default function Settings({ onSaved }: { onSaved: () => void }) {
   const setP = (patch: Partial<NonNullable<typeof profile>>) =>
     profile && setCfg({ ...cfg, usenet_profiles: cfg.usenet_profiles.map((p) => (p.name === profile.name ? { ...p, ...patch } : p)) });
 
+  // Saves the configuration and any new secrets; throws on error.
+  const persist = async () => {
+    await ipc.saveConfig(cfg);
+    if (newKey) await ipc.setSecret("alldebrid", newKey).catch((e) => (String(e) === "no_keyring" ? undefined : Promise.reject(e)));
+    if (newPass && profile) await ipc.setSecret("usenet", newPass, profile.name).catch((e) => (String(e) === "no_keyring" ? undefined : Promise.reject(e)));
+    setNewKey("");
+    setNewPass("");
+    i18n.changeLanguage(cfg.language);
+    onSaved();
+  };
+
   const save = async () => {
     try {
-      await ipc.saveConfig(cfg);
-      if (newKey) await ipc.setSecret("alldebrid", newKey).catch((e) => (String(e) === "no_keyring" ? undefined : Promise.reject(e)));
-      if (newPass && profile) await ipc.setSecret("usenet", newPass, profile.name).catch((e) => (String(e) === "no_keyring" ? undefined : Promise.reject(e)));
-      setNewKey("");
-      setNewPass("");
-      i18n.changeLanguage(cfg.language);
+      await persist();
       setMsg({ ok: true, text: t("set.saved") });
-      onSaved();
     } catch (e) {
       setMsg({ ok: false, text: String(e) });
+    }
+  };
+
+  // Same check as the setup wizard. The backend tests the saved profile,
+  // so the current values are saved first (the button says so).
+  const testUsenet = async () => {
+    setTesting(true);
+    setNnMsg(null);
+    try {
+      await persist();
+      const r = await ipc.checkUsenet();
+      const txt = r.posting_allowed === true ? t("wizard.postingYes") : r.posting_allowed === false ? t("wizard.postingNo") : t("wizard.postingUnknown");
+      setNnMsg({ ok: r.posting_allowed !== false, text: txt });
+    } catch (e) {
+      setNnMsg({ ok: false, text: String(e) });
+    } finally {
+      setTesting(false);
     }
   };
 
@@ -205,6 +229,12 @@ export default function Settings({ onSaved }: { onSaved: () => void }) {
               <input type="checkbox" checked={profile.tls} onChange={(e) => setP({ tls: e.target.checked })} />
               {t("wizard.tls")}
             </label>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <Button variant="secondary" disabled={!profile.host || testing} onClick={testUsenet}>
+              {t("set.testUsenet")}
+            </Button>
+            {nnMsg && <span className={`text-sm ${nnMsg.ok ? "text-emerald-700" : "text-red-600"}`}>{nnMsg.text}</span>}
           </div>
         </Card>
       )}
