@@ -17,6 +17,13 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > Pendiente de validación real: publicación NNTP (sin cuenta Usenet con
 > permiso de publicación) y el ciclo completo AllDebrid → Usenet → NZB.
 
+> **Rendimiento NNTP medido con servidor real (2026-11-30)** — `Engine` con
+> origen en memoria publicando en `alt.binaries.test` (pruebas de 30 s, TLS):
+> - 8 conexiones: ~371 Mbps con BBR y ~175 Mbps con CUBIC (igual que Nyuu
+>   proporcionalmente).
+> - Buffer de escritura de 256 KiB + artículo en una sola escritura (D29):
+>   +47 % y +63 % por conexión con CUBIC, comparando ambas versiones a la vez.
+
 ## Resumen por fase
 
 | Fase | Estado |
