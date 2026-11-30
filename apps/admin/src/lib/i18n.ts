@@ -5,7 +5,9 @@ const es = {
   title: "Coordinador",
   login: { heading: "Acceso de administración", password: "Contraseña", submit: "Entrar", failed: "Contraseña incorrecta o demasiados intentos." },
   nav: { dashboard: "Resumen", jobs: "Trabajos", workers: "Workers", catalog: "Catálogo", search: "Buscar", settings: "Ajustes", logout: "Salir" },
-  settings: { telegram: "Respaldo de NZB en Telegram", telegramHelp: "Cada NZB generado se envía también a este grupo, con nombre, tamaño y SHA-256 de cada archivo. Crea un bot con @BotFather, añádelo al grupo y pega aquí su token y el id del grupo.", token: "Token del bot", tokenSet: "Guardado (escribe uno nuevo para cambiarlo)", chat: "Id del grupo o canal (p. ej. -1001234567890 o @canal)", remove: "Quitar Telegram", test: "Enviar prueba", tested: "Mensaje de prueba enviado", version: "Versión recomendada del worker", versionHelp: "Los colaboradores con una versión anterior verán un aviso. Vacío = la más nueva que se haya conectado.", save: "Guardar", saved: "Guardado" },
+  settings: { telegram: "Respaldo de NZB en Telegram", telegramHelp: "Cada NZB generado se envía también a este grupo, con nombre, tamaño y SHA-256 de cada archivo. Crea un bot con @BotFather, añádelo al grupo y pega aquí su token y el id del grupo.", token: "Token del bot", tokenSet: "Guardado (escribe uno nuevo para cambiarlo)", chat: "Id del grupo o canal (p. ej. -1001234567890 o @canal)", remove: "Quitar Telegram", test: "Enviar prueba", tested: "Mensaje de prueba enviado", version: "Versión recomendada del worker", versionHelp: "Los colaboradores con una versión anterior verán un aviso. Vacío = la más nueva que se haya conectado.", save: "Guardar", saved: "Guardado",
+    community: "Comunidad en la app", communityOn: "Mostrar la actividad de la red a los colaboradores",
+    communityHelp: "En el Inicio de la app, cada colaborador ve a los demás por su apodo (o «Anónimo»), lo que se está subiendo, la velocidad de todos, el ranking y el progreso del catálogo. Nunca se muestran nombres de equipo, enlaces ni cuentas." },
   dash: {
     workers: "Workers", connected: "conectados", available: "Disponibles", resting: "Descansando",
     pending: "Pendientes", active: "Activos", completed: "Completados", failed: "Fallidos", reused: "Reutilizados",
@@ -23,7 +25,7 @@ const es = {
   workers: {
     enroll: "Incorporar un worker", label: "Nombre/etiqueta", hours: "Validez (horas)", create: "Generar token",
     tokenOnce: "Cópialo ahora: no se volverá a mostrar. Caduca en {{hours}} h y sólo sirve una vez.",
-    name: "Nombre", status: "Estado", lastSeen: "Última conexión", done: "Completados", revoke: "Revocar", revoked: "Revocado", empty: "Aún no hay workers.",
+    name: "Nombre", status: "Estado", lastSeen: "Última conexión", done: "Completados", revoke: "Revocar", revoked: "Revocado", empty: "Aún no hay workers.", nick: "Apodo: {{nick}}",
     confirmRevoke: "¿Revocar este worker? Perderá el acceso y su trabajo activo volverá a la cola.",
   },
   media: { movies: "Películas", series: "Series", all: "Todos", kind: "Tipo", movie: "Película", serie: "Serie", tmdb_id: "Id TMDB", season: "Temporada", episode: "Episodio", quality: "Calidad", audio: "Audio", missing: "Sin datos", edit: "Editar", save: "Guardar", cancel: "Cancelar" },
@@ -54,7 +56,9 @@ const en: typeof es = {
   title: "Coordinator",
   login: { heading: "Administration", password: "Password", submit: "Sign in", failed: "Wrong password or too many attempts." },
   nav: { dashboard: "Overview", jobs: "Jobs", workers: "Workers", catalog: "Catalog", search: "Search", settings: "Settings", logout: "Sign out" },
-  settings: { telegram: "NZB backup on Telegram", telegramHelp: "Every generated NZB is also sent to this group, with the name, size and SHA-256 of each file. Create a bot with @BotFather, add it to the group and paste its token and the group id here.", token: "Bot token", tokenSet: "Saved (type a new one to change it)", chat: "Group or channel id (e.g. -1001234567890 or @channel)", remove: "Remove Telegram", test: "Send test", tested: "Test message sent", version: "Recommended worker version", versionHelp: "Collaborators on an older version will see a notice. Empty = the newest one that has connected.", save: "Save", saved: "Saved" },
+  settings: { telegram: "NZB backup on Telegram", telegramHelp: "Every generated NZB is also sent to this group, with the name, size and SHA-256 of each file. Create a bot with @BotFather, add it to the group and paste its token and the group id here.", token: "Bot token", tokenSet: "Saved (type a new one to change it)", chat: "Group or channel id (e.g. -1001234567890 or @channel)", remove: "Remove Telegram", test: "Send test", tested: "Test message sent", version: "Recommended worker version", versionHelp: "Collaborators on an older version will see a notice. Empty = the newest one that has connected.", save: "Save", saved: "Saved",
+    community: "Community in the app", communityOn: "Show the network's activity to collaborators",
+    communityHelp: "On the app's Home, each collaborator sees the others by their nick (or “Anonymous”), what is being uploaded, everyone's speed, the ranking and the catalog's progress. Computer names, links and accounts are never shown." },
   dash: {
     workers: "Workers", connected: "connected", available: "Available", resting: "Resting",
     pending: "Pending", active: "Active", completed: "Completed", failed: "Failed", reused: "Reused",
@@ -72,7 +76,7 @@ const en: typeof es = {
   workers: {
     enroll: "Enroll a worker", label: "Name/label", hours: "Valid for (hours)", create: "Create token",
     tokenOnce: "Copy it now: it will not be shown again. Expires in {{hours}} h and works once.",
-    name: "Name", status: "Status", lastSeen: "Last seen", done: "Completed", revoke: "Revoke", revoked: "Revoked", empty: "No workers yet.",
+    name: "Name", status: "Status", lastSeen: "Last seen", done: "Completed", revoke: "Revoke", revoked: "Revoked", empty: "No workers yet.", nick: "Nick: {{nick}}",
     confirmRevoke: "Revoke this worker? It loses access and its active job goes back to the queue.",
   },
   media: { movies: "Films", series: "Series", all: "All", kind: "Type", movie: "Film", serie: "Series", tmdb_id: "TMDB id", season: "Season", episode: "Episode", quality: "Quality", audio: "Audio", missing: "No data", edit: "Edit", save: "Save", cancel: "Cancel" },

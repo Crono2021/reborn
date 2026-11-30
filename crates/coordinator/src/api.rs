@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 
 pub const SESSION_COOKIE: &str = "reborn_session";
 pub const SESSION_TTL: i64 = 12 * 3600;
+/// How long a computed community view is reused for every requester: the
+/// coordinator does the work at most once per period, whatever the number
+/// of collaborators looking at it.
+pub const COMMUNITY_CACHE: Duration = Duration::from_secs(15);
 
 pub struct AppConfig {
     pub nzb_dir: PathBuf,
@@ -48,6 +52,8 @@ pub struct AppState {
     login_failures_global: Mutex<(Instant, u32)>,
     complete_slots: Arc<tokio::sync::Semaphore>,
     telegram: Option<Arc<crate::telegram::TelegramClient>>,
+    /// Last community view and when it was computed (see [`COMMUNITY_CACHE`]).
+    community: tokio::sync::Mutex<Option<(Instant, Arc<crate::store::CommunitySnapshot>)>>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -224,7 +230,11 @@ pub struct WorkerId(pub String);
 /// unauthenticated clients cannot make the server buffer large bodies.
 /// Result submissions (large NZBs) are additionally limited in concurrency.
 async fn worker_guard(State(st): State<Shared>, mut req: Request<Body>, next: Next) -> Response {
-    let id = match worker_auth(&st, req.headers()).await {
+    // Reading the community view or sharing a nick is not activity: an app
+    // left open on Home must not keep an idle computer "online" (D31).
+    let path = req.uri().path();
+    let activity = !(path.ends_with("/community") || path.ends_with("/profile"));
+    let id = match worker_auth(&st, req.headers(), activity).await {
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
@@ -247,15 +257,15 @@ async fn worker_guard(State(st): State<Shared>, mut req: Request<Body>, next: Ne
     next.run(req).await
 }
 
-async fn worker_auth(st: &Shared, headers: &HeaderMap) -> ApiResult<String> {
+async fn worker_auth(st: &Shared, headers: &HeaderMap, activity: bool) -> ApiResult<String> {
     let token = bearer(headers).ok_or(StoreError::Unauthorized)?.to_string();
     if token.len() > 200 {
         return Err(StoreError::Unauthorized.into());
     }
-    let n = now();
+    let n = activity.then(now);
     Ok(st
         .store
-        .run(move |s| s.authenticate_worker(&token, n))
+        .run(move |s| s.authenticate_worker_touch(&token, n))
         .await?)
 }
 
@@ -369,12 +379,19 @@ async fn heartbeat(
         .run(move |s| {
             // A paused queue stops new assignments; running jobs may finish.
             let sid = r.resolved.as_ref().and_then(|x| x.source_id.clone());
-            s.heartbeat(
+            // Display title: the main (largest) file of the link.
+            let title = r
+                .resolved
+                .as_ref()
+                .and_then(|x| x.files.iter().max_by_key(|f| f.size.unwrap_or(0)))
+                .map(|f| f.name.clone());
+            s.heartbeat_titled(
                 &id,
                 &r.assignment_id,
                 &r.lease_token,
                 &r.progress,
                 sid.as_deref(),
+                title.as_deref(),
                 n,
             )
         })
@@ -487,6 +504,40 @@ async fn network_overview(State(st): State<Shared>) -> ApiResult<Json<proto::Net
             .run(move |s| s.network_overview(n, off, day_start))
             .await?,
     ))
+}
+
+/// The nick this worker shows to other collaborators (empty = none).
+async fn profile(
+    State(st): State<Shared>,
+    Extension(WorkerId(id)): Extension<WorkerId>,
+    Json(r): Json<proto::ProfileRequest>,
+) -> ApiResult<StatusCode> {
+    st.store
+        .run(move |s| s.set_worker_nick(&id, r.nick.as_deref()))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Collaborators, ranking and catalog progress (see
+/// [`proto::CommunityOverview`]), computed at most once per
+/// [`COMMUNITY_CACHE`] for everyone.
+async fn community(
+    State(st): State<Shared>,
+    Extension(WorkerId(id)): Extension<WorkerId>,
+) -> ApiResult<Json<proto::CommunityOverview>> {
+    let snapshot = {
+        let mut cached = st.community.lock().await;
+        match cached.as_ref() {
+            Some((at, s)) if at.elapsed() < COMMUNITY_CACHE => Arc::clone(s),
+            _ => {
+                let (n, off) = (now(), st.cfg.offline_after_secs);
+                let s = Arc::new(st.store.run(move |s| s.community(n, off)).await?);
+                *cached = Some((Instant::now(), Arc::clone(&s)));
+                s
+            }
+        }
+    };
+    Ok(Json(snapshot.view(&id)))
 }
 
 async fn fail(
@@ -985,6 +1036,8 @@ struct SettingsView {
     /// Whether a bot token is stored (the token itself is never returned).
     telegram_token_set: bool,
     latest_worker_version: Option<String>,
+    /// Whether collaborators see each other on the app's Home (D31).
+    community_visible: bool,
 }
 
 async fn get_settings(State(st): State<Shared>) -> ApiResult<Json<SettingsView>> {
@@ -996,6 +1049,8 @@ async fn get_settings(State(st): State<Shared>) -> ApiResult<Json<SettingsView>>
                     telegram_chat_id: s.setting(KEY_CHAT)?,
                     telegram_token_set: s.setting(KEY_TOKEN)?.is_some(),
                     latest_worker_version: s.setting(KEY_LATEST_VERSION)?,
+                    community_visible: s.setting(crate::store::KEY_COMMUNITY_HIDDEN)?.as_deref()
+                        != Some("1"),
                 })
             })
             .await?,
@@ -1008,6 +1063,8 @@ struct SettingsBody {
     telegram_bot_token: Option<String>,
     telegram_chat_id: Option<String>,
     latest_worker_version: Option<String>,
+    /// Absent = keep.
+    community_visible: Option<bool>,
 }
 
 async fn save_settings(
@@ -1039,6 +1096,7 @@ async fn save_settings(
     {
         return Err(bad("version must look like 0.1.2"));
     }
+    let community = b.community_visible;
     st.store
         .run(move |s| {
             for (k, v) in [
@@ -1050,9 +1108,19 @@ async fn save_settings(
                     s.set_setting(k, (!v.is_empty()).then_some(v.as_str()))?;
                 }
             }
+            if let Some(visible) = community {
+                s.set_setting(
+                    crate::store::KEY_COMMUNITY_HIDDEN,
+                    (!visible).then_some("1"),
+                )?;
+            }
             Ok(())
         })
         .await?;
+    // show or hide the community view at once, not after the cache expires
+    if community.is_some() {
+        *st.community.lock().await = None;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1089,6 +1157,8 @@ pub fn router(state: Shared) -> Router {
         .route("/heartbeat", post(heartbeat))
         .route("/fail", post(fail))
         .route("/overview", get(network_overview))
+        .route("/profile", post(profile))
+        .route("/community", get(community))
         .route(
             "/complete",
             post(complete).layer(DefaultBodyLimit::max(proto::MAX_NZB_BYTES * 2)),
@@ -1176,5 +1246,6 @@ pub fn state_with_indexers(
             .map_err(|e| tracing::error!(error = %e, "Telegram client unavailable"))
             .ok()
             .map(Arc::new),
+        community: tokio::sync::Mutex::new(None),
     })
 }

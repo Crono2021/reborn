@@ -75,7 +75,16 @@ pub struct StatusSnapshot {
 }
 
 #[derive(Default)]
-pub struct RuntimeStatus(Mutex<StatusSnapshot>);
+pub struct RuntimeStatus(Mutex<StatusSnapshot>, Mutex<NickSync>);
+
+/// The nick this computer should show to its coordinator and the last one
+/// the coordinator acknowledged, per worker id (joining another coordinator
+/// sends it again).
+#[derive(Default)]
+struct NickSync {
+    wanted: Option<String>,
+    sent: Option<(String, Option<String>)>,
+}
 
 impl RuntimeStatus {
     pub fn snapshot(&self) -> StatusSnapshot {
@@ -131,6 +140,27 @@ impl RuntimeStatus {
         });
     }
 
+    /// The nick to show to the coordinator (from the current configuration).
+    pub fn want_nick(&self, nick: Option<String>) {
+        self.1.lock().unwrap().wanted = nick;
+    }
+
+    /// The nick to send to the coordinator as `worker_id`, unless it already
+    /// has it.
+    pub fn nick_to_send(&self, worker_id: &str) -> Option<Option<String>> {
+        let s = self.1.lock().unwrap();
+        let up_to_date = s
+            .sent
+            .as_ref()
+            .is_some_and(|(id, n)| id == worker_id && *n == s.wanted);
+        (!up_to_date).then(|| s.wanted.clone())
+    }
+
+    /// Records that the coordinator acknowledged `nick` for `worker_id`.
+    pub fn nick_sent(&self, worker_id: &str, nick: Option<String>) {
+        self.1.lock().unwrap().sent = Some((worker_id.to_string(), nick));
+    }
+
     pub fn set_premium(&self, premium: bool, until: Option<u64>) {
         self.with(|s| {
             s.premium = Some(premium);
@@ -178,6 +208,25 @@ mod tests {
         );
         st.coordinator_ok();
         assert!(st.snapshot().coordinator_unreachable_since.is_none());
+    }
+
+    #[test]
+    fn nick_is_sent_once_per_change_and_coordinator() {
+        let st = RuntimeStatus::default();
+        // even "no nick" is sent once (it may clear an old one)
+        assert_eq!(st.nick_to_send("w1"), Some(None));
+        st.nick_sent("w1", None);
+        assert_eq!(st.nick_to_send("w1"), None);
+        st.want_nick(Some("zeta".into()));
+        assert_eq!(st.nick_to_send("w1"), Some(Some("zeta".into())));
+        st.nick_sent("w1", Some("zeta".into()));
+        assert_eq!(st.nick_to_send("w1"), None);
+        // another coordinator (new worker id) gets it too
+        assert_eq!(st.nick_to_send("w2"), Some(Some("zeta".into())));
+        // changed while a send was in flight: sent again
+        st.want_nick(Some("other".into()));
+        st.nick_sent("w1", Some("zeta".into()));
+        assert_eq!(st.nick_to_send("w1"), Some(Some("other".into())));
     }
 
     #[test]

@@ -2,7 +2,7 @@ import { Button, Card, Input, Label } from "@reborn/ui";
 import { CheckCircle2, XCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ipc, units, type WorkerConfig } from "../lib/ipc";
+import { ipc, normalizeNick, units, type WorkerConfig } from "../lib/ipc";
 
 function Result({ ok, text }: { ok: boolean; text: string }) {
   return (
@@ -21,6 +21,7 @@ export default function Wizard({ onDone, keyring }: { onDone: () => void; keyrin
   const [nn, setNn] = useState({ host: "", port: 563, tls: true, user: "", pass: "", group: "alt.binaries.test", conns: 8 });
   const [nnMsg, setNnMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [mode, setMode] = useState<"standalone" | "collab">("standalone");
+  const [nickText, setNickText] = useState("");
   const [down, setDown] = useState(0);
   const [up, setUp] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -80,13 +81,14 @@ export default function Wizard({ onDone, keyring }: { onDone: () => void; keyrin
     }
   };
 
+  const nick = normalizeNick(nickText);
   const finish = async () => {
-    const next = { ...cfg, language: i18n.language.startsWith("es") ? "es" : "en", limits: { ...cfg.limits, download: units.toBytesPerSec(down, "MB/s"), upload: units.toBytesPerSec(up, "MB/s") } };
+    const next = { ...cfg, nick: mode === "collab" && nick ? nick : (cfg.nick ?? null), language: i18n.language.startsWith("es") ? "es" : "en", limits: { ...cfg.limits, download: units.toBytesPerSec(down, "MB/s"), upload: units.toBytesPerSec(up, "MB/s") } };
     await ipc.saveConfig(next);
     onDone();
   };
 
-  const canNext = (step === 1 && adMsg?.ok) || (step === 2 && nnMsg?.ok) || step >= 3;
+  const canNext = (step === 1 && adMsg?.ok) || (step === 2 && nnMsg?.ok) || (step === 3 && (mode === "standalone" || nick !== undefined)) || step >= 4;
   return (
     <div className="mx-auto max-w-xl p-4 sm:p-8">
       <h1 className="text-xl font-semibold">{t("wizard.title")}</h1>
@@ -157,6 +159,13 @@ export default function Wizard({ onDone, keyring }: { onDone: () => void; keyrin
                 <p className="ml-6 text-sm text-slate-500">{t(`wizard.${m}Help`)}</p>
               </label>
             ))}
+            {mode === "collab" && (
+              <div className="mt-3">
+                <Label htmlFor="nick">{t("nick.label")}</Label>
+                <Input id="nick" autoComplete="off" maxLength={40} value={nickText} placeholder="@" aria-invalid={nick === undefined} onChange={(e) => setNickText(e.target.value)} />
+                <p className={`mt-1 text-xs ${nick === undefined ? "text-red-600" : "text-slate-500"}`}>{nick === undefined ? t("nick.invalid") : t("nick.help")}</p>
+              </div>
+            )}
           </>
         )}
         {step === 4 && (
@@ -184,7 +193,10 @@ export default function Wizard({ onDone, keyring }: { onDone: () => void; keyrin
               <li>
                 ✓ Usenet: {nn.host}:{nn.port} · {nn.group}
               </li>
-              <li>✓ {t(`wizard.${mode}`)}</li>
+              <li>
+                ✓ {t(`wizard.${mode}`)}
+                {mode === "collab" && nick ? ` · ${nick}` : ""}
+              </li>
               <li>
                 ↓ {down || t("common.unlimited")} {down ? "MB/s" : ""} · ↑ {up || t("common.unlimited")} {up ? "MB/s" : ""}
               </li>

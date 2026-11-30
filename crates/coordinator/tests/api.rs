@@ -441,3 +441,218 @@ async fn paginated_list_and_bulk_actions() {
         .unwrap();
     assert_eq!(r["done"], 19);
 }
+
+#[tokio::test]
+async fn community_view_over_http() {
+    let s = start().await;
+    let c = client();
+    let (session, csrf) = login(&c, &s.base).await;
+    let admin_post = |p: &str| {
+        c.post(format!("{}/api/v1/admin{p}", s.base))
+            .header("cookie", &session)
+            .header("x-csrf-token", &csrf)
+    };
+    let admin_get = |p: &str| {
+        c.get(format!("{}/api/v1/admin{p}", s.base))
+            .header("cookie", &session)
+    };
+    let mut tokens = vec![];
+    for name in ["mac", "vps"] {
+        let enr: Value = admin_post("/enrollment-tokens")
+            .json(&json!({"label": name}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let w: Value = c
+            .post(format!("{}/api/v1/worker/register", s.base))
+            .json(&json!({"protocol_version": 1, "enrollment_token": enr["enrollment_token"], "worker_name": name, "platform": "test", "app_version": "0"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        tokens.push(w["worker_token"].as_str().unwrap().to_string());
+    }
+    let community = |t: &str| {
+        c.get(format!("{}/api/v1/worker/community", s.base))
+            .bearer_auth(t)
+            .send()
+    };
+    let profile = |t: &str, nick: Value| {
+        c.post(format!("{}/api/v1/worker/profile", s.base))
+            .bearer_auth(t)
+            .json(&json!({ "nick": nick }))
+            .send()
+    };
+    // only enrolled workers
+    let r = c
+        .get(format!("{}/api/v1/worker/community", s.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(profile("wkr_fake", json!("x")).await.unwrap().status(), 401);
+    // a nick is validated
+    let r = profile(&tokens[0], json!("no spaces")).await.unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        profile(&tokens[0], json!("@Zeta")).await.unwrap().status(),
+        204
+    );
+    assert_eq!(
+        profile(&tokens[1], json!(null)).await.unwrap().status(),
+        204
+    );
+
+    let v: Value = community(&tokens[0]).await.unwrap().json().await.unwrap();
+    assert_eq!(v["enabled"], true, "shown by default");
+    let online = v["online"].as_array().unwrap();
+    assert_eq!(online.len(), 2);
+    assert_eq!(online[0]["nick"], "Zeta");
+    assert_eq!(online[0]["you"], true);
+    assert!(online[1]["nick"].is_null());
+    assert_eq!(online[1]["you"], false);
+    // cached for everyone: a nick change shows after the cache period
+    let first_at = v["generated_at"].clone();
+    profile(&tokens[1], json!("other")).await.unwrap();
+    let v: Value = community(&tokens[1]).await.unwrap().json().await.unwrap();
+    assert_eq!(v["generated_at"], first_at);
+    assert!(v["online"][1]["nick"].is_null());
+    assert_eq!(v["online"][1]["you"], true, "marked per requester");
+    // the admin panel shows nicks and can hide the view at once
+    let workers: Value = admin_get("/workers")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut nicks: Vec<_> = workers["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["nick"].as_str().unwrap().to_string())
+        .collect();
+    nicks.sort();
+    assert_eq!(nicks, ["Zeta", "other"]);
+    let st: Value = admin_get("/settings")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["community_visible"], true);
+    let r = admin_post("/settings")
+        .json(&json!({"community_visible": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    let v: Value = community(&tokens[0]).await.unwrap().json().await.unwrap();
+    assert_eq!(v["enabled"], false);
+    assert!(v["online"].as_array().unwrap().is_empty());
+    let st: Value = admin_get("/settings")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["community_visible"], false);
+    // saving other settings keeps the choice
+    admin_post("/settings")
+        .json(&json!({"latest_worker_version": "0.1.2"}))
+        .send()
+        .await
+        .unwrap();
+    let st: Value = admin_get("/settings")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["community_visible"], false);
+    admin_post("/settings")
+        .json(&json!({"community_visible": true}))
+        .send()
+        .await
+        .unwrap();
+    let v: Value = community(&tokens[0]).await.unwrap().json().await.unwrap();
+    assert_eq!(v["enabled"], true);
+    // recomputed after the change; nicks ignore case when sorting
+    assert_eq!(v["online"][0]["nick"], "other");
+    assert_eq!(v["online"][1]["nick"], "Zeta");
+    // a heartbeat's resolved file names give the job its title
+    admin_post("/jobs/import")
+        .json(&json!({"kind": "movie", "text": "78,https://hoster.example/a,0,1080p,spa"}))
+        .send()
+        .await
+        .unwrap();
+    let claim: Value = c
+        .post(format!("{}/api/v1/worker/claim", s.base))
+        .bearer_auth(&tokens[0])
+        .json(&json!({"protocol_version": 1}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a = &claim["assignment"];
+    let r = c
+        .post(format!("{}/api/v1/worker/heartbeat", s.base))
+        .bearer_auth(&tokens[0])
+        .json(&json!({"assignment_id": a["assignment_id"], "lease_token": a["lease_token"],
+            "progress": {"bytes_total": 10, "bytes_confirmed": 5, "bytes_downloaded": 5, "bytes_uploaded": 6, "segments_total": 2, "segments_confirmed": 1},
+            "resolved": {"source_id": null, "files": [{"name": "sample.mkv", "size": 1}, {"name": "Film.2020.mkv", "size": 9}]}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    // hide/show again only to drop the cache
+    for v in [false, true] {
+        admin_post("/settings")
+            .json(&json!({"community_visible": v}))
+            .send()
+            .await
+            .unwrap();
+    }
+    let v: Value = community(&tokens[0]).await.unwrap().json().await.unwrap();
+    assert_eq!(v["online"][0]["uploads"][0]["title"], "Film.2020.mkv");
+    assert_eq!(v["catalog"]["active"], 1);
+    // reading the view or sharing a nick does not count as activity (an app
+    // left open on Home must not look online); working does
+    let last_seen = || async {
+        let w: Value = admin_get("/workers")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        w["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["last_seen"].as_i64().unwrap())
+            .max()
+            .unwrap()
+    };
+    let before = last_seen().await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    community(&tokens[1]).await.unwrap();
+    profile(&tokens[1], json!("other")).await.unwrap();
+    assert_eq!(last_seen().await, before);
+    c.get(format!("{}/api/v1/worker/overview", s.base))
+        .bearer_auth(&tokens[1])
+        .send()
+        .await
+        .unwrap();
+    assert!(last_seen().await > before);
+}

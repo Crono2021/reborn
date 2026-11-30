@@ -1767,6 +1767,7 @@ dependencies = [
  "memory-stats",
  "reborn-core",
  "reborn-nzb",
+ "reborn-protocol",
  "reborn-transfer",
  "reborn-worker",
  "rpassword",
@@ -1869,6 +1870,7 @@ name = "reborn-protocol"
 version = "0.1.2"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]

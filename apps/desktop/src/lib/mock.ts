@@ -11,7 +11,7 @@ export function installMocks() {
     version: 1, language: "es", usenet_profiles: [], active_usenet_profile: null, naming: "original",
     limits: { download: 0, upload: 5_000_000, buffer_budget: 67108864, max_concurrent_jobs: 1 },
     schedule: { break_after_job_minutes: 5, break_after_bytes: null, break_after_active_minutes: null, break_minutes: null, max_active_minutes_per_day: null, daily_download_limit: 200e9, daily_upload_limit: null, allowed_windows: [{ start: "01:00:00", end: "08:00:00" }], allowed_days: [], timezone: "Europe/Madrid" },
-    coordinator: { enabled: false, url: null, worker_id: null, consent_at: null }, output_dir: null,
+    coordinator: { enabled: false, url: null, worker_id: null, consent_at: null }, output_dir: null, nick: "zeta",
   };
   const t0 = Date.now();
   mockIPC((cmd) => {
@@ -35,6 +35,39 @@ export function installMocks() {
             network_at: Math.floor(Date.now() / 1000), premium: true, premium_until: Math.floor(Date.now() / 1000) + 40 * 86400, premium_checked_at: Math.floor(Date.now() / 1000),
           },
         };
+      case "network_community": {
+        const now = Math.floor(Date.now() / 1000);
+        const up = (title: string | null, total: number, frac: number) => ({ title, bytes_total: total, bytes_confirmed: Math.min(total, Math.round(total * frac + el * 20e6)) });
+        return {
+          enabled: true, generated_at: now, upload_bytes_per_sec: 155e6 + Math.round(Math.sin(el / 5) * 4e6),
+          total_bytes_uploaded: 151.5e12, total_jobs_completed: 1284,
+          catalog: { done: 1284, active: 10, pending: 402 }, online_count: 6,
+          online: [
+            { nick: "zeta", you: true, status: "transferring", upload_bytes_per_sec: 46.9e6, uploads: [up("Sintel.2010.2160p.mkv", 4.5e9, 0.64), up("Spring.2019.1080p.mkv", 1.2e9, 0.2)] },
+            { nick: "marta_ul", you: false, status: "transferring", upload_bytes_per_sec: 36.2e6, uploads: [up("Tears.of.Steel.2012.1080p.mkv", 6.1e9, 0.31)] },
+            { nick: "kiko88", you: false, status: "transferring", upload_bytes_per_sec: 26.3e6, uploads: [up("Big.Buck.Bunny.2008.1080p.mkv", 0.9e9, 0.92)] },
+            { nick: "lauraNZ", you: false, status: "transferring", upload_bytes_per_sec: 21.2e6, uploads: [up(null, 0, 0)] },
+            { nick: "n0va", you: false, status: "resting", upload_bytes_per_sec: 0, uploads: [] },
+            { nick: null, you: false, status: "available", upload_bytes_per_sec: 0, uploads: [] },
+          ],
+          ranking: [
+            { position: 1, nick: "zeta", you: true, bytes_uploaded: 41.7e12, jobs_completed: 268 },
+            { position: 2, nick: "marta_ul", you: false, bytes_uploaded: 38.2e12, jobs_completed: 245 },
+            { position: 3, nick: "kiko88", you: false, bytes_uploaded: 22.9e12, jobs_completed: 147 },
+            { position: 4, nick: "pepeloco", you: false, bytes_uploaded: 18.5e12, jobs_completed: 120 },
+            { position: 5, nick: null, you: false, bytes_uploaded: 14.1e12, jobs_completed: 91 },
+            { position: 6, nick: "lauraNZ", you: false, bytes_uploaded: 12.0e12, jobs_completed: 77 },
+            { position: 7, nick: "n0va", you: false, bytes_uploaded: 4.1e12, jobs_completed: 39 },
+          ],
+          recent: [
+            { title: "Coffee.Run.2020.1080p.mkv", nick: "kiko88", completed_at: now - 240 },
+            { title: "Sprite.Fright.2021.2160p.mkv", nick: "marta_ul", completed_at: now - 720 },
+            { title: "Wing.It.2023.1080p.mkv", nick: "zeta", completed_at: now - 1500 },
+            { title: "Charge.2022.1080p.mkv", nick: null, completed_at: now - 1860 },
+            { title: "Caminandes.Llamigos.2016.1080p.mkv", nick: "n0va", completed_at: now - 2880 },
+          ],
+        };
+      }
       case "get_config": return cfg;
       case "save_config": return null;
       case "set_secret": return null;

@@ -69,6 +69,11 @@ regresión:
 ## Límites conocidos
 
 - Nombres aleatorios ocultan el nombre, no el contenido (no se cifra en el MVP).
+- Con la comunidad activada (D31, por defecto), cada colaborador ve el apodo
+  de los demás, lo que suben (nombre del archivo principal) y lo subido; nunca
+  nombres de equipo, ids, enlaces ni cuentas. El apodo lo elige cada uno y
+  puede no ponerlo. Cualquiera puede usar el mismo apodo que otro (no es una
+  identidad verificada). El administrador lo apaga en Ajustes.
 - El manifiesto privado contiene los nombres originales: debe protegerse.
 - El coordinador no implementa TLS propio: debe ir detrás de un proxy HTTPS.
 - Ver casos de duplicado residuales en docs/architecture.md.

@@ -111,6 +111,14 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   login de administración OK (contraseña correcta 200, incorrecta 401).
   Aún sin workers reales conectados.
 
+- **Comunidad en el Inicio** (D31): apodo, colaboradores conectados, velocidad
+  de toda la red, ranking y progreso del catálogo. Pruebas: unitarias del
+  coordinador (agrupación por apodo, anónimos, velocidad entre heartbeats,
+  títulos, ranking con el propio puesto, interruptor), HTTP (perfil, caché,
+  interruptor) y extremo a extremo con un worker real contra NNTP simulado.
+  Carga medida: 300 000 trabajos y 300 equipos → cálculo ~60 ms, 200
+  peticiones simultáneas en 1 s, 13 MB de RAM.
+
 ## Pendiente (sin bloqueo)
 
 - Verificación completa de coincidencias descargando en streaming desde la UI

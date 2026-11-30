@@ -1,7 +1,7 @@
 import { Button, Card, CardTitle, Input, Label } from "@reborn/ui";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ipc, units, type WorkerConfig } from "../lib/ipc";
+import { ipc, normalizeNick, units, type WorkerConfig } from "../lib/ipc";
 
 type Unit = "KB/s" | "MB/s" | "Mbps";
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
@@ -38,8 +38,12 @@ export default function Settings({ onSaved }: { onSaved: () => void }) {
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [newKey, setNewKey] = useState("");
   const [newPass, setNewPass] = useState("");
+  const [nickText, setNickText] = useState("");
   useEffect(() => {
-    ipc.getConfig().then(setCfg);
+    ipc.getConfig().then((c) => {
+      setCfg(c);
+      setNickText(c.nick ?? "");
+    });
   }, []);
   if (!cfg) return null;
   const s = cfg.schedule;
@@ -49,9 +53,16 @@ export default function Settings({ onSaved }: { onSaved: () => void }) {
   const setP = (patch: Partial<NonNullable<typeof profile>>) =>
     profile && setCfg({ ...cfg, usenet_profiles: cfg.usenet_profiles.map((p) => (p.name === profile.name ? { ...p, ...patch } : p)) });
 
+  const nick = normalizeNick(nickText);
   const save = async () => {
+    if (nick === undefined) {
+      setMsg({ ok: false, text: t("nick.invalid") });
+      return;
+    }
     try {
-      await ipc.saveConfig(cfg);
+      await ipc.saveConfig({ ...cfg, nick });
+      setCfg({ ...cfg, nick });
+      setNickText(nick ?? "");
       if (newKey) await ipc.setSecret("alldebrid", newKey).catch((e) => (String(e) === "no_keyring" ? undefined : Promise.reject(e)));
       if (newPass && profile) await ipc.setSecret("usenet", newPass, profile.name).catch((e) => (String(e) === "no_keyring" ? undefined : Promise.reject(e)));
       setNewKey("");
@@ -79,6 +90,30 @@ export default function Settings({ onSaved }: { onSaved: () => void }) {
 
   return (
     <div className="max-w-3xl space-y-4">
+      <Card>
+        <CardTitle>{t("nick.title")}</CardTitle>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <Label htmlFor="nick">{t("nick.label")}</Label>
+            <div className="flex items-center gap-1">
+              <span className="text-slate-400" aria-hidden="true">
+                @
+              </span>
+              <Input id="nick" autoComplete="off" maxLength={40} value={nickText} aria-invalid={nick === undefined} onChange={(e) => setNickText(e.target.value)} />
+            </div>
+            <p className={`mt-1 text-xs ${nick === undefined ? "text-red-600" : "text-slate-500"}`}>{nick === undefined ? t("nick.invalid") : t("nick.help")}</p>
+          </div>
+          <div>
+            <div className="mb-1 text-sm font-medium text-slate-700 dark:text-slate-300">{t("nick.preview")}</div>
+            <div className="flex items-center gap-2 rounded-md border border-slate-200 p-2 dark:border-slate-800">
+              <span aria-hidden="true" className="flex size-8 items-center justify-center rounded-full bg-sky-500 text-sm font-bold text-white">
+                {nick ? [...nick][0].toUpperCase() : "?"}
+              </span>
+              <span className="truncate font-medium">{nick === undefined ? "…" : nick || t("comm.anonymous")}</span>
+            </div>
+          </div>
+        </div>
+      </Card>
       <Card>
         <CardTitle>{t("set.speed")}</CardTitle>
         <div className="grid gap-3 sm:grid-cols-3">

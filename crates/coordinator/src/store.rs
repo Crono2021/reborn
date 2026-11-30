@@ -144,7 +144,32 @@ CREATE INDEX jobs_created ON jobs(created_at);
 CREATE INDEX jobs_kind_created ON jobs(kind, created_at);
 CREATE INDEX jobs_state_created ON jobs(state, created_at);
 "#,
+    // Community view (D31): the nick each worker chooses (`nick_key` is its
+    // lowercase form and groups the computers of one collaborator), the
+    // upload speed measured between heartbeats, and a display title per job
+    // (the main file name the worker reports).
+    r#"
+ALTER TABLE workers ADD COLUMN nick TEXT;
+ALTER TABLE workers ADD COLUMN nick_key TEXT;
+-- NULL = no figure yet (also for uploads already running when upgrading)
+ALTER TABLE assignments ADD COLUMN hb_bytes_uploaded INTEGER;
+ALTER TABLE assignments ADD COLUMN upload_bps INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN title TEXT;
+CREATE INDEX jobs_completed_at ON jobs(state, completed_at);
+CREATE INDEX catalog_job ON catalog_files(job_id);
+"#,
 ];
+
+/// Setting that hides the community view from workers (absent = shown).
+pub const KEY_COMMUNITY_HIDDEN: &str = "community_hidden";
+/// Ranking entries returned (the requester's own entry is added if lower).
+pub const RANKING_LIMIT: usize = 50;
+/// Online collaborators returned.
+pub const ONLINE_LIMIT: usize = 100;
+/// Latest completed jobs returned.
+pub const RECENT_LIMIT: usize = 8;
+/// Longest job title kept (characters).
+const MAX_TITLE_CHARS: usize = 200;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -293,6 +318,8 @@ pub struct JobRow {
 pub struct WorkerRow {
     pub id: String,
     pub name: String,
+    /// Nick shown to other collaborators (chosen by the worker).
+    pub nick: Option<String>,
     pub platform: String,
     pub app_version: String,
     pub status: String,
@@ -348,6 +375,88 @@ pub struct Stats {
     pub estimated_bytes_saved: i64,
 }
 
+/// Community figures (see [`reborn_protocol::CommunityOverview`]) with each
+/// collaborator's grouping key, so one computation can be cached and then
+/// shown to every requester with its own entries marked as "you".
+#[derive(Debug, Clone, Default)]
+pub struct CommunitySnapshot {
+    pub enabled: bool,
+    pub generated_at: i64,
+    pub upload_bytes_per_sec: u64,
+    pub total_bytes_uploaded: u64,
+    pub total_jobs_completed: u64,
+    pub catalog: reborn_protocol::CatalogProgress,
+    /// (key, collaborator), already sorted.
+    online: Vec<(String, reborn_protocol::OnlineCollaborator)>,
+    /// (key, entry) for every collaborator with uploads, already sorted.
+    ranking: Vec<(String, reborn_protocol::RankingEntry)>,
+    recent: Vec<reborn_protocol::RecentUpload>,
+    /// worker id → (online key, ranking key).
+    keys: std::collections::HashMap<String, (String, String)>,
+}
+
+/// Ranking key of every worker without a nick (grouped in one entry).
+const ANONYMOUS: &str = "anon";
+
+/// Order of availability states, most available first.
+fn availability_rank(status: &str) -> u8 {
+    match status {
+        "transferring" => 0,
+        "available" => 1,
+        "resting" => 2,
+        "outside_schedule" => 3,
+        "quota_reached" => 4,
+        "paused" => 5,
+        _ => 6,
+    }
+}
+
+impl CommunitySnapshot {
+    /// What `worker_id` sees: the first entries of each list, its own
+    /// entries marked, and its own ranking/online entry appended when it
+    /// is not among the first ones.
+    pub fn view(&self, worker_id: &str) -> reborn_protocol::CommunityOverview {
+        let (online_key, rank_key) = self
+            .keys
+            .get(worker_id)
+            .cloned()
+            .unwrap_or_else(|| (format!("w:{worker_id}"), ANONYMOUS.to_string()));
+        fn pick<T: Clone>(
+            all: &[(String, T)],
+            limit: usize,
+            me: &str,
+            mark: impl Fn(&mut T),
+        ) -> Vec<T> {
+            let mut out: Vec<T> = Vec::with_capacity(limit.min(all.len()) + 1);
+            for (i, (k, v)) in all.iter().enumerate() {
+                if i < limit || k == me {
+                    let mut v = v.clone();
+                    if k == me {
+                        mark(&mut v);
+                    }
+                    out.push(v);
+                    if i >= limit {
+                        break;
+                    }
+                }
+            }
+            out
+        }
+        reborn_protocol::CommunityOverview {
+            enabled: self.enabled,
+            generated_at: self.generated_at,
+            upload_bytes_per_sec: self.upload_bytes_per_sec,
+            total_bytes_uploaded: self.total_bytes_uploaded,
+            total_jobs_completed: self.total_jobs_completed,
+            catalog: self.catalog.clone(),
+            online_count: self.online.len() as u64,
+            online: pick(&self.online, ONLINE_LIMIT, &online_key, |c| c.you = true),
+            ranking: pick(&self.ranking, RANKING_LIMIT, &rank_key, |r| r.you = true),
+            recent: self.recent.clone(),
+        }
+    }
+}
+
 pub struct ClaimedAssignment {
     pub assignment: reborn_protocol::Assignment,
 }
@@ -397,6 +506,24 @@ static JOB_COLS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 
 fn invalid_meta(p: Problem) -> StoreError {
     StoreError::Invalid(format!("invalid {}", p.as_str()))
+}
+
+/// A title fit to show to other collaborators: no control or bidirectional
+/// override characters, trimmed, bounded. `None` if nothing is left.
+fn clean_title(s: &str) -> Option<String> {
+    let t: String = s
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(MAX_TITLE_CHARS)
+        .collect();
+    let t = t.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+fn saturating_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
 }
 
 fn kind_at(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<Kind>> {
@@ -561,6 +688,258 @@ impl Store {
                 &[&day_start],
             )?,
             latest_worker_version: latest,
+        })
+    }
+
+    /// Everything the community view shows (see [`CommunitySnapshot`]).
+    /// A handful of indexed queries; the API caches the result for a few
+    /// seconds, so its cost does not grow with the number of viewers.
+    pub fn community(&self, now: i64, offline_after: i64) -> Result<CommunitySnapshot, StoreError> {
+        use reborn_protocol::{ActiveUpload, OnlineCollaborator, RankingEntry, RecentUpload};
+        use std::collections::HashMap;
+        let c = self.conn.lock().unwrap();
+        let hidden = c
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [KEY_COMMUNITY_HIDDEN],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some_and(|v| v == "1");
+        if hidden {
+            return Ok(CommunitySnapshot {
+                generated_at: now,
+                ..Default::default()
+            });
+        }
+        let to_u64 = |v: i64| v.max(0) as u64;
+
+        // Workers: grouping keys, totals, ranking and who is online.
+        struct W {
+            id: String,
+            nick: Option<String>,
+            nick_key: Option<String>,
+            status: String,
+            online: bool,
+        }
+        let mut workers = vec![];
+        let mut ranking: HashMap<String, (Option<String>, i64, u64, u64)> = HashMap::new();
+        let (mut total_bytes, mut total_jobs) = (0u64, 0u64);
+        {
+            let mut st = c.prepare(
+                "SELECT id, nick, nick_key, status, last_seen, revoked, bytes_uploaded, jobs_completed
+                 FROM workers",
+            )?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let w = W {
+                    id: r.get(0)?,
+                    nick: r.get(1)?,
+                    nick_key: r.get(2)?,
+                    status: r.get(3)?,
+                    online: r.get::<_, i64>(5)? == 0 && r.get::<_, i64>(4)? > now - offline_after,
+                };
+                let last_seen: i64 = r.get(4)?;
+                let (bytes, jobs) = (to_u64(r.get(6)?), to_u64(r.get(7)?));
+                total_bytes = total_bytes.saturating_add(bytes);
+                total_jobs = total_jobs.saturating_add(jobs);
+                let key = w
+                    .nick_key
+                    .as_ref()
+                    .map_or_else(|| ANONYMOUS.to_string(), |k| format!("n:{k}"));
+                let e = ranking.entry(key).or_insert((None, i64::MIN, 0, 0));
+                // shown as the nick of the group's most recently seen computer
+                if w.nick.is_some() && last_seen > e.1 {
+                    e.0 = w.nick.clone();
+                    e.1 = last_seen;
+                }
+                e.2 = e.2.saturating_add(bytes);
+                e.3 = e.3.saturating_add(jobs);
+                workers.push(w);
+            }
+        }
+        let mut ranking: Vec<(String, RankingEntry)> = ranking
+            .into_iter()
+            .filter(|(_, (_, _, bytes, jobs))| *bytes > 0 || *jobs > 0)
+            .map(|(k, (nick, _, bytes, jobs))| {
+                let nick = if k == ANONYMOUS { None } else { nick };
+                (
+                    k,
+                    RankingEntry {
+                        position: 0,
+                        nick,
+                        you: false,
+                        bytes_uploaded: bytes,
+                        jobs_completed: jobs,
+                    },
+                )
+            })
+            .collect();
+        ranking.sort_by(|(ka, a), (kb, b)| {
+            b.bytes_uploaded
+                .cmp(&a.bytes_uploaded)
+                .then(b.jobs_completed.cmp(&a.jobs_completed))
+                .then(ka.cmp(kb))
+        });
+        for (i, (_, e)) in ranking.iter_mut().enumerate() {
+            e.position = i as u64 + 1;
+        }
+
+        // Uploads in progress, with the speed measured between heartbeats
+        // (a figure older than three heartbeats no longer counts).
+        let fresh_after = now - 3 * self.settings.heartbeat_secs as i64;
+        let mut uploads: HashMap<String, (u64, Vec<(i64, ActiveUpload)>)> = HashMap::new();
+        let mut network_bps = 0u64;
+        {
+            let mut st = c.prepare(
+                "SELECT a.worker_id, a.upload_bps, a.last_heartbeat, j.title, j.bytes_total, j.bytes_confirmed,
+                    a.assigned_at
+                 FROM assignments a JOIN jobs j ON j.id = a.job_id
+                 WHERE a.state = 'active' AND a.expires_at > ?1",
+            )?;
+            let mut rows = st.query([now])?;
+            while let Some(r) = rows.next()? {
+                let worker: String = r.get(0)?;
+                let fresh = r
+                    .get::<_, Option<i64>>(2)?
+                    .is_some_and(|t| t >= fresh_after);
+                let bps = if fresh { to_u64(r.get(1)?) } else { 0 };
+                network_bps = network_bps.saturating_add(bps);
+                let e = uploads.entry(worker).or_default();
+                e.0 = e.0.saturating_add(bps);
+                e.1.push((
+                    r.get(6)?,
+                    ActiveUpload {
+                        title: r.get(3)?,
+                        bytes_total: to_u64(r.get(4)?),
+                        bytes_confirmed: to_u64(r.get(5)?),
+                    },
+                ));
+            }
+        }
+
+        // Online collaborators, grouped by nick (anonymous computers apart).
+        let mut keys = HashMap::with_capacity(workers.len());
+        let mut online: HashMap<String, (OnlineCollaborator, Vec<(i64, ActiveUpload)>)> =
+            HashMap::new();
+        for w in workers {
+            let (online_key, rank_key) = match &w.nick_key {
+                Some(k) => (format!("n:{k}"), format!("n:{k}")),
+                None => (format!("w:{}", w.id), ANONYMOUS.to_string()),
+            };
+            keys.insert(w.id.clone(), (online_key.clone(), rank_key));
+            if !w.online {
+                continue;
+            }
+            let (bps, ups) = uploads.remove(&w.id).unwrap_or_default();
+            let (e, all_ups) = online.entry(online_key).or_insert_with(|| {
+                (
+                    OnlineCollaborator {
+                        nick: w.nick.clone(),
+                        you: false,
+                        status: String::new(),
+                        upload_bytes_per_sec: 0,
+                        uploads: vec![],
+                    },
+                    vec![],
+                )
+            });
+            e.upload_bytes_per_sec = e.upload_bytes_per_sec.saturating_add(bps);
+            all_ups.extend(ups);
+            // the most available state among the collaborator's computers
+            // ("transferring" without an upload in progress = available)
+            let status = if w.status == "transferring" {
+                "available".to_string()
+            } else {
+                w.status
+            };
+            if e.status.is_empty() || availability_rank(&status) < availability_rank(&e.status) {
+                e.status = status;
+            }
+        }
+        let mut online: Vec<(String, OnlineCollaborator)> = online
+            .into_iter()
+            .map(|(k, (mut v, mut ups))| {
+                ups.sort_by_key(|(at, _)| *at);
+                v.uploads = ups.into_iter().map(|(_, u)| u).collect();
+                if !v.uploads.is_empty() {
+                    v.status = "transferring".into();
+                }
+                (k, v)
+            })
+            .collect();
+        // uploading first (fastest first), then the most available, then by
+        // nick, ignoring case (the key is "n:" + lowercase nick; anonymous
+        // computers last)
+        online.sort_by(|(ka, a), (kb, b)| {
+            availability_rank(&a.status)
+                .cmp(&availability_rank(&b.status))
+                .then(b.upload_bytes_per_sec.cmp(&a.upload_bytes_per_sec))
+                .then(a.nick.is_none().cmp(&b.nick.is_none()))
+                .then(ka.cmp(kb))
+        });
+
+        // One indexed count per state: ~10× faster than one pass over every
+        // job evaluating the state of each (35 ms vs 360 ms, 300 000 jobs).
+        let mut catalog = reborn_protocol::CatalogProgress::default();
+        {
+            let mut st = c.prepare_cached("SELECT COUNT(*) FROM jobs WHERE state = ?1")?;
+            for (state, done, active) in [
+                ("completed", true, false),
+                ("reused", true, false),
+                ("assigned", false, true),
+                ("running", false, true),
+                ("pending", false, false),
+                ("retrying", false, false),
+                ("resolving", false, false),
+                ("searching", false, false),
+                ("awaiting_verification", false, false),
+                ("paused", false, false),
+            ] {
+                let n = to_u64(st.query_row([state], |r| r.get(0))?);
+                let slot = if done {
+                    &mut catalog.done
+                } else if active {
+                    &mut catalog.active
+                } else {
+                    &mut catalog.pending
+                };
+                *slot += n;
+            }
+        }
+        let recent = {
+            let mut st = c.prepare(
+                // jobs completed before titles existed (D31): their largest file
+                "SELECT COALESCE(j.title, (SELECT c.original_name FROM catalog_files c
+                        WHERE c.job_id = j.id ORDER BY c.size DESC LIMIT 1)),
+                    w.nick, j.completed_at
+                 FROM jobs j LEFT JOIN workers w ON w.id = j.worker_id
+                 WHERE j.state = 'completed' AND j.completed_at IS NOT NULL
+                 ORDER BY j.completed_at DESC LIMIT ?1",
+            )?;
+            st.query_map([RECENT_LIMIT as i64], |r| {
+                Ok(RecentUpload {
+                    title: r
+                        .get::<_, Option<String>>(0)?
+                        .as_deref()
+                        .and_then(clean_title),
+                    nick: r.get(1)?,
+                    completed_at: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(CommunitySnapshot {
+            enabled: true,
+            generated_at: now,
+            upload_bytes_per_sec: network_bps,
+            total_bytes_uploaded: total_bytes,
+            total_jobs_completed: total_jobs,
+            catalog,
+            online,
+            ranking,
+            recent,
+            keys,
         })
     }
 
@@ -1042,6 +1421,17 @@ impl Store {
 
     /// Resolves a worker token to a non-revoked worker id and records last_seen.
     pub fn authenticate_worker(&self, token: &str, now: i64) -> Result<String, StoreError> {
+        self.authenticate_worker_touch(token, Some(now))
+    }
+
+    /// Like [`Store::authenticate_worker`], but `last_seen` is only recorded
+    /// with `Some(now)`: looking at the community view (the app's Home) is
+    /// not working, and must not make an idle computer appear online.
+    pub fn authenticate_worker_touch(
+        &self,
+        token: &str,
+        now: Option<i64>,
+    ) -> Result<String, StoreError> {
         let c = self.conn.lock().unwrap();
         let id: Option<String> = c
             .query_row(
@@ -1051,10 +1441,12 @@ impl Store {
             )
             .optional()?;
         let id = id.ok_or(StoreError::Unauthorized)?;
-        c.execute(
-            "UPDATE workers SET last_seen = ?2 WHERE id = ?1",
-            params![id, now],
-        )?;
+        if let Some(now) = now {
+            c.execute(
+                "UPDATE workers SET last_seen = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+        }
         Ok(id)
     }
 
@@ -1070,6 +1462,22 @@ impl Store {
             "UPDATE workers SET status = ?2, status_detail = ?3, last_seen = ?4 WHERE id = ?1",
             params![id, status, detail, now],
         )?;
+        Ok(())
+    }
+
+    /// Sets (`Some`) or clears (`None`) the nick a worker shows to other
+    /// collaborators. Validated with [`reborn_protocol::normalize_nick`].
+    pub fn set_worker_nick(&self, id: &str, nick: Option<&str>) -> Result<(), StoreError> {
+        let nick = reborn_protocol::normalize_nick(nick.unwrap_or(""))
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let key = nick.as_deref().map(str::to_lowercase);
+        let n = self.conn.lock().unwrap().execute(
+            "UPDATE workers SET nick = ?2, nick_key = ?3 WHERE id = ?1",
+            params![id, nick, key],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
         Ok(())
     }
 
@@ -1108,7 +1516,7 @@ impl Store {
         let c = self.conn.lock().unwrap();
         let mut st = c.prepare(
             "SELECT id, name, platform, app_version, status, status_detail, revoked, last_seen, created_at,
-                    bytes_downloaded, bytes_uploaded, jobs_completed, jobs_failed FROM workers ORDER BY created_at",
+                    bytes_downloaded, bytes_uploaded, jobs_completed, jobs_failed, nick FROM workers ORDER BY created_at",
         )?;
         let rows = st.query_map([], |r| {
             let last_seen: i64 = r.get(7)?;
@@ -1131,6 +1539,7 @@ impl Store {
                 bytes_uploaded: r.get(10)?,
                 jobs_completed: r.get(11)?,
                 jobs_failed: r.get(12)?,
+                nick: r.get(13)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1284,18 +1693,60 @@ impl Store {
         source_id: Option<&str>,
         now: i64,
     ) -> Result<(i64, Option<reborn_protocol::StopReason>), StoreError> {
+        self.heartbeat_titled(
+            worker_id,
+            assignment_id,
+            lease_token,
+            p,
+            source_id,
+            None,
+            now,
+        )
+    }
+
+    /// [`Store::heartbeat`] that also records the job's display title (the
+    /// main file name, kept from the first report that has one).
+    #[allow(clippy::too_many_arguments)]
+    pub fn heartbeat_titled(
+        &self,
+        worker_id: &str,
+        assignment_id: &str,
+        lease_token: &str,
+        p: &reborn_protocol::ProgressReport,
+        source_id: Option<&str>,
+        title: Option<&str>,
+        now: i64,
+    ) -> Result<(i64, Option<reborn_protocol::StopReason>), StoreError> {
+        let title = title.and_then(clean_title);
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let job = Self::check_lease(&tx, worker_id, assignment_id, lease_token, now)?;
         let expires = now + self.settings.lease_secs;
+        // Upload speed since the previous heartbeat (or since the assignment
+        // started). Same second: keep the last figure; the counter went back
+        // (the worker restarted the file), or a heartbeat but no counter yet
+        // (an upload running when the coordinator was upgraded): unknown, 0.
         tx.execute(
-            "UPDATE assignments SET expires_at = ?2, last_heartbeat = ?3 WHERE id = ?1",
-            params![assignment_id, expires, now],
+            "UPDATE assignments SET expires_at = ?2, last_heartbeat = ?3,
+                upload_bps = CASE
+                    WHEN last_heartbeat IS NOT NULL AND hb_bytes_uploaded IS NULL THEN 0
+                    WHEN ?3 = COALESCE(last_heartbeat, assigned_at) THEN upload_bps
+                    WHEN ?3 > COALESCE(last_heartbeat, assigned_at) AND ?4 >= COALESCE(hb_bytes_uploaded, 0)
+                        THEN (?4 - COALESCE(hb_bytes_uploaded, 0)) / (?3 - COALESCE(last_heartbeat, assigned_at))
+                    ELSE 0 END,
+                hb_bytes_uploaded = ?4
+             WHERE id = ?1",
+            params![
+                assignment_id,
+                expires,
+                now,
+                saturating_i64(p.bytes_uploaded)
+            ],
         )?;
         tx.execute(
             "UPDATE jobs SET state = 'running', bytes_total = ?2, bytes_confirmed = ?3, updated_at = ?4,
-                source_id = COALESCE(?5, source_id) WHERE id = ?1",
-            params![job, p.bytes_total as i64, p.bytes_confirmed as i64, now, source_id],
+                source_id = COALESCE(?5, source_id), title = COALESCE(title, ?6) WHERE id = ?1",
+            params![job, p.bytes_total as i64, p.bytes_confirmed as i64, now, source_id, title],
         )?;
         // Content already published by another job (same provider id)?
         let mut stop = None;
@@ -1409,10 +1860,17 @@ impl Store {
             "UPDATE assignments SET state = 'completed', ended_at = ?2 WHERE id = ?1",
             params![req.assignment_id, now],
         )?;
+        // Display title: the main (largest) file, unless a heartbeat set one.
+        let title = req
+            .files
+            .iter()
+            .max_by_key(|f| f.size)
+            .and_then(|f| clean_title(&f.original_name));
         tx.execute(
             "UPDATE jobs SET state = 'completed', nzb_id = ?2, completed_at = ?3, updated_at = ?3,
-                source_id = COALESCE(?4, source_id), bytes_confirmed = bytes_total WHERE id = ?1",
-            params![job, nzb_id, now, req.source_id],
+                source_id = COALESCE(?4, source_id), bytes_confirmed = bytes_total,
+                title = COALESCE(title, ?5) WHERE id = ?1",
+            params![job, nzb_id, now, req.source_id, title],
         )?;
         tx.execute(
             "UPDATE workers SET jobs_completed = jobs_completed + 1, bytes_downloaded = bytes_downloaded + ?2,
