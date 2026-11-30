@@ -64,8 +64,6 @@ export interface UsenetProfile {
   newsgroups: string[];
   segment_size: number;
   ca_pem?: string | null;
-  poster: string;
-  message_id_domain: string;
 }
 export interface TimeWindow {
   start: string;

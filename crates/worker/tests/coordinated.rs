@@ -74,8 +74,6 @@ async fn worker(
         newsgroups: vec!["alt.binaries.test".into()],
         segment_size: ByteSize(100_000),
         ca_pem: None,
-        poster: "t <t@reborn.invalid>".into(),
-        message_id_domain: "reborn.invalid".into(),
     });
     cfg.active_usenet_profile = Some("main".into());
     cfg.limits.buffer_budget = ByteSize(4 * 1024 * 1024);

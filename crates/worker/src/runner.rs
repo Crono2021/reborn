@@ -201,8 +201,6 @@ impl WorkerContext {
             buffer_budget: self.config.limits.buffer_budget.0,
             nntp_connections: p.max_connections,
             newsgroups: p.newsgroups.clone(),
-            poster: p.poster.clone(),
-            message_id_domain: p.message_id_domain.clone(),
             naming: self.config.naming,
             ..Default::default()
         };

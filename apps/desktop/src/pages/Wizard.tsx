@@ -63,8 +63,6 @@ export default function Wizard({ onDone, keyring }: { onDone: () => void; keyrin
         newsgroups: [nn.group.trim()],
         segment_size: 716800,
         ca_pem: null,
-        poster: "reborn <poster@reborn.invalid>",
-        message_id_domain: "reborn.invalid",
       };
       const next = { ...cfg, usenet_profiles: [...cfg.usenet_profiles.filter((p) => p.name !== "main"), profile], active_usenet_profile: "main" };
       await ipc.saveConfig(next);

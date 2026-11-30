@@ -119,3 +119,16 @@ también en docs/security.md):
   trabajo); `reborn nzb restore` localiza cada archivo por nombre o por tamaño
   + SHA-256 y lo renombra sólo si el hash coincide.
 - El contenido no se modifica ni se cifra; se expone la extensión, no el nombre.
+
+## Remitente y Message-ID (D32)
+
+- Cada trabajo publica con una identidad aleatoria propia: `From:` (`nombre@dominio`
+  o `nombre <nombre@dominio>`) y el mismo dominio aleatorio a la derecha de
+  sus Message-ID. No hay valor fijo configurable: un remitente común a todas
+  las subidas permitiría enlazarlas buscándolo.
+- Se elige al empezar el primer archivo del trabajo y se guarda en la tabla
+  `job_identity` del checkpoint ⇒ estable en reintentos y reanudaciones; el
+  NZB (`poster`) usa el mismo valor.
+- Los Message-ID ya planificados no cambian nunca (D3): un trabajo empezado con
+  una versión anterior conserva los IDs que ya tenía y sólo los segmentos
+  nuevos usan la identidad nueva.

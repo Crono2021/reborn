@@ -38,6 +38,9 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 - `cargo test --workspace`: **139 pruebas, 0 fallos** (+1 de memoria manual).
   E2E del motor repetidas 5 veces y del modo coordinado 4 veces sin fallos.
 - `cargo clippy --workspace --all-targets -- -D warnings`: limpio.
+- Remitente y Message-ID aleatorios por trabajo (D32): pruebas de formato y
+  unicidad, persistencia en reanudación, actualización de bases de checkpoint
+  anteriores y E2E que comprueba el `From:` de cada artículo publicado.
 - `cargo deny check`: advisories, bans, licenses, sources OK (tras sustituir
   `chrono`/`chrono-tz`, marcados sin mantenimiento, por `jiff`).
 - Memoria (release, macOS arm64): 1 / 10 / 100 GB, heap vivo pico 28 / 35 /

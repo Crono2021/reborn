@@ -208,8 +208,6 @@ async fn run(cli: Cli) -> Result<(), String> {
                 newsgroups: vec![group],
                 segment_size,
                 ca_pem: None,
-                poster: "reborn <poster@reborn.invalid>".into(),
-                message_id_domain: "reborn.invalid".into(),
             };
             config.usenet_profiles.retain(|p| p.name != name);
             config.usenet_profiles.push(profile);

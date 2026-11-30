@@ -69,6 +69,9 @@ regresión:
 ## Límites conocidos
 
 - Nombres aleatorios ocultan el nombre, no el contenido (no se cifra en el MVP).
+- El remitente y el dominio del Message-ID son aleatorios por trabajo (D32),
+  así que las subidas no comparten una marca común; el proveedor de Usenet sí
+  sabe qué cuenta publica cada artículo (añade sus propias cabeceras).
 - El manifiesto privado contiene los nombres originales: debe protegerse.
 - El coordinador no implementa TLS propio: debe ir detrás de un proxy HTTPS.
 - Ver casos de duplicado residuales en docs/architecture.md.
