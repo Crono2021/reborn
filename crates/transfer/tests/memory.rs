@@ -150,15 +150,9 @@ async fn memory_stays_bounded_for_large_files() {
             )
         })
     };
-    let out = transfer_job(
-        &e,
-        "j",
-        vec![input],
-        &TransferControl::new(),
-        &[progress],
-    )
-    .await
-    .unwrap();
+    let out = transfer_job(&e, "j", vec![input], &TransferControl::new(), &[progress])
+        .await
+        .unwrap();
     let (streaming_peak, heap_peak, heap_at_end) = streaming_peak.await.unwrap();
     let elapsed = start.elapsed().as_secs_f64();
     done.store(true, Ordering::Relaxed);
