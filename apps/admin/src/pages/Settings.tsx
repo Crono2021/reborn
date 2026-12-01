@@ -63,6 +63,29 @@ export default function SettingsPage() {
         </div>
       </Card>
       <Card>
+        <CardTitle>{t("settings.community")}</CardTitle>
+        <p className="mb-3 text-sm text-slate-500">{t("settings.communityHelp")}</p>
+        <label className="flex items-center gap-2 text-sm">
+          <input
+            type="checkbox"
+            checked={s.community_visible}
+            onChange={async (e) => {
+              // saved at once, without reloading (keeps unsaved text in the other fields)
+              const v = e.target.checked;
+              setMsg(null);
+              try {
+                await api.saveSettings({ community_visible: v });
+                setS({ ...s, community_visible: v });
+                setMsg({ ok: true, text: t("settings.saved") });
+              } catch (err) {
+                setMsg({ ok: false, text: err instanceof Error ? err.message : String(err) });
+              }
+            }}
+          />
+          {t("settings.communityOn")}
+        </label>
+      </Card>
+      <Card>
         <CardTitle>{t("settings.version")}</CardTitle>
         <p className="mb-3 text-sm text-slate-500">{t("settings.versionHelp")}</p>
         <Input className="max-w-xs" value={version} placeholder="0.1.2" onChange={(e) => setVersion(e.target.value)} />

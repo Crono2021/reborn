@@ -14,6 +14,9 @@
 //! | `POST /api/v1/worker/heartbeat`   | renew lease, report progress, learn cancel|
 //! | `POST /api/v1/worker/complete`    | submit NZB + file hashes (idempotent)     |
 //! | `POST /api/v1/worker/fail`        | report failure                            |
+//! | `GET  /api/v1/worker/overview`    | aggregate network figures (no identities) |
+//! | `POST /api/v1/worker/profile`     | the nick this worker shows to others      |
+//! | `GET  /api/v1/worker/community`   | collaborators, ranking and catalog        |
 
 use serde::{Deserialize, Serialize};
 
@@ -178,6 +181,142 @@ pub struct NetworkOverview {
     pub latest_worker_version: Option<String>,
 }
 
+/// Longest nick accepted, in characters (Telegram usernames are ≤ 32).
+pub const MAX_NICK_CHARS: usize = 32;
+
+/// Why a nick was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NickError {
+    TooLong,
+    InvalidChar,
+}
+
+impl std::fmt::Display for NickError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NickError::TooLong => write!(f, "the nick is longer than {MAX_NICK_CHARS} characters"),
+            NickError::InvalidChar => {
+                f.write_str("the nick may only contain letters, digits, '_', '.' and '-'")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NickError {}
+
+/// Normalizes a nick typed by a user: surrounding spaces and one leading `@`
+/// are dropped (people paste their Telegram handle). Empty means "no nick"
+/// (`Ok(None)`). Only letters, digits, `_`, `.` and `-` are allowed, so a
+/// nick is always a single safe word wherever it is shown.
+pub fn normalize_nick(s: &str) -> Result<Option<String>, NickError> {
+    let s = s.trim();
+    let s = s.strip_prefix('@').unwrap_or(s);
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.chars().count() > MAX_NICK_CHARS {
+        return Err(NickError::TooLong);
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
+        return Err(NickError::InvalidChar);
+    }
+    Ok(Some(s.to_string()))
+}
+
+/// `POST /profile`: the nick this worker shows to other collaborators.
+/// `None` (or empty) = no nick: the worker appears as anonymous.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileRequest {
+    #[serde(default)]
+    pub nick: Option<String>,
+}
+
+/// `GET /community`: what collaborators share with each other, shown on the
+/// app's Home. The administrator can switch it off (`enabled: false`, every
+/// list empty). Nicks are chosen by each collaborator (anything, possibly
+/// invented) and are the only identity shown: never worker names, ids,
+/// links or accounts. Workers without a nick appear as anonymous (`nick:
+/// None`); in the ranking they are grouped into a single entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommunityOverview {
+    pub enabled: bool,
+    /// Unix time the figures were computed (they are cached for a few seconds).
+    pub generated_at: i64,
+    /// Upload speed of the whole network right now (sum of active uploads).
+    pub upload_bytes_per_sec: u64,
+    /// Bytes uploaded by every collaborator since the coordinator started.
+    pub total_bytes_uploaded: u64,
+    /// Jobs (films or episodes) completed by every collaborator.
+    pub total_jobs_completed: u64,
+    pub catalog: CatalogProgress,
+    /// How many collaborators are connected (`online` lists the first ones).
+    pub online_count: u64,
+    /// Collaborators connected right now, uploading ones first.
+    pub online: Vec<OnlineCollaborator>,
+    /// By bytes uploaded, highest first. When the requesting collaborator is
+    /// not among the first entries, its own entry is appended at the end.
+    pub ranking: Vec<RankingEntry>,
+    /// Latest completed jobs, newest first.
+    pub recent: Vec<RecentUpload>,
+}
+
+/// Jobs by stage (failed and cancelled jobs are not counted).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CatalogProgress {
+    /// Published, or found already published.
+    pub done: u64,
+    /// Being transferred now.
+    pub active: u64,
+    /// Waiting in the queue.
+    pub pending: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnlineCollaborator {
+    /// `None` = no nick (anonymous).
+    pub nick: Option<String>,
+    /// The collaborator making the request (any of its computers).
+    pub you: bool,
+    /// [`WorkerStatus`] as text (`available`, `resting`…; text so a newer
+    /// status never breaks an older app).
+    pub status: String,
+    /// Sum over this collaborator's computers.
+    pub upload_bytes_per_sec: u64,
+    pub uploads: Vec<ActiveUpload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveUpload {
+    /// Main file name, once the worker has resolved the link.
+    pub title: Option<String>,
+    pub bytes_total: u64,
+    pub bytes_confirmed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RankingEntry {
+    /// 1 = first.
+    pub position: u64,
+    /// `None` = every collaborator without a nick, grouped.
+    pub nick: Option<String>,
+    pub you: bool,
+    pub bytes_uploaded: u64,
+    pub jobs_completed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentUpload {
+    pub title: Option<String>,
+    /// Who uploaded it (`None` = anonymous).
+    pub nick: Option<String>,
+    pub completed_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CompletedFile {
     pub original_name: String,
@@ -230,6 +369,30 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
 #[cfg(test)]
 mod version_tests {
     use super::*;
+
+    #[test]
+    fn normalizes_nicks() {
+        assert_eq!(normalize_nick("  @Zeta_88 "), Ok(Some("Zeta_88".into())));
+        assert_eq!(normalize_nick("josé.m-1"), Ok(Some("josé.m-1".into())));
+        assert_eq!(normalize_nick(""), Ok(None));
+        assert_eq!(normalize_nick("  @ "), Ok(None));
+        assert_eq!(normalize_nick("a b"), Err(NickError::InvalidChar));
+        assert_eq!(normalize_nick("<b>"), Err(NickError::InvalidChar));
+        assert_eq!(normalize_nick("@@x"), Err(NickError::InvalidChar));
+        assert_eq!(normalize_nick("a\u{202e}b"), Err(NickError::InvalidChar));
+        assert_eq!(normalize_nick(&"ñ".repeat(32)), Ok(Some("ñ".repeat(32))));
+        assert_eq!(normalize_nick(&"x".repeat(33)), Err(NickError::TooLong));
+    }
+
+    #[test]
+    fn community_overview_tolerates_missing_fields() {
+        // An older or newer coordinator may send fewer or more fields.
+        let c: CommunityOverview =
+            serde_json::from_str(r#"{"enabled":true,"extra":1,"catalog":{"done":2}}"#).unwrap();
+        assert!(c.enabled);
+        assert_eq!(c.catalog.done, 2);
+        assert!(c.online.is_empty());
+    }
 
     #[test]
     fn compares_versions() {

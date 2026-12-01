@@ -49,6 +49,7 @@ reborn setup alldebrid                      # pide la clave sin mostrarla
 reborn setup usenet --host news.example.com --user USUARIO   # grupo: alt.binaries.flowed (cámbialo con --group)
 reborn check
 reborn transfer "https://hoster.example/archivo"   # siempre con nombres aleatorios
+reborn coordinator nick tu_apodo                # nombre visible para otros colaboradores
 reborn download salida.nzb --out ./recuperado   # verifica SHA-256
 reborn restore salida.manifest.json ./recuperado
 ```

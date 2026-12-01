@@ -177,6 +177,13 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   nombre original en la app, la CLI y la configuración. Pruebas: el motor por
   defecto no deja el nombre en cabeceras ni NZB; una configuración antigua con
   `"naming": "original"` carga y se ignora.
+- **Comunidad en el Inicio** (D31): apodo, colaboradores conectados, velocidad
+  de toda la red, ranking y progreso del catálogo. Pruebas: unitarias del
+  coordinador (agrupación por apodo, anónimos, velocidad entre heartbeats,
+  títulos, ranking con el propio puesto, interruptor), HTTP (perfil, caché,
+  interruptor) y extremo a extremo con un worker real contra NNTP simulado.
+  Carga medida: 300 000 trabajos y 300 equipos → cálculo ~60 ms, 200
+  peticiones simultáneas en 1 s, 13 MB de RAM.
 
 ## Pendiente (sin bloqueo)
 

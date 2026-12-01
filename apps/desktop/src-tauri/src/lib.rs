@@ -81,6 +81,7 @@ impl App {
         let config = WorkerConfig::load(&paths.config_file).map_err(err)?;
         let secrets = Arc::new(LayeredStore::system());
         let ctx = WorkerContext::open(paths.clone(), config, secrets.clone()).map_err(err)?;
+        ctx.status.want_nick(ctx.config.nick.clone());
         Ok(Self {
             paths,
             secrets,
@@ -107,6 +108,8 @@ impl App {
         ctx.job_slots = Arc::clone(&old.job_slots); // takes effect on restart
         ctx.status = Arc::clone(&old.status);
         ctx.scheduler.lock().await.policy = ctx.config.schedule.clone();
+        // a new nick is shared with the coordinator on the next contact
+        ctx.status.want_nick(ctx.config.nick.clone());
         *self.ctx.write().await = Arc::new(ctx);
         Ok(())
     }
@@ -225,6 +228,26 @@ async fn overview(app: State<'_, Arc<App>>) -> Res<Overview> {
         status,
         app_version: reborn_worker::status::APP_VERSION,
     })
+}
+
+/// Collaborators, ranking and catalog progress for Home. `None` when not
+/// joined to a coordinator or when the coordinator is older. The nick is
+/// shared first if the coordinator does not have it yet.
+#[tauri::command]
+async fn network_community(
+    app: State<'_, Arc<App>>,
+) -> Res<Option<reborn_protocol::CommunityOverview>> {
+    let ctx = app.ctx.read().await.clone();
+    if !ctx.config.coordinator.enabled {
+        return Ok(None);
+    }
+    let client = coordinated::client_for(&ctx).map_err(err)?;
+    if let Some(id) = &ctx.config.coordinator.worker_id
+        && let Err(e) = coordinated::sync_nick(&client, &ctx.status, id).await
+    {
+        tracing::debug!(error = %e, "nick not shared yet");
+    }
+    client.community().await.map_err(err)
 }
 
 #[tauri::command]
@@ -554,6 +577,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             overview,
+            network_community,
             get_config,
             save_config,
             set_secret,

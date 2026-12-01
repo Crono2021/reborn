@@ -3056,6 +3056,7 @@ version = "0.1.2"
 dependencies = [
  "reborn-core",
  "reborn-nntp",
+ "reborn-protocol",
  "reborn-transfer",
  "reborn-worker",
  "serde",

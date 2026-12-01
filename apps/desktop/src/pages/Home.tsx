@@ -3,6 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ipc, type Overview } from "../lib/ipc";
+import Community from "./Community";
 
 /** Bytes/second from successive totals (smoothed over the last samples). */
 function useSpeed(down: number, up: number) {
@@ -186,6 +187,8 @@ export default function Home({ ov }: { ov: Overview }) {
           )}
         </div>
       </Card>
+
+      {ov.coordinator_enabled && <Community />}
     </div>
   );
 }

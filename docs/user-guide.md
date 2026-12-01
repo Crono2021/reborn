@@ -64,6 +64,18 @@ coordinador te envía enlaces; nunca recibe tus claves ni puede acceder a tus
 archivos, y sus límites recomendados sólo pueden reducir los tuyos. Puedes
 dejar de colaborar en cualquier momento.
 
+**Tu apodo** (Ajustes → Colaborador, o en el asistente): el nombre con el que
+te ven los demás colaboradores, por ejemplo tu usuario de Telegram sin la `@`.
+Puedes inventarte uno o dejarlo vacío para salir como «Anónimo». Si usas el
+mismo apodo en varios equipos, cuentas como una sola persona. En la CLI:
+`reborn coordinator nick tu_apodo` (`--clear` para quitarlo).
+
+Mientras colaboras, el **Inicio** muestra además lo que comparte el
+coordinador (si su administrador no lo ha desactivado): la velocidad de subida
+de todos juntos, lo subido en total, el progreso del catálogo y las últimas
+subidas, quién está conectado y qué sube, y el ranking por gigas subidos. Se
+actualiza cada 15 segundos mientras el Inicio está abierto.
+
 ## Recuperar un archivo
 
 `reborn download archivo.nzb --out carpeta` descarga, verifica cada parte

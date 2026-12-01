@@ -57,6 +57,7 @@ export default function Workers() {
               <tr key={w.id} className="border-t border-slate-100 dark:border-slate-800">
                 <td className="p-3">
                   <div>{w.name}</div>
+                  {w.nick && <div className="text-xs text-sky-700 dark:text-sky-400">{t("workers.nick", { nick: w.nick })}</div>}
                   <div className="text-xs text-slate-500">
                     {w.platform} · v{w.app_version}
                   </div>

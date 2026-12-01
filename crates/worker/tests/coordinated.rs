@@ -336,3 +336,102 @@ async fn revoked_worker_stops_posting_promptly() {
     stop.cancel();
     let _ = h.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nick_titles_and_community_view() {
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let origin = HttpOrigin::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 1_500_000;
+    let mut spec = FileSpec::new(size, 21);
+    spec.throttle_bps = 500_000; // ~3 s: long enough to be seen uploading
+    let url = origin.add("film", spec);
+    // a plain hoster link (no magnet, no provider id)
+    ad.add_link(
+        "https://hoster.example/film",
+        MockLink {
+            filename: "Film.2020.1080p.mkv".into(),
+            size,
+            download_urls: vec![url],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    c.store
+        .import_links("https://hoster.example/film", 0, api::now())
+        .unwrap();
+    let (w, _d) = worker(&c, &ad, &nntp, "laptop").await;
+    let mut ctx = Arc::into_inner(w).unwrap();
+    ctx.config.nick = Some("Zeta".into());
+    let w = Arc::new(ctx);
+    let id = w.config.coordinator.worker_id.clone().unwrap();
+    let stop = CancellationToken::new();
+    let client = Arc::new(coordinated::client_for(&w).unwrap());
+    let h = tokio::spawn(coordinated::run_loop(
+        Arc::clone(&w),
+        Arc::clone(&client),
+        stop.clone(),
+        timing(),
+        None,
+    ));
+    // While uploading: the nick reached the coordinator and the heartbeat
+    // carried the file name (the job's title).
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = c.store.community(api::now(), 300).unwrap().view(&id);
+        if let Some(me) = v.online.iter().find(|o| o.you)
+            && me.nick.as_deref() == Some("Zeta")
+            && me.uploads.first().and_then(|u| u.title.as_deref()) == Some("Film.2020.1080p.mkv")
+        {
+            assert_eq!(me.status, "transferring");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not seen uploading: {v:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    loop {
+        if c.store.stats(api::now(), 300).unwrap().jobs_completed == 1 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "not completed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // What the app shows on Home, over HTTP.
+    let v = client
+        .community()
+        .await
+        .unwrap()
+        .expect("a coordinator with the view");
+    assert!(v.enabled);
+    assert_eq!(v.total_jobs_completed, 1);
+    assert!(v.total_bytes_uploaded >= size);
+    assert_eq!(v.ranking.len(), 1);
+    assert_eq!(v.ranking[0].nick.as_deref(), Some("Zeta"));
+    assert!(v.ranking[0].you);
+    assert_eq!(v.recent[0].title.as_deref(), Some("Film.2020.1080p.mkv"));
+    assert_eq!(v.recent[0].nick.as_deref(), Some("Zeta"));
+    assert_eq!(
+        (v.catalog.done, v.catalog.active, v.catalog.pending),
+        (1, 0, 0)
+    );
+    // A new nick is shared once; nothing is sent while it does not change.
+    w.status.want_nick(Some("nuevo".into()));
+    coordinated::sync_nick(&client, &w.status, &id)
+        .await
+        .unwrap();
+    assert_eq!(w.status.nick_to_send(&id), None);
+    let row = c
+        .store
+        .list_workers(api::now(), 300)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap();
+    assert_eq!(row.nick.as_deref(), Some("nuevo"));
+    stop.cancel();
+    assert!(h.await.unwrap().is_ok());
+}

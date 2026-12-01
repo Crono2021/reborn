@@ -106,6 +106,14 @@ enum CoordCmd {
     },
     /// Leave coordinated mode and forget the worker token.
     Leave,
+    /// Show or set the nick other collaborators see on Home (anything you
+    /// like, e.g. your Telegram handle without @). Without a value: show it.
+    Nick {
+        nick: Option<String>,
+        /// Remove the nick (appear as anonymous).
+        #[arg(long, conflicts_with = "nick")]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -340,6 +348,29 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .save(&paths.config_file)
                 .map_err(|e| e.to_string())?;
             println!("✓ Left coordinated mode.");
+        }
+        Cmd::Coordinator {
+            what: CoordCmd::Nick { nick, clear },
+        } => {
+            if nick.is_none() && !clear {
+                match &config.nick {
+                    Some(n) => println!("{n}"),
+                    None => println!("(no nick: you appear as anonymous)"),
+                }
+                return Ok(());
+            }
+            let mut config = config;
+            config.nick = if clear {
+                None
+            } else {
+                reborn_protocol::normalize_nick(nick.as_deref().unwrap_or(""))
+                    .map_err(|e| e.to_string())?
+            };
+            config.save(&paths.config_file).map_err(|e| e.to_string())?;
+            match &config.nick {
+                Some(n) => println!("✓ Nick: {n} (shared the next time the worker runs)."),
+                None => println!("✓ No nick: you appear as anonymous."),
+            }
         }
         Cmd::Worker => {
             let ctx = Arc::new(WorkerContext::open(paths, config, secrets).map_err(e2s)?);

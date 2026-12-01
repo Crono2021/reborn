@@ -143,6 +143,42 @@ impl CoordinatorClient {
         }
     }
 
+    /// Shares the nick shown to other collaborators (`None` = anonymous).
+    pub async fn set_profile(&self, nick: Option<&str>) -> Result<(), CoordError> {
+        self.post::<_, serde_json::Value>(
+            "profile",
+            &proto::ProfileRequest {
+                nick: nick.map(str::to_string),
+            },
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Collaborators, ranking and catalog progress shown on Home.
+    /// `Ok(None)`: the coordinator is older and does not offer it.
+    pub async fn community(&self) -> Result<Option<proto::CommunityOverview>, CoordError> {
+        let r = self
+            .http
+            .get(format!("{}/api/v1/worker/community", self.base))
+            .bearer_auth(self.token.expose())
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| CoordError::Http(reborn_core::redact(&e.without_url().to_string())))?;
+        match r.status().as_u16() {
+            200 => r
+                .json()
+                .await
+                .map(Some)
+                .map_err(|e| CoordError::Http(e.to_string())),
+            404 => Ok(None),
+            401 | 403 => Err(CoordError::Unauthorized),
+            s => Err(CoordError::Http(format!("HTTP {s}"))),
+        }
+    }
+
     pub async fn claim(&self) -> Result<proto::ClaimResponse, CoordError> {
         self.post(
             "claim",
@@ -225,6 +261,22 @@ pub async fn join(
     ctx.config.coordinator.worker_id = Some(resp.worker_id.clone());
     ctx.config.coordinator.consent_at = Some(reborn_core::now_unix());
     Ok(resp.worker_id)
+}
+
+/// Sends the nick the user chose ([`RuntimeStatus::want_nick`]) unless the
+/// coordinator already has it for this worker: on first contact, after a
+/// change, or after joining another coordinator. Nothing is sent otherwise.
+pub async fn sync_nick(
+    client: &CoordinatorClient,
+    status: &crate::status::RuntimeStatus,
+    worker_id: &str,
+) -> Result<(), CoordError> {
+    let Some(nick) = status.nick_to_send(worker_id) else {
+        return Ok(());
+    };
+    client.set_profile(nick.as_deref()).await?;
+    status.nick_sent(worker_id, nick);
+    Ok(())
 }
 
 /// Leaves coordinated mode: forgets the token and disables the mode.
@@ -316,9 +368,11 @@ pub async fn run_loop(
     current: Option<Arc<tokio::sync::Mutex<Option<Arc<RunObserver>>>>>,
 ) -> Result<LoopExit, WorkerError> {
     let to_err = |e: CoordError| WorkerError::Other(e.to_string());
+    ctx.status.want_nick(ctx.config.nick.clone());
     let poller = spawn_overview_poller(
         Arc::clone(&client),
         Arc::clone(&ctx.status),
+        ctx.config.coordinator.worker_id.clone(),
         timing.overview_poll,
     );
     let _poller = AbortOnDrop(poller);
@@ -478,14 +532,21 @@ impl Drop for AbortOnDrop {
 }
 
 /// Refreshes the network figures shown to the user (queue, collaborators,
-/// recommended version). Failures are ignored: it is informational only.
+/// recommended version) and keeps the coordinator's copy of the nick up to
+/// date. Failures are ignored: it is informational only.
 fn spawn_overview_poller(
     client: Arc<CoordinatorClient>,
     status: Arc<crate::status::RuntimeStatus>,
+    worker_id: Option<String>,
     every: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
+            if let Some(id) = &worker_id
+                && let Err(e) = sync_nick(&client, &status, id).await
+            {
+                tracing::debug!(error = %e, "nick not shared yet");
+            }
             match client.overview().await {
                 Ok(n) => status.set_network(n),
                 Err(e) => tracing::debug!(error = %e, "network overview unavailable"),
@@ -538,25 +599,22 @@ fn spawn_heartbeats(
                 return;
             }
             let t = observer.totals();
-            let resolved =
-                observer
-                    .source_id
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .map(|sid| proto::ResolvedInfo {
-                        source_id: Some(sid),
-                        files: observer
-                            .files
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .map(|(n, s)| proto::ResolvedFile {
-                                name: n.clone(),
-                                size: *s,
-                            })
-                            .collect(),
-                    });
+            // Once the link is resolved: its provider id (magnets) and file
+            // names (any link; the coordinator shows the main one to the
+            // other collaborators as the job's title).
+            let source_id = observer.source_id.lock().unwrap().clone();
+            let files: Vec<proto::ResolvedFile> = observer
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(n, s)| proto::ResolvedFile {
+                    name: n.clone(),
+                    size: *s,
+                })
+                .collect();
+            let resolved = (source_id.is_some() || !files.is_empty())
+                .then_some(proto::ResolvedInfo { source_id, files });
             let req = proto::HeartbeatRequest {
                 assignment_id: a.assignment_id.clone(),
                 lease_token: a.lease_token.clone(),

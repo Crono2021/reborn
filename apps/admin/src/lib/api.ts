@@ -88,7 +88,8 @@ export const api = {
   nzbUrl: (id: string) => `/api/v1/admin/nzbs/${encodeURIComponent(id)}`,
   exportUrl: () => `/api/v1/admin/export`,
   settings: () => req<Settings>("GET", "/settings"),
-  saveSettings: (b: { telegram_bot_token?: string; telegram_chat_id?: string; latest_worker_version?: string }) => req("POST", "/settings", b),
+  saveSettings: (b: { telegram_bot_token?: string; telegram_chat_id?: string; latest_worker_version?: string; community_visible?: boolean }) =>
+    req("POST", "/settings", b),
   telegramTest: () => req("POST", "/telegram/test"),
 };
 
@@ -96,6 +97,8 @@ export interface Settings {
   telegram_chat_id: string | null;
   telegram_token_set: boolean;
   latest_worker_version: string | null;
+  /** Collaborators see each other (nicks, uploads, ranking) on the app's Home. */
+  community_visible: boolean;
 }
 
 export interface Stats {
@@ -155,6 +158,8 @@ export interface Worker {
   bytes_uploaded: number;
   jobs_completed: number;
   jobs_failed: number;
+  /** Nick the worker shows to other collaborators. */
+  nick: string | null;
 }
 export interface CatalogRow {
   id: number;

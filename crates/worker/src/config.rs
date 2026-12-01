@@ -67,6 +67,11 @@ pub struct WorkerConfig {
     pub coordinator: CoordinatorSettings,
     /// Where NZBs and manifests are exported.
     pub output_dir: Option<PathBuf>,
+    /// Nick shown to the other collaborators of a coordinator (D31): any
+    /// name the user likes, e.g. their Telegram handle without `@`. `None`
+    /// = anonymous. Stored normalized ([`reborn_protocol::normalize_nick`]).
+    #[serde(default)]
+    pub nick: Option<String>,
 }
 
 impl Default for WorkerConfig {
@@ -80,6 +85,7 @@ impl Default for WorkerConfig {
             schedule: SchedulePolicy::default(),
             coordinator: CoordinatorSettings::default(),
             output_dir: None,
+            nick: None,
         }
     }
 }
@@ -216,6 +222,14 @@ impl WorkerConfig {
             return inv(format!("active profile '{a}' does not exist"));
         }
         self.schedule.validate().map_err(ConfigError::Invalid)?;
+        if let Some(n) = &self.nick
+            && reborn_protocol::normalize_nick(n).as_ref() != Ok(&Some(n.clone()))
+        {
+            return inv(match reborn_protocol::normalize_nick(n) {
+                Err(e) => format!("invalid nick: {e}"),
+                Ok(_) => "the nick must be stored without spaces or a leading @".into(),
+            });
+        }
         Ok(())
     }
 
@@ -286,6 +300,23 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn nick_is_optional_and_validated() {
+        let mut c = WorkerConfig::default();
+        assert!(c.validate().is_ok());
+        c.nick = Some("zeta_88".into());
+        assert!(c.validate().is_ok());
+        for bad in ["@zeta", " zeta", "", "a b", "x<y"] {
+            c.nick = Some(bad.into());
+            assert!(c.validate().is_err(), "{bad:?}");
+        }
+        // config files written before the nick existed still load
+        let mut v = serde_json::to_value(WorkerConfig::default()).unwrap();
+        v.as_object_mut().unwrap().remove("nick");
+        let c: WorkerConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(c.nick, None);
     }
 
     #[test]

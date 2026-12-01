@@ -20,6 +20,26 @@ export interface NetworkOverview {
   bytes_published_today: number;
   latest_worker_version: string | null;
 }
+/** Collaborators, ranking and catalog progress shared by the coordinator. */
+export interface CommunityOverview {
+  enabled: boolean;
+  generated_at: number;
+  upload_bytes_per_sec: number;
+  total_bytes_uploaded: number;
+  total_jobs_completed: number;
+  catalog: { done: number; active: number; pending: number };
+  /** Optional: older coordinators of this feature did not send it. */
+  online_count?: number;
+  online: {
+    nick: string | null;
+    you: boolean;
+    status: string;
+    upload_bytes_per_sec: number;
+    uploads: { title: string | null; bytes_total: number; bytes_confirmed: number }[];
+  }[];
+  ranking: { position: number; nick: string | null; you: boolean; bytes_uploaded: number; jobs_completed: number }[];
+  recent: { title: string | null; nick: string | null; completed_at: number }[];
+}
 export type ErrorKind = "source_changed" | "source" | "usenet" | "account" | "coordinator" | "config" | "other";
 export interface RuntimeStatus {
   last_error: { at: number; kind: ErrorKind; message: string; retrying: boolean } | null;
@@ -90,6 +110,8 @@ export interface WorkerConfig {
   schedule: SchedulePolicy;
   coordinator: { enabled: boolean; url: string | null; worker_id: string | null; consent_at: number | null };
   output_dir: string | null;
+  /** Nick shown to the other collaborators; null = anonymous. */
+  nick?: string | null;
 }
 export interface TransferView {
   id: string;
@@ -112,6 +134,7 @@ export interface NzbEntry {
 
 export const ipc = {
   overview: () => invoke<Overview>("overview"),
+  community: () => invoke<CommunityOverview | null>("network_community"),
   getConfig: () => invoke<WorkerConfig>("get_config"),
   saveConfig: (config: WorkerConfig) => invoke<void>("save_config", { config }),
   setSecret: (kind: "alldebrid" | "usenet", value: string, profile?: string) => invoke<void>("set_secret", { kind, value, profile }),
@@ -128,6 +151,19 @@ export const ipc = {
   workerStart: () => invoke<void>("worker_start"),
   workerStop: () => invoke<void>("worker_stop"),
 };
+
+/**
+ * Same rules as the backend (`reborn_protocol::normalize_nick`): spaces and
+ * one leading "@" are dropped; only letters, digits, "_", "." and "-", at
+ * most 32 characters. `null` = no nick; `undefined` = not valid.
+ */
+export function normalizeNick(raw: string): string | null | undefined {
+  let s = raw.trim();
+  if (s.startsWith("@")) s = s.slice(1);
+  if (!s) return null;
+  if ([...s].length > 32 || !/^[\p{Alphabetic}\p{N}_.-]+$/u.test(s)) return undefined;
+  return s;
+}
 
 /** Speed units for the UI. Backend stores bytes/second; 0 = unlimited. */
 export const units = {

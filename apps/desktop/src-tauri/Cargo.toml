@@ -31,6 +31,7 @@ reborn-core = { path = "../../../crates/core" }
 reborn-transfer = { path = "../../../crates/transfer" }
 reborn-worker = { path = "../../../crates/worker" }
 reborn-nntp = { path = "../../../crates/nntp" }
+reborn-protocol = { path = "../../../crates/protocol" }
 
 [profile.release]
 lto = "thin"
