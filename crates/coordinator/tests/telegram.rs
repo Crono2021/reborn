@@ -204,7 +204,8 @@ impl Env {
 const XML: &str = r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1" subject="&quot;x.bin&quot; yEnc (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="10" number="1">m1@x</segment></segments></file></nzb>"#;
 
 async fn wait_calls(f: &Fake, n: usize) {
-    for _ in 0..200 {
+    // Two sends can wait 3.1 seconds each for the shared group limiter.
+    for _ in 0..900 {
         if f.calls.lock().unwrap().len() >= n {
             return;
         }

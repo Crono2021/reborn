@@ -47,7 +47,7 @@ pub async fn download_file(
     let mut declared_size = None;
     let mut fetched = 0u64;
     for s in segs {
-        let body = match conn.body(&s.message_id).await {
+        let body = match conn.body_with_retries(nntp, &s.message_id).await {
             Ok(b) => b,
             Err(NntpError::NotFound) => return Err(VerifyError::Missing { segment: s.number }),
             Err(e) => return Err(e.into()),

@@ -447,6 +447,25 @@ impl NntpConnection {
         }
     }
 
+    /// Fetches a body again on a fresh connection after a missing response.
+    /// A server can return 430 while fetching the article on demand.
+    pub async fn body_with_retries(
+        &mut self,
+        config: &NntpConfig,
+        message_id: &str,
+    ) -> Result<Vec<u8>, NntpError> {
+        let mut result = self.body(message_id).await;
+        for delay in [1, 2, 4] {
+            if !matches!(result, Err(NntpError::NotFound)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            *self = Self::connect(config).await?;
+            result = self.body(message_id).await;
+        }
+        result
+    }
+
     pub async fn quit(mut self) {
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
             let _ = self.command("QUIT").await;

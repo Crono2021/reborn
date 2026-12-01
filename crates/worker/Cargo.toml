@@ -10,6 +10,7 @@ publish.workspace = true
 reborn-core = { workspace = true }
 reborn-nntp = { workspace = true }
 reborn-nzb = { workspace = true }
+reborn-yenc = { workspace = true }
 reborn-providers = { workspace = true }
 reborn-provider-alldebrid = { workspace = true }
 reborn-transfer = { workspace = true }
@@ -27,6 +28,10 @@ reborn-protocol = { workspace = true }
 reqwest = { workspace = true }
 url = { workspace = true }
 tokio-util = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+crc32fast = { workspace = true }
 
 [dev-dependencies]
 reborn-coordinator = { workspace = true }

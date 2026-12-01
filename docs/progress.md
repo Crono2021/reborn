@@ -1,6 +1,6 @@
 # Estado del proyecto
 
-Última actualización: 2026-11-29.
+Última actualización: 2026-11-30.
 
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
@@ -54,6 +54,54 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   84 MB (42 MB del índice del mock), ~570–608 MB/s, SHA-256 y CRC32 de cada
   segmento verificados.
 - Frontends: `tsc --noEmit` y `vite build` OK (admin y escritorio).
+- Cola de NZB externos en **Catálogo → Cola de NZB externos**. Acepta lotes
+  generados por `scripts/external-nzb-batches.py`, recupera el XML de NZBIndex,
+  lo guarda en el catálogo con las asociaciones TMDB y envía el adjunto al
+  Telegram configurado. Registra el identificador de mensaje. La cola persiste
+  en SQLite y deja para revisión los envíos sin confirmación. **Simulado**
+  (reanudación, deduplicación, entrega del adjunto y registro del recibo).
+  **Validado real** en `reborn-vps` el 2026-11-30 con *La Odisea*
+  (TMDB 1368337). El SHA-256 del NZB del catálogo coincide con el de NZBIndex
+  y Telegram confirmó el adjunto con el mensaje 18. El piloto procesó un
+  único elemento y no transfirió vídeo.
+  Nombre del adjunto y resumen de Telegram enriquecidos a partir del
+  asunto de la publicación y los metadatos del NZB. Incluyen el nombre
+  publicado, el tamaño anunciado, la fecha, los datos TMDB y el SHA-256
+  del adjunto. **Simulado** (adjunto multipart y descarte de NZB que solo
+  contienen archivos `.bin`).
+  **Validado real** en el Mac el 2026-11-30. La cola contiene las 189.524
+  referencias de los 948 lotes. Telegram confirmó el reenvío de *La Odisea*
+  con el mensaje 19. El panel muestra los totales por estado y se comprobó
+  el reenvío de dos NZB cuya codificación se reparó conservando los mismos
+  identificadores y números de segmento.
+  La descarga de dos NZB en paralelo funciona de forma independiente del
+  envío secuencial a Telegram. El grupo utiliza un intervalo de 3,1 s y
+  los reintentos por límite de envíos quedan persistidos en SQLite.
+  El búfer admite hasta 120 NZB sin enviar y reserva 5 GiB libres en Unix
+  antes de iniciar más descargas. **Validado real** en el Mac el 2026-11-30
+  con el mismo catálogo, las mismas 189.524 referencias y los 148 recibos
+  previos conservados tras actualizar el coordinador.
+  Los enlaces de NZBIndex pueden importarse en la cola normal de workers
+  con `reborn-coordinator import-nzb-worker-links`. Los workers compatibles
+  reconstruyen los artículos por NNTP en streaming y generan un NZB nuevo
+  con nombres aleatorios. **Simulado** con NNTP local, incluida la lectura
+  desde un desplazamiento y la comprobación de SHA-256 tras republicar.
+  **Validado real** en el Mac el 2026-11-30 para el alta de los 189.524
+  enlaces. La cola de workers queda en pausa y la importación automática
+  de NZB desactivada. **Pendiente** la publicación en Usenet real.
+  Piloto real del worker actualizado el 2026-12-01 con *Amores circulares*
+  (TMDB 954323). **Bloqueado** porque Usenet.Farm devolvió NNTP 430 para
+  el primer segmento en dos intentos. NZBIndex y Binsearch apuntaron a
+  la misma publicación. No se inició ningún envío NNTP y la cola sigue
+  en pausa.
+  Piloto alternativo el 2026-12-01 con *Bateadores 1x25*. **Validado real**
+  en Usenet.Farm usando su servidor IPv4. Se reconstruyeron los 399
+  segmentos del original, se publicaron 556 segmentos con identificadores
+  nuevos y el nombre aleatorio `iqb6wp6ch7ioqqaddjayytrtve.avi`, y el
+  segundo archivo reconstruido dio el mismo SHA-256. La publicación se
+  reanudó desde el progreso persistido tras una parada, sin reinicios de
+  archivo ni segmentos huérfanos. El NZB quedó verificado en el catálogo
+  y los 189.523 trabajos restantes siguen en pausa.
 - gitleaks: sin hallazgos en el historial.
 - Tamaño anunciado por AllDebrid distinto del real (error visto en un worker
   real: `size is 5210277942, expected 42`): en la recuperación por

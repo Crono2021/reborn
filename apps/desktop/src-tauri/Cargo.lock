@@ -3157,8 +3157,12 @@ dependencies = [
 name = "reborn-worker"
 version = "0.1.2"
 dependencies = [
+ "async-trait",
+ "bytes",
+ "crc32fast",
  "data-encoding",
  "directories",
+ "futures",
  "jiff 1.0.3",
  "keyring",
  "reborn-core",
@@ -3168,6 +3172,7 @@ dependencies = [
  "reborn-provider-alldebrid",
  "reborn-providers",
  "reborn-transfer",
+ "reborn-yenc",
  "reqwest",
  "serde",
  "serde_json",

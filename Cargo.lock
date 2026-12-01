@@ -1796,6 +1796,7 @@ dependencies = [
  "rusqlite",
  "rusqlite_migration",
  "rust-embed",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -1955,8 +1956,12 @@ dependencies = [
 name = "reborn-worker"
 version = "0.1.2"
 dependencies = [
+ "async-trait",
+ "bytes",
+ "crc32fast",
  "data-encoding",
  "directories",
+ "futures",
  "jiff",
  "keyring",
  "reborn-coordinator",
@@ -1968,6 +1973,7 @@ dependencies = [
  "reborn-providers",
  "reborn-testkit",
  "reborn-transfer",
+ "reborn-yenc",
  "reqwest",
  "serde",
  "serde_json",

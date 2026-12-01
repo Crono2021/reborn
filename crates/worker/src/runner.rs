@@ -8,8 +8,8 @@ use crate::secrets::{SecretStore, names};
 use reborn_core::Secret;
 use reborn_nntp::NntpConfig;
 use reborn_provider_alldebrid::{AllDebridConfig, AllDebridProvider};
-use reborn_providers::net_guard::NetPolicy;
-use reborn_providers::{ByteSource, SourceError, SourceProvider};
+use reborn_providers::net_guard::{NetPolicy, guarded_client};
+use reborn_providers::{ByteSource, ResolvedLink, SourceError, SourceFile, SourceProvider};
 use reborn_transfer::engine::FileInput;
 use reborn_transfer::*;
 use sha2::Digest;
@@ -17,6 +17,26 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+const NZBINDEX_DOWNLOAD: &str = "https://nzbindex.com/download/";
+
+enum LinkSource {
+    AllDebrid(AllDebridProvider),
+    Usenet(Vec<Arc<dyn ByteSource>>),
+}
+
+impl LinkSource {
+    async fn open(
+        &self,
+        link: &ResolvedLink,
+        index: usize,
+    ) -> Result<Arc<dyn ByteSource>, SourceError> {
+        match self {
+            Self::AllDebrid(provider) => Ok(Arc::from(provider.open_file(link, index).await?)),
+            Self::Usenet(sources) => Ok(sources[index].clone()),
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -265,11 +285,23 @@ impl WorkerContext {
         if let Some(o) = &observer {
             o.queued.store(false, Ordering::Relaxed);
         }
-        let provider = self.alldebrid()?;
+        let normalized = reborn_provider_alldebrid::normalize_link(link);
+        let nzb_link = normalized
+            .as_deref()
+            .filter(|url| url.starts_with(NZBINDEX_DOWNLOAD));
         let engine = self.engine()?;
-        let resolved = self
-            .with_retries(max_attempts, || provider.resolve(link))
-            .await?;
+        let (source, resolved) = if let Some(nzb_link) = nzb_link {
+            tokio::select! {
+                result = self.with_retries(max_attempts, || self.resolve_nzb(nzb_link)) => result?,
+                _ = control.token().cancelled() => return Err(WorkerError::Transfer(TransferError::Cancelled)),
+            }
+        } else {
+            let provider = self.alldebrid()?;
+            let resolved = self
+                .with_retries(max_attempts, || provider.resolve(link))
+                .await?;
+            (LinkSource::AllDebrid(provider), resolved)
+        };
         let job_id = stable_id(&["job", &resolved.normalized_link]);
         let count = resolved.files.len();
         let progress: Vec<Arc<Progress>> =
@@ -301,7 +333,7 @@ impl WorkerContext {
                 let mut inputs = Vec::with_capacity(count);
                 for (i, f) in resolved.files.iter().enumerate() {
                     let size = sizes[i].ok_or_else(|| WorkerError::Other(format!("size of '{}' unknown", f.name)))?;
-                    let src: Arc<dyn ByteSource> = Arc::from(provider.open_file(&resolved, i).await?);
+                    let src = source.open(&resolved, i).await?;
                     inputs.push(FileInput {
                         file_id: file_id_of(i, size),
                         job_id: job_id.clone(),
@@ -316,7 +348,9 @@ impl WorkerContext {
                 match transfer_job(&engine, &job_id, inputs, control, &progress).await {
                     Ok(o) => return Ok(o),
                     Err(e) if e.is_account_problem() => return Err(WorkerError::AccountProblem(e.to_string())),
-                    Err(TransferError::SourceChanged(why)) if !reset_done && !control.is_cancelled() => {
+                    Err(TransferError::SourceChanged(why))
+                        if let LinkSource::AllDebrid(provider) = &source
+                        && !reset_done && !control.is_cancelled() => {
                         // Controlled recovery: start the unfinished files over
                         // with fresh Message-IDs; old ones are kept as orphans.
                         reset_done = true;
@@ -353,7 +387,7 @@ impl WorkerContext {
                             if size.is_some_and(|s| complete.contains(&file_id_of(i, s))) {
                                 continue;
                             }
-                            if let Some(actual) = server_size(&provider, &resolved, i).await
+                            if let Some(actual) = server_size(provider, &resolved, i).await
                                 && Some(actual) != *size
                             {
                                 tracing::warn!(
@@ -400,6 +434,116 @@ impl WorkerContext {
             outcome?
         };
         self.export(job_id, outcome)
+    }
+
+    async fn resolve_nzb(&self, link: &str) -> Result<(LinkSource, ResolvedLink), SourceError> {
+        let guid = link
+            .strip_prefix(NZBINDEX_DOWNLOAD)
+            .and_then(|path| path.strip_suffix(".nzb"))
+            .filter(|id| {
+                id.len() == 36
+                    && id.bytes().enumerate().all(|(i, b)| {
+                        if matches!(i, 8 | 13 | 18 | 23) {
+                            b == b'-'
+                        } else {
+                            b.is_ascii_hexdigit()
+                        }
+                    })
+            })
+            .ok_or_else(|| {
+                SourceError::Unsupported("expected a direct NZBIndex NZB link".into())
+            })?;
+        let nntp = self
+            .profile()
+            .and_then(|profile| self.nntp_config(profile))
+            .map_err(|e| SourceError::Auth(e.to_string()))?;
+        let http = guarded_client(NetPolicy::STRICT, reborn_providers::http::USER_AGENT)
+            .map_err(|e| SourceError::Network(e.without_url().to_string()))?;
+        let mut response = http
+            .get(link)
+            .timeout(Duration::from_secs(90))
+            .send()
+            .await
+            .map_err(|e| SourceError::Network(e.without_url().to_string()))?;
+        let final_url = response.url();
+        if final_url.host_str() != Some("nzbindex.com")
+            || !final_url.path().ends_with(&format!("/download/{guid}.nzb"))
+        {
+            return Err(SourceError::Blocked(
+                "unexpected NZB source redirect".into(),
+            ));
+        }
+        let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(SourceError::RateLimited {
+                retry_after_secs: response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|header| header.to_str().ok())
+                    .and_then(|value| value.parse().ok()),
+            });
+        }
+        if status.is_server_error() {
+            return Err(SourceError::Temporary(format!(
+                "NZBIndex returned {status}"
+            )));
+        }
+        if !status.is_success() {
+            return Err(SourceError::Unavailable(format!(
+                "NZBIndex returned {status}"
+            )));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| SourceError::Network(e.without_url().to_string()))?
+        {
+            if bytes.len() + chunk.len() > reborn_nzb::DEFAULT_MAX_NZB_BYTES {
+                return Err(SourceError::Unsupported(
+                    "NZB exceeds the import limit".into(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let xml = reborn_nzb::decode_indexer_xml(bytes)
+            .map_err(|e| SourceError::Unexpected(e.to_string()))?;
+        let (nzb, _) = reborn_nzb::Nzb::parse_indexer(xml.as_bytes())
+            .map_err(|e| SourceError::Unexpected(e.to_string()))?;
+        let mut files = Vec::new();
+        let mut sources: Vec<Arc<dyn ByteSource>> = Vec::new();
+        for file in nzb.files {
+            let name = reborn_nzb::published_file_name(&file.subject);
+            if is_bin(name) {
+                continue;
+            }
+            let (source, size, name) =
+                crate::nzb_source::NzbByteSource::inspect(nntp.clone(), file).await?;
+            if is_bin(&name) {
+                continue;
+            }
+            files.push(SourceFile {
+                name,
+                path: Vec::new(),
+                size: Some(size),
+                source_file_id: None,
+            });
+            sources.push(Arc::new(source));
+        }
+        if files.is_empty() {
+            return Err(SourceError::Unsupported(
+                "NZB contains no eligible files".into(),
+            ));
+        }
+        Ok((
+            LinkSource::Usenet(sources),
+            ResolvedLink {
+                provider: "NZBIndex".into(),
+                normalized_link: link.into(),
+                source_id: None,
+                files,
+            },
+        ))
     }
 
     async fn with_retries<T, F, Fut>(&self, max_attempts: u32, mut f: F) -> Result<T, WorkerError>
@@ -506,6 +650,11 @@ fn account(
         active_secs,
     );
     *last = (d, u);
+}
+
+fn is_bin(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("bin"))
 }
 
 fn totals(p: &[Arc<Progress>]) -> (u64, u64) {

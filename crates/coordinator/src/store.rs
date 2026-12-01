@@ -144,7 +144,38 @@ CREATE INDEX jobs_created ON jobs(created_at);
 CREATE INDEX jobs_kind_created ON jobs(kind, created_at);
 CREATE INDEX jobs_state_created ON jobs(state, created_at);
 "#,
+    r#"
+CREATE TABLE external_nzb_jobs (
+    guid TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    source TEXT,
+    state TEXT NOT NULL CHECK (state IN ('pending','stored','sending','sent','failed','uncertain')),
+    nzb_id TEXT REFERENCES nzbs(id) ON DELETE SET NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    telegram_message_id INTEGER,
+    retry_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE external_nzb_media (
+    guid TEXT NOT NULL REFERENCES external_nzb_jobs(guid) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    tmdb_id INTEGER NOT NULL,
+    season INTEGER,
+    episode INTEGER,
+    quality TEXT NOT NULL,
+    audio TEXT NOT NULL
+);
+CREATE UNIQUE INDEX external_nzb_media_identity
+    ON external_nzb_media(guid,kind,tmdb_id,COALESCE(season,-1),COALESCE(episode,-1),quality,audio);
+CREATE INDEX external_nzb_queue ON external_nzb_jobs(state,created_at,guid);
+CREATE INDEX external_nzb_recent ON external_nzb_jobs(created_at,guid);
+"#,
 ];
+
+mod external_nzb;
+pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -1143,21 +1174,29 @@ impl Store {
     /// new content is waiting; then priority and age. One query per state so
     /// SQLite walks the `jobs_queue` index in order and stops at the first
     /// match instead of sorting every pending job.
-    fn next_job(tx: &Connection) -> Result<Option<(String, String, i64)>, StoreError> {
+    fn next_job(
+        tx: &Connection,
+        supports_nzb_source: bool,
+    ) -> Result<Option<(String, String, i64)>, StoreError> {
+        let compatible_source = if supports_nzb_source {
+            ""
+        } else {
+            "AND normalized_link NOT LIKE 'https://nzbindex.com/download/%'"
+        };
         for only_new in [true, false] {
+            let new_filter = if only_new {
+                format!("AND NOT {REPEATED}")
+            } else {
+                String::new()
+            };
             let mut best: Option<(i64, i64, String, String, i64)> = None;
             for state in ["pending", "retrying"] {
                 let sql = format!(
                     "SELECT priority, created_at, id, link, attempts FROM jobs
                      WHERE state = ?1 AND attempts < max_attempts
                        AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.job_id = jobs.id AND a.state = 'active')
-                       {}
-                     ORDER BY priority DESC, created_at ASC LIMIT 1",
-                    if only_new {
-                        format!("AND NOT {REPEATED}")
-                    } else {
-                        String::new()
-                    }
+                       {new_filter} {compatible_source}
+                     ORDER BY priority DESC, created_at ASC LIMIT 1"
                 );
                 let row: Option<(i64, i64, String, String, i64)> = tx
                     .query_row(&sql, [state], |r| {
@@ -1183,6 +1222,17 @@ impl Store {
         worker_id: &str,
         now: i64,
     ) -> Result<Option<ClaimedAssignment>, StoreError> {
+        self.claim_with_nzb_source(worker_id, now, false)
+    }
+
+    /// Claims a job while respecting worker support for direct NZB source URLs.
+    /// `claim` remains the conservative behavior for existing callers.
+    pub fn claim_with_nzb_source(
+        &self,
+        worker_id: &str,
+        now: i64,
+        supports_nzb_source: bool,
+    ) -> Result<Option<ClaimedAssignment>, StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let paused = tx
@@ -1205,7 +1255,7 @@ impl Store {
         if busy > 0 {
             return Ok(None);
         }
-        let job = Self::next_job(&tx)?;
+        let job = Self::next_job(&tx, supports_nzb_source)?;
         let Some((job_id, link, attempts)) = job else {
             return Ok(None);
         };
@@ -1760,5 +1810,42 @@ impl Store {
             [hash_token(token)],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod claim_capability_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_claim_skips_nzbindex_sources_but_capable_claim_can_take_them() {
+        let store = Store::open_in_memory(QueueSettings::default()).unwrap();
+        let token = store.create_enrollment_token("test", 3600, 100).unwrap();
+        let (worker, _) = store
+            .register_worker(&token, "worker", "test", "0.1", 100)
+            .unwrap();
+        let nzb_link = "https://nzbindex.com/download/123e4567-e89b-12d3-a456-426614174000.nzb";
+        store
+            .import_links(&format!("{nzb_link}\nhttps://example.com/older"), 0, 100)
+            .unwrap();
+
+        let ordinary = store.claim(&worker, 100).unwrap().unwrap().assignment;
+        assert_eq!(ordinary.link, "https://example.com/older");
+
+        let (capable_worker, _) = store
+            .register_worker(
+                &store.create_enrollment_token("capable", 3600, 100).unwrap(),
+                "capable",
+                "test",
+                "0.1",
+                100,
+            )
+            .unwrap();
+        let capable = store
+            .claim_with_nzb_source(&capable_worker, 100, true)
+            .unwrap()
+            .unwrap()
+            .assignment;
+        assert_eq!(capable.link, nzb_link);
     }
 }

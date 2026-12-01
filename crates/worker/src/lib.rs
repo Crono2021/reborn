@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod coordinated;
+mod nzb_source;
 pub mod runner;
 pub mod schedule;
 pub mod secrets;
