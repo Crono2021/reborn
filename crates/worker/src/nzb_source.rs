@@ -225,8 +225,8 @@ mod tests {
     use reborn_nntp::Article;
     use reborn_testkit::nntp_server::{MockNntp, MockNntpConfig};
     use reborn_transfer::{
-        CheckpointStore, Engine, EngineConfig, FileInput, Limits, NamingMode, Progress,
-        TransferControl, transfer_job, verify,
+        CheckpointStore, Engine, EngineConfig, FileInput, Limits, Progress, TransferControl,
+        transfer_job, verify,
     };
 
     #[tokio::test]
@@ -313,7 +313,6 @@ mod tests {
         let engine = Engine::new(
             EngineConfig {
                 newsgroups: group,
-                naming: NamingMode::Random,
                 ..EngineConfig::default()
             },
             config.clone(),
@@ -324,7 +323,6 @@ mod tests {
         let result = transfer_job(
             &engine,
             "source-test",
-            Some(&name),
             vec![FileInput {
                 file_id: "file-test".into(),
                 job_id: "source-test".into(),
