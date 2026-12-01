@@ -94,8 +94,13 @@ impl DynamicLimit {
 /// How one account's connections are shared between download and posting.
 pub struct ConnectionSplit {
     total: usize,
+    /// Work slots: how many connections each side may be using.
     pub download: Arc<DynamicLimit>,
     pub upload: Arc<DynamicLimit>,
+    /// One token per *open* connection, of either side (capacity `total`).
+    /// Slots move instantly; tokens only once the other side has closed a
+    /// connection, so the account limit holds during every transition.
+    pub connections: Arc<DynamicLimit>,
     adaptive: bool,
     max_download: usize,
     window: Duration,
@@ -150,6 +155,7 @@ impl ConnectionSplit {
             total,
             download: DynamicLimit::new(download),
             upload: DynamicLimit::new(total - download),
+            connections: DynamicLimit::new(total),
             adaptive,
             max_download,
             window: DEFAULT_WINDOW,

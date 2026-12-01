@@ -11,7 +11,7 @@ use reborn_nntp::{NntpConfig, NntpConnection, NntpError};
 use reborn_nzb::{NzbFile, Segment};
 use reborn_providers::{ByteSource, NameHints, OpenedStream, SourceError, Validators};
 use reborn_transfer::ConnectionSplit;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use reborn_transfer::split::LimitPermit;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -137,14 +137,29 @@ impl ByteSource for NzbByteSource {
             ));
         }
         // Fail fast (auth, unreachable server) before handing out a stream.
+        let mut config = self.config.clone();
+        // A download connection that stops answering holds up every batch
+        // behind it (bytes are handed out in order): give up on it quickly.
+        config.io_timeout_secs = config.io_timeout_secs.min(DOWNLOAD_IO_TIMEOUT_SECS);
         let pool = Arc::new(ConnPool {
-            config: self.config.clone(),
+            config,
             idle: Mutex::new(Vec::new()),
-            open: AtomicUsize::new(0),
             split: self.fetch.split.clone(),
         });
         let first = pool.take().await.map_err(map_nntp_error)?;
         pool.put(first).await;
+        // Hands idle connections back as soon as the download share shrinks:
+        // the posters may be waiting for those tokens.
+        let trimmer = pool.split.as_ref().map(|_| {
+            let pool = Arc::downgrade(&pool);
+            AbortOnDrop(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let Some(pool) = pool.upgrade() else { return };
+                    pool.trim().await;
+                }
+            }))
+        });
 
         // Batches of consecutive segments, fetched by up to `connections`
         // tasks at once; `buffered` hands them out in NZB order.
@@ -168,6 +183,7 @@ impl ByteSource for NzbByteSource {
         let state = State {
             parts,
             pool,
+            _trimmer: trimmer,
             total: self.segments.len(),
             index: 0,
             expected_offset: 0,
@@ -257,6 +273,7 @@ impl ByteSource for NzbByteSource {
 struct State {
     parts: BoxStream<'static, Result<reborn_yenc::DecodedPart, SourceError>>,
     pool: Arc<ConnPool>,
+    _trimmer: Option<AbortOnDrop>,
     total: usize,
     index: usize,
     expected_offset: u64,
@@ -268,58 +285,103 @@ struct State {
     pending: Option<Bytes>,
 }
 
+/// Read timeout of download connections, in seconds.
+const DOWNLOAD_IO_TIMEOUT_SECS: u64 = 20;
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A download connection and, with a split, the account connection token it
+/// holds (returned only after the socket is closed: declared after `conn`).
+struct Pooled {
+    conn: NntpConnection,
+    _token: Option<LimitPermit>,
+}
+
 /// Download connections of one opened stream. Concurrency is bounded by
-/// `buffered(connections)` and, with a split, by `split.download`; idle
-/// connections beyond the split's current share are closed so the account's
-/// limit holds while connections move to the posters.
+/// `buffered(connections)` and, with a split, by `split.download`; every
+/// open connection holds one of `split.connections`, so download and posting
+/// together never exceed the account's limit.
 struct ConnPool {
     config: NntpConfig,
-    idle: Mutex<Vec<NntpConnection>>,
-    open: AtomicUsize,
+    idle: Mutex<Vec<Pooled>>,
     split: Option<Arc<ConnectionSplit>>,
 }
 
 impl ConnPool {
-    async fn take(&self) -> Result<NntpConnection, NntpError> {
+    async fn token(&self) -> Option<LimitPermit> {
+        match &self.split {
+            Some(split) => Some(split.connections.acquire().await),
+            None => None,
+        }
+    }
+
+    async fn take(&self) -> Result<Pooled, NntpError> {
         let idle = self.idle.lock().unwrap().pop();
         match idle {
-            Some(conn) => Ok(conn),
+            Some(pooled) => Ok(pooled),
             None => {
+                let token = self.token().await;
                 let conn = NntpConnection::connect(&self.config).await?;
-                self.open.fetch_add(1, Ordering::Relaxed);
-                Ok(conn)
+                Ok(Pooled {
+                    conn,
+                    _token: token,
+                })
             }
         }
     }
 
-    async fn put(&self, conn: NntpConnection) {
-        let over = self
-            .split
-            .as_ref()
-            .is_some_and(|s| self.open.load(Ordering::Relaxed) > s.download_connections());
-        if over {
-            self.open.fetch_sub(1, Ordering::Relaxed);
-            conn.quit().await;
-        } else {
-            self.idle.lock().unwrap().push(conn);
-        }
+    /// Replaces the connection of `pooled` keeping its token (the old socket
+    /// is closed first, so the count never goes over the limit).
+    async fn reconnect(&self, pooled: &mut Pooled) -> Result<(), NntpError> {
+        let fresh = NntpConnection::connect(&self.config);
+        let old = std::mem::replace(&mut pooled.conn, fresh.await?);
+        drop(old);
+        Ok(())
     }
 
-    fn discard(&self) {
-        self.open.fetch_sub(1, Ordering::Relaxed);
+    async fn put(&self, pooled: Pooled) {
+        self.idle.lock().unwrap().push(pooled);
+        self.trim().await;
+    }
+
+    /// Closes idle connections beyond the split's current download share.
+    async fn trim(&self) {
+        let Some(split) = &self.split else { return };
+        let excess: Vec<Pooled> = {
+            let mut idle = self.idle.lock().unwrap();
+            let busy = split.download.in_use();
+            let keep = split.download_connections().saturating_sub(busy);
+            let n = idle.len().saturating_sub(keep);
+            idle.drain(..n).collect()
+        };
+        futures::future::join_all(excess.into_iter().map(|p| async move {
+            p.conn.quit().await;
+            drop(p._token);
+        }))
+        .await;
     }
 
     async fn quit_all(&self) {
         let conns = std::mem::take(&mut *self.idle.lock().unwrap());
-        self.open.fetch_sub(conns.len(), Ordering::Relaxed);
-        futures::future::join_all(conns.into_iter().map(NntpConnection::quit)).await;
+        futures::future::join_all(conns.into_iter().map(|p| async move {
+            p.conn.quit().await;
+            drop(p._token);
+        }))
+        .await;
     }
 }
 
 /// Downloads one batch of consecutive segments over a single connection with
 /// pipelined `BODY` commands. A dropped connection is replaced and the batch
-/// retried; articles the server reports missing get the slower per-article
-/// retry of [`NntpConnection::body_with_retries`].
+/// retried; articles the server reports missing are asked for again on a
+/// fresh connection after 1, 2 and 4 s (a server can return 430 while it
+/// fetches the article on demand).
 async fn fetch_batch(
     pool: &ConnPool,
     batch: Vec<Segment>,
@@ -333,51 +395,41 @@ async fn fetch_batch(
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let mut conn = match pool.take().await {
-            Ok(conn) => conn,
+        let mut pooled = match pool.take().await {
+            Ok(pooled) => pooled,
             Err(e) if e.is_transient() && attempt < ATTEMPTS => {
                 tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
                 continue;
             }
             Err(e) => return Err(map_nntp_error(e)),
         };
-        let bodies = match conn.body_pipelined(&ids).await {
+        let bodies = match pooled.conn.body_pipelined(&ids).await {
             Ok(bodies) => bodies,
             Err(e) if e.is_transient() && attempt < ATTEMPTS => {
-                pool.discard();
+                // Unusable connection: dropped here (token included).
                 tracing::debug!(error = %e, attempt, "NZB batch failed, retrying on a new connection");
+                drop(pooled);
                 tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
                 continue;
             }
-            Err(e) => {
-                pool.discard();
-                return Err(map_nntp_error(e));
-            }
+            Err(e) => return Err(map_nntp_error(e)),
         };
-        let decoded = async {
-            let mut parts = Vec::with_capacity(batch.len());
-            for (segment, body) in batch.iter().zip(bodies) {
-                let body = match body {
-                    Err(NntpError::NotFound) => conn
-                        .body_with_retries(&pool.config, &segment.message_id)
-                        .await
-                        .map_err(map_nntp_error)?,
-                    other => other.map_err(map_nntp_error)?,
-                };
-                parts.push(decode_segment(segment, &body)?);
+        let mut parts = Vec::with_capacity(batch.len());
+        for (segment, body) in batch.iter().zip(bodies) {
+            let mut body = body;
+            for delay in [1, 2, 4] {
+                if !matches!(body, Err(NntpError::NotFound)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                pool.reconnect(&mut pooled).await.map_err(map_nntp_error)?;
+                body = pooled.conn.body(&segment.message_id).await;
             }
-            Ok::<_, SourceError>(parts)
+            // On error `pooled` is dropped: it may be mid-response.
+            let body = body.map_err(map_nntp_error)?;
+            parts.push(decode_segment(segment, &body)?);
         }
-        .await;
-        let parts = match decoded {
-            Ok(parts) => parts,
-            Err(e) => {
-                // The connection may be mid-response: never reuse it.
-                pool.discard();
-                return Err(e);
-            }
-        };
-        pool.put(conn).await;
+        pool.put(pooled).await;
         return Ok(parts);
     }
 }
@@ -463,6 +515,128 @@ mod tests {
             b"eventually available\r\n"
         );
         sender.await.unwrap();
+    }
+
+    /// Posts `data` as yEnc parts of `part` bytes and returns its NZB entry.
+    async fn seed(config: &NntpConfig, data: &[u8], part: usize, tag: &str) -> NzbFile {
+        let group = vec!["alt.binaries.test".to_string()];
+        let parts = data.len().div_ceil(part);
+        let mut connection = NntpConnection::connect(config).await.unwrap();
+        let mut segments = Vec::new();
+        for (i, chunk) in data.chunks(part).enumerate() {
+            let id = format!("{tag}-{i}@mock.example");
+            let mut body = Vec::new();
+            reborn_yenc::encode_part(
+                chunk,
+                &reborn_yenc::PartHeader {
+                    name: "original.mkv",
+                    part: i as u32 + 1,
+                    total: parts as u32,
+                    file_size: data.len() as u64,
+                    offset: (i * part) as u64,
+                    file_crc32: (i + 1 == parts).then(|| crc32fast::hash(data)),
+                    line_len: 128,
+                },
+                &mut body,
+            )
+            .unwrap();
+            segments.push(Segment {
+                number: i as u32 + 1,
+                bytes: body.len() as u64,
+                message_id: id.clone(),
+            });
+            let article =
+                Article::new("poster@mock.example", &group, "original.mkv", &id, body).unwrap();
+            connection.post(&article).await.unwrap();
+        }
+        connection.quit().await;
+        NzbFile {
+            poster: "poster@mock.example".into(),
+            date: 1,
+            subject: "\"original.mkv\" yEnc".into(),
+            groups: group,
+            segments,
+        }
+    }
+
+    /// Regression (0.1.6 against usenet.farm): moving connections from the
+    /// posters to the download opened the new ones before the old ones were
+    /// closed, going over the account limit; the provider silently dropped
+    /// connections and the job stalled. A server that refuses anything over
+    /// the limit must never see it, however often the split changes.
+    #[tokio::test]
+    async fn adaptive_split_never_exceeds_the_account_connection_limit() {
+        const LIMIT: usize = 6;
+        let server = MockNntp::start(MockNntpConfig {
+            max_connections: LIMIT,
+            body_delay: std::time::Duration::from_millis(15),
+            ..MockNntpConfig::default()
+        })
+        .await;
+        let config = NntpConfig::new("127.0.0.1", server.addr.port(), false)
+            .with_credentials("user", Secret::new("pass"));
+        let data: Vec<u8> = (0..1_500_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let file = seed(&config, &data, 8_000, "limit").await;
+        // Seeding connection gone before measuring.
+        while server
+            .state
+            .connections_active
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        server
+            .state
+            .max_concurrent_connections
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let split =
+            ConnectionSplit::adaptive(LIMIT).with_window(std::time::Duration::from_millis(40));
+        let (source, size, name) = NzbByteSource::inspect(config.clone(), file).await.unwrap();
+        let engine = Engine::new(
+            EngineConfig {
+                newsgroups: vec!["alt.binaries.test".into()],
+                nntp_connections: LIMIT,
+                segment_size: 16 * 1024,
+                split: Some(Arc::clone(&split)),
+                ..EngineConfig::default()
+            },
+            config.clone(),
+            CheckpointStore::open_in_memory().unwrap(),
+            Arc::new(Limits::unlimited()),
+        )
+        .unwrap();
+        let result = transfer_job(
+            &engine,
+            "limit-test",
+            vec![FileInput {
+                file_id: "limit-file".into(),
+                job_id: "limit-test".into(),
+                original_name: name,
+                path: Vec::new(),
+                file_index: 0,
+                file_count: 1,
+                size,
+                source: Arc::new(source.with_fetch(NzbFetch::with_split(Arc::clone(&split)))),
+            }],
+            &TransferControl::new(),
+            &[Arc::new(Progress::default())],
+        )
+        .await;
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert!(split.changes() >= 2, "the split must have moved: {split:?}");
+        let peak = server
+            .state
+            .max_concurrent_connections
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(peak <= LIMIT, "peak {peak} connections, limit {LIMIT}");
+        let reposted = verify::download_file(&config, &result.unwrap().nzb.files[0], None)
+            .await
+            .unwrap();
+        let mut sha = reborn_core::ResumableSha256::new();
+        sha.update(&data);
+        assert_eq!(reposted.sha256, sha.finalize_hex());
     }
 
     #[tokio::test]

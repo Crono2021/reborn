@@ -36,7 +36,15 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > | Latencia de red alta | 10,6 | 12,9 | 12,7 |
 > | Subida lenta | 11,4 | 15,2 | 15,2 |
 >
-> Pendiente de validación real con usenet.farm (requiere publicar).
+> **0.1.6 contra usenet.farm real (2026-12-01)**: arrancó a ~11,7 MB/s y se
+> atascó a los 14 s. Al mover conexiones de subida a bajada se abrían las
+> nuevas antes de cerrar las viejas y se superaba el límite de la cuenta: el
+> servidor dejó de responder en esas conexiones (bytes sin ACK) y todos los
+> lotes posteriores quedaron esperando. Corregido: cada conexión abierta,
+> de cualquier lado, consume una ficha de un total igual a `max_connections`,
+> las conexiones de bajada sobrantes se cierran en ≤ 250 ms y las de bajada
+> tienen un tiempo de espera de 20 s. Test de regresión con un servidor que
+> rechaza lo que supere el límite (falla sin el arreglo: pico 7 de 6).
 
 ## Resumen por fase
 

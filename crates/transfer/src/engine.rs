@@ -25,7 +25,7 @@ use crate::checkpoint::{
 use crate::control::{Progress, TransferControl};
 use crate::limiter::Limits;
 use crate::naming;
-use crate::split::ConnectionSplit;
+use crate::split::{ConnectionSplit, LimitPermit};
 use bytes::{Buf, Bytes};
 use futures::StreamExt;
 use reborn_core::{ResumableSha256, Sha256State};
@@ -894,12 +894,15 @@ fn is_duplicate_rejection(e: &NntpError) -> bool {
 
 /// Counts an open NNTP connection in [`Progress::connections_open`] for as
 /// long as it lives.
-struct OpenConn(Arc<Progress>);
+/// With a split it also holds one of the account's connection tokens, so
+/// the token is only returned once the socket is gone (it is declared after
+/// the connection in the tuple, and dropped after it).
+struct OpenConn(Arc<Progress>, #[allow(dead_code)] Option<LimitPermit>);
 
 impl OpenConn {
-    fn new(p: &Arc<Progress>) -> Self {
+    fn new(p: &Arc<Progress>, token: Option<LimitPermit>) -> Self {
         p.connections_open.fetch_add(1, Ordering::Relaxed);
-        Self(Arc::clone(p))
+        Self(Arc::clone(p), token)
     }
 }
 
@@ -956,8 +959,17 @@ async fn post_loop(
                     return Ok(());
                 }
                 if conn.is_none() {
+                    // Never open more connections than the account allows,
+                    // not even while connections move between both sides.
+                    let token = match &ctx.cfg.split {
+                        None => None,
+                        Some(split) => Some(tokio::select! {
+                            t = split.connections.acquire() => t,
+                            _ = ctx.stop.cancelled() => return Ok(()),
+                        }),
+                    };
                     match NntpConnection::connect(&ctx.nntp).await {
-                        Ok(c) => conn = Some((c, OpenConn::new(&ctx.progress))),
+                        Ok(c) => conn = Some((c, OpenConn::new(&ctx.progress, token))),
                         Err(e) if e.is_account_problem() => return Err(e.into()),
                         Err(e) if e.is_transient() && attempt + 1 < ctx.cfg.max_post_attempts => {
                             tracing::warn!(error = %e, "NNTP connect failed, retrying");
