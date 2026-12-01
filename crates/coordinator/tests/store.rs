@@ -187,7 +187,16 @@ fn lease_expiry_requeues_and_fences_old_worker() {
         .unwrap();
     assert_eq!(n1, n2);
     assert_eq!(s.job(&a1.job_id).unwrap().state, "completed");
-    assert!(s.nzb_path(dir.path(), &n1).unwrap().exists());
+    let stored = s.nzb_path(dir.path(), &n1).unwrap();
+    assert!(stored.exists());
+    assert!(stored.to_str().unwrap().ends_with(".nzb.zst"));
+    // NZBs stored by older versions (plain XML) are still found.
+    let xml =
+        reborn_coordinator::nzb_storage::decode(&std::fs::read(&stored).unwrap(), 1 << 20).unwrap();
+    std::fs::remove_file(&stored).unwrap();
+    let legacy = dir.path().join(format!("{n1}.nzb"));
+    std::fs::write(&legacy, &xml).unwrap();
+    assert_eq!(s.nzb_path(dir.path(), &n1).unwrap(), legacy);
     assert_eq!(
         s.find_confirmed(&"b".repeat(64), 10)
             .unwrap()

@@ -29,6 +29,7 @@ tracing-subscriber = { workspace = true }
 rusqlite = { workspace = true }
 rusqlite_migration = { workspace = true }
 sha2 = { workspace = true }
+zstd = { workspace = true }
 data-encoding = { workspace = true }
 rust-embed = { workspace = true }
 mime_guess = { workspace = true }

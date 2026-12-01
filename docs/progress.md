@@ -21,7 +21,7 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > origen en memoria publicando en `alt.binaries.test` (pruebas de 30 s, TLS):
 > - 8 conexiones: ~371 Mbps con BBR y ~175 Mbps con CUBIC (igual que Nyuu
 >   proporcionalmente).
-> - Buffer de escritura de 256 KiB + artículo en una sola escritura (D33):
+> - Buffer de escritura de 256 KiB + artículo en una sola escritura (D34):
 >   +47 % y +63 % por conexión con CUBIC, comparando ambas versiones a la vez.
 
 ## Resumen por fase
@@ -151,6 +151,10 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   (medido en local, compilación release); sin desplegar.
   **Simulado** (pruebas de API); sin probar en el despliegue real.
 - Revisión de seguridad independiente: 0 críticos/altos; 6 defectos medios/bajos corregidos con pruebas (ver docs/security.md).
+
+- **NZB comprimidos en el coordinador** (D33): `nzb/{id}.nzb.zst` con zstd -3,
+  ~4,2× más pequeños (estudio en `docs/nzb-compression.md`). La descarga
+  devuelve XML normal y los `{id}.nzb` antiguos siguen funcionando.
 
 ## Bloqueos (requieren al usuario)
 
