@@ -55,6 +55,11 @@ pub enum SourceError {
     Unsupported(String),
     #[error("link unavailable: {0}")]
     Unavailable(String),
+    /// The content no longer exists at its source (for example, Usenet
+    /// articles that expired or were taken down): retrying cannot help,
+    /// whichever worker tries it.
+    #[error("content no longer available: {0}")]
+    Gone(String),
     #[error("download URL expired or rejected")]
     Expired,
     #[error("provider temporarily unavailable: {0}")]
@@ -75,6 +80,10 @@ impl SourceError {
             self,
             SourceError::RateLimited { .. } | SourceError::Temporary(_) | SourceError::Network(_)
         )
+    }
+    /// The job can never succeed: the coordinator must not requeue it.
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, SourceError::Gone(_))
     }
     /// The worker must stop and tell the user.
     pub fn is_account_problem(&self) -> bool {

@@ -65,6 +65,15 @@ impl WorkerError {
             _ => false,
         }
     }
+
+    /// The job can never succeed, whichever worker tries it.
+    pub fn is_permanent(&self) -> bool {
+        match self {
+            WorkerError::Source(e) => e.is_permanent(),
+            WorkerError::Transfer(e) => e.is_permanent(),
+            _ => false,
+        }
+    }
 }
 
 /// Test hooks: point AllDebrid at a mock and relax the network policy.
@@ -487,6 +496,12 @@ impl WorkerContext {
             return Err(SourceError::Temporary(format!(
                 "NZBIndex returned {status}"
             )));
+        }
+        if matches!(
+            status,
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+        ) {
+            return Err(SourceError::Gone(format!("NZBIndex returned {status}")));
         }
         if !status.is_success() {
             return Err(SourceError::Unavailable(format!(

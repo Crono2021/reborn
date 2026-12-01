@@ -193,7 +193,7 @@ fn map_nntp_error(e: NntpError) -> SourceError {
         return SourceError::Auth(reborn_core::redact(&e.to_string()));
     }
     match e {
-        NntpError::NotFound => SourceError::Unavailable("NZB article missing".into()),
+        NntpError::NotFound => SourceError::Gone("NZB article missing".into()),
         NntpError::Timeout => SourceError::Temporary("NNTP request timed out".into()),
         NntpError::Io(e) => SourceError::Network(reborn_core::redact(&e.to_string())),
         _ => SourceError::Temporary("NNTP request failed".into()),
@@ -257,6 +257,32 @@ mod tests {
             b"eventually available\r\n"
         );
         sender.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_articles_are_a_permanent_failure() {
+        let server = MockNntp::start(MockNntpConfig::default()).await;
+        let config = NntpConfig::new("127.0.0.1", server.addr.port(), false)
+            .with_credentials("user", Secret::new("pass"));
+        let file = NzbFile {
+            poster: "poster@mock.example".into(),
+            date: 1,
+            subject: "\"expired.mkv\" yEnc".into(),
+            groups: vec!["alt.binaries.test".into()],
+            segments: vec![Segment {
+                number: 1,
+                bytes: 1_000,
+                message_id: "expired@mock.example".into(),
+            }],
+        };
+        let Err(e) = NzbByteSource::inspect(config, file).await else {
+            panic!("an NZB whose articles are missing must not resolve");
+        };
+        assert!(matches!(e, SourceError::Gone(_)), "{e:?}");
+        assert!(!e.is_transient());
+        // The coordinator is told not to requeue it.
+        let e = crate::runner::WorkerError::Source(e);
+        assert!(e.is_permanent() && !e.is_account_problem());
     }
 
     #[tokio::test]

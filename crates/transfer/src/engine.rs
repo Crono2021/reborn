@@ -132,6 +132,11 @@ impl TransferError {
         }
     }
 
+    /// Can never succeed, on this worker or any other (content gone).
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, TransferError::Source(e) if e.is_permanent())
+    }
+
     /// May succeed later from the checkpoint (network, rate limits, expiry).
     pub fn is_retryable(&self) -> bool {
         match self {

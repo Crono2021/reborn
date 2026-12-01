@@ -495,7 +495,7 @@ pub async fn run_loop(
                 }
             }
             Err(e) => {
-                let retryable = !e.is_account_problem();
+                let retryable = !e.is_account_problem() && !e.is_permanent();
                 if reason.is_none() {
                     let _ = client
                         .fail(&proto::FailRequest {
