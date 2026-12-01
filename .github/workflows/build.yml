@@ -19,8 +19,9 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-latest, target: x86_64-apple-darwin }  # cross-compiled: Intel runners retired
-          - { os: macos-latest, target: aarch64-apple-darwin }
+          # Both macOS targets in one job (one wait in the macOS queue);
+          # Intel is cross-compiled: Intel runners are retired.
+          - { os: macos-latest, target: aarch64-apple-darwin, target2: x86_64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     steps:
@@ -34,21 +35,38 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile --filter @reborn/admin...
       - run: pnpm --filter @reborn/admin build
-      - run: rustup target add ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }} -p reborn-cli -p reborn-coordinator
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        run: |
+          for t in ${{ matrix.target }} ${{ matrix.target2 }}; do
+            rustup target add "$t"
+            cargo build --release --locked --target "$t" -p reborn-cli -p reborn-coordinator
+          done
       - name: Package with checksums
         shell: bash
         run: |
-          mkdir dist
-          for b in reborn reborn-coordinator; do
-            f=target/${{ matrix.target }}/release/$b; [ -f "$f.exe" ] && f="$f.exe"
-            cp "$f" dist/
+          for t in ${{ matrix.target }} ${{ matrix.target2 }}; do
+            mkdir -p "dist/$t"
+            for b in reborn reborn-coordinator; do
+              f=target/$t/release/$b; [ -f "$f.exe" ] && f="$f.exe"
+              cp "$f" "dist/$t/"
+            done
+            # Written outside the folder so it does not list itself.
+            (cd "dist/$t" && (sha256sum * 2>/dev/null || shasum -a 256 *) > ../SHA256SUMS.tmp)
+            mv dist/SHA256SUMS.tmp "dist/$t/SHA256SUMS"
           done
-          cd dist && (sha256sum * 2>/dev/null || shasum -a 256 *) > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: reborn-${{ matrix.target }}
-          path: dist/
+          path: dist/${{ matrix.target }}/
+      - if: matrix.target2
+        uses: actions/upload-artifact@v4
+        with:
+          name: reborn-${{ matrix.target2 }}
+          path: dist/${{ matrix.target2 }}/
 
   desktop:
     name: Desktop app (${{ matrix.platform }})
@@ -78,6 +96,10 @@ jobs:
       - run: rustup show
       - if: matrix.target
         run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          key: ${{ matrix.platform }}-${{ matrix.target }}
       # Builds installers (NSIS, DMG/.app, AppImage, DEB). No signing keys are
       # configured, so binaries are unsigned (see docs/deployment.md).
       - run: pnpm --filter @reborn/desktop tauri build ${{ matrix.args }}
