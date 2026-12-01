@@ -6,8 +6,11 @@
 //!   optional TLS (self-signed CA generated per test) and fault injection.
 //! * [`http_origin`]: HTTP server streaming synthetic files with optional
 //!   Range support, ETag, mid-stream disconnects and throttling.
+//! * [`shaper`]: TCP proxy adding latency and per-connection / per-line
+//!   bandwidth caps, for benchmarks that need a realistic network path.
 
 pub mod alldebrid_mock;
 pub mod http_origin;
 pub mod nntp_server;
+pub mod shaper;
 pub mod synthetic;

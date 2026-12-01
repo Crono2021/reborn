@@ -11,6 +11,7 @@ pub mod job;
 pub mod limiter;
 pub mod naming;
 pub mod restore;
+pub mod split;
 pub mod verify;
 
 pub use checkpoint::{CheckpointStore, PosterIdentity};
@@ -18,3 +19,4 @@ pub use control::{Progress, ProgressSnapshot, TransferControl};
 pub use engine::{Engine, EngineConfig, FileInput, FileOutcome, TransferError};
 pub use job::{JobOutcome, transfer_job};
 pub use limiter::{Limits, RateLimiter};
+pub use split::{ConnectionSplit, DynamicLimit};

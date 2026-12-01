@@ -24,6 +24,20 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > - Buffer de escritura de 256 KiB + artículo en una sola escritura (D34):
 >   +47 % y +63 % por conexión con CUBIC, comparando ambas versiones a la vez.
 
+> **Descarga de trabajos NZB en paralelo + reparto adaptativo (D35, 2026-12-01)** — **Simulado**:
+> antes, ~1 MB/s reales por pedir los artículos de uno en uno. Banco simulado
+> (`cargo test --release -p reborn-worker --test nzb_bench -- --ignored --nocapture`,
+> 768 MiB, 50 conexiones), en MB/s:
+>
+> | Escenario | 20/80 fijo | 50/50 fijo | Adaptativo |
+> |---|---|---|---|
+> | Servidor lento por artículo | 11,4 | 25,8 | 26,1 |
+> | Bajada limitada por conexión | 8,9 | 18,6 | 22,3 |
+> | Latencia de red alta | 10,6 | 12,9 | 12,7 |
+> | Subida lenta | 11,4 | 15,2 | 15,2 |
+>
+> Pendiente de validación real con usenet.farm (requiere publicar).
+
 ## Resumen por fase
 
 | Fase | Estado |

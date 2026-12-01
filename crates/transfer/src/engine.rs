@@ -25,6 +25,7 @@ use crate::checkpoint::{
 use crate::control::{Progress, TransferControl};
 use crate::limiter::Limits;
 use crate::naming;
+use crate::split::ConnectionSplit;
 use bytes::{Buf, Bytes};
 use futures::StreamExt;
 use reborn_core::{ResumableSha256, Sha256State};
@@ -55,6 +56,9 @@ pub struct EngineConfig {
     pub line_len: usize,
     pub backoff_base: Duration,
     pub backoff_max: Duration,
+    /// Shares `nntp_connections` with a download that also uses the Usenet
+    /// account (NZB sources): only `split.upload` posters run at a time.
+    pub split: Option<Arc<ConnectionSplit>>,
 }
 
 impl Default for EngineConfig {
@@ -69,6 +73,7 @@ impl Default for EngineConfig {
             line_len: reborn_yenc::DEFAULT_LINE_LEN,
             backoff_base: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
+            split: None,
         }
     }
 }
@@ -87,6 +92,11 @@ impl EngineConfig {
         }
         if self.nntp_connections == 0 || self.nntp_connections > 100 {
             return cfg("NNTP connections must be between 1 and 100");
+        }
+        if let Some(split) = &self.split
+            && split.total() != self.nntp_connections
+        {
+            return cfg("connection split must cover exactly the NNTP connections");
         }
         if self.newsgroups.is_empty() {
             return cfg("at least one newsgroup is required");
@@ -412,11 +422,30 @@ impl Engine {
             })
             .collect();
         drop(ev_tx);
+        let controller = self
+            .cfg
+            .split
+            .as_ref()
+            .filter(|s| s.is_adaptive())
+            .map(|split| {
+                let split = Arc::clone(split);
+                let progress = Arc::clone(&progress);
+                let control = control.clone();
+                tokio::spawn(async move {
+                    split
+                        .control(
+                            || progress.bytes_confirmed.load(Ordering::Relaxed),
+                            || control.is_paused(),
+                        )
+                        .await
+                })
+            });
 
         // If this future is dropped, no task may keep posting.
         let _guard = AbortOnDrop(
             std::iter::once(reader.abort_handle())
                 .chain(posters.iter().map(|p| p.abort_handle()))
+                .chain(controller.iter().map(|c| c.abort_handle()))
                 .collect(),
         );
 
@@ -651,10 +680,14 @@ async fn read_loop(
             return Err(TransferError::Cancelled);
         }
         let len = ctx.seg_len(idx) as usize;
+        let waited = std::time::Instant::now();
         let permit = tokio::select! {
             p = Arc::clone(&budget).acquire_many_owned(cost) => p.map_err(|_| TransferError::Internal("budget closed".into()))?,
             _ = ctx.stop.cancelled() => return Err(TransferError::Cancelled),
         };
+        if let Some(split) = &ctx.cfg.split {
+            split.record_blocked(waited.elapsed());
+        }
         let mut buf = Vec::with_capacity(len);
         while buf.len() < len {
             if leftover.is_empty() {
@@ -776,8 +809,12 @@ async fn read_loop(
             snapshot,
             _permit: permit,
         };
+        let waited = std::time::Instant::now();
         if job_tx.send(job).await.is_err() {
             return Err(TransferError::Cancelled);
+        }
+        if let Some(split) = &ctx.cfg.split {
+            split.record_blocked(waited.elapsed());
         }
     }
     drop(job_tx);
@@ -880,6 +917,24 @@ async fn post_loop(
     let mut conn: Option<(NntpConnection, OpenConn)> = None;
     let result = async {
         loop {
+            // With a connection split, only `split.upload` posters may hold a
+            // connection; the others close theirs and wait for a slot.
+            let _slot = match &ctx.cfg.split {
+                None => None,
+                Some(split) => Some(match split.upload.try_acquire() {
+                    Some(slot) => slot,
+                    None => {
+                        if let Some((c, _)) = conn.take() {
+                            c.quit().await;
+                        }
+                        tokio::select! {
+                            slot = split.upload.acquire() => slot,
+                            _ = ctx.stop.cancelled() => return Ok(()),
+                        }
+                    }
+                }),
+            };
+            let waited = std::time::Instant::now();
             let job = {
                 let mut rx = jobs.lock().await;
                 tokio::select! {
@@ -888,6 +943,9 @@ async fn post_loop(
                 }
             };
             let Some(job) = job else { return Ok(()) };
+            if let Some(split) = &ctx.cfg.split {
+                split.record_starved(waited.elapsed());
+            }
             let article = build_article(ctx, &job)?;
             let size = article.size();
             let mut attempt = 0u32;

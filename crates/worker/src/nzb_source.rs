@@ -6,13 +6,68 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use crc32fast::Hasher;
-use futures::stream;
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use reborn_nntp::{NntpConfig, NntpConnection, NntpError};
 use reborn_nzb::{NzbFile, Segment};
 use reborn_providers::{ByteSource, NameHints, OpenedStream, SourceError, Validators};
-use std::sync::Arc;
+use reborn_transfer::ConnectionSplit;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const CHUNK: usize = 64 * 1024;
+
+/// How the articles of an NZB are downloaded: up to `connections` NNTP
+/// connections in parallel, each with up to `pipeline` `BODY` commands in
+/// flight. With a [`ConnectionSplit`], the number of connections follows
+/// `split.download` (shared with the posters of the same account) and
+/// `connections` is ignored. At most `connections * pipeline` decoded
+/// segments are held in memory ahead of the consumer.
+#[derive(Debug, Clone)]
+pub struct NzbFetch {
+    pub connections: usize,
+    pub pipeline: usize,
+    pub split: Option<Arc<ConnectionSplit>>,
+}
+
+/// `BODY` commands sent ahead on each download connection.
+pub const DEFAULT_PIPELINE: usize = 2;
+
+impl NzbFetch {
+    /// One connection, one article at a time (the behaviour before D35).
+    pub const SEQUENTIAL: NzbFetch = NzbFetch {
+        connections: 1,
+        pipeline: 1,
+        split: None,
+    };
+
+    /// Download side of `split`, with the default pipeline depth.
+    pub fn with_split(split: Arc<ConnectionSplit>) -> Self {
+        Self {
+            connections: split.max_download(),
+            pipeline: DEFAULT_PIPELINE,
+            split: Some(split),
+        }
+    }
+
+    fn normalized(self) -> Self {
+        let connections = match &self.split {
+            Some(split) => split.max_download(),
+            None => self.connections.clamp(1, 100),
+        };
+        Self {
+            connections,
+            pipeline: self.pipeline.clamp(1, 32),
+            split: self.split,
+        }
+    }
+}
+
+impl Default for NzbFetch {
+    fn default() -> Self {
+        Self::SEQUENTIAL
+    }
+}
 
 /// NNTP-backed source for one already parsed NZB file.
 pub struct NzbByteSource {
@@ -21,6 +76,7 @@ pub struct NzbByteSource {
     size: u64,
     name: String,
     yenc_name: String,
+    fetch: NzbFetch,
 }
 
 impl NzbByteSource {
@@ -60,8 +116,15 @@ impl NzbByteSource {
             size,
             name: name.clone(),
             yenc_name: part.name,
+            fetch: NzbFetch::default(),
         };
         Ok((source, size, name))
+    }
+
+    /// Sets how many connections and pipelined commands download articles.
+    pub fn with_fetch(mut self, fetch: NzbFetch) -> Self {
+        self.fetch = fetch.normalized();
+        self
     }
 }
 
@@ -73,13 +136,39 @@ impl ByteSource for NzbByteSource {
                 "NZB offset exceeds file size".into(),
             ));
         }
-        let conn = NntpConnection::connect(&self.config)
-            .await
-            .map_err(map_nntp_error)?;
-        let state = State {
-            conn: Some(conn),
+        // Fail fast (auth, unreachable server) before handing out a stream.
+        let pool = Arc::new(ConnPool {
             config: self.config.clone(),
-            segments: self.segments.clone(),
+            idle: Mutex::new(Vec::new()),
+            open: AtomicUsize::new(0),
+            split: self.fetch.split.clone(),
+        });
+        let first = pool.take().await.map_err(map_nntp_error)?;
+        pool.put(first).await;
+
+        // Batches of consecutive segments, fetched by up to `connections`
+        // tasks at once; `buffered` hands them out in NZB order.
+        let batches: Vec<Vec<Segment>> = self
+            .segments
+            .chunks(self.fetch.pipeline)
+            .map(<[Segment]>::to_vec)
+            .collect();
+        let fetch_pool = Arc::clone(&pool);
+        let parts: BoxStream<'static, Result<reborn_yenc::DecodedPart, SourceError>> =
+            stream::iter(batches)
+                .map(move |batch| {
+                    let pool = Arc::clone(&fetch_pool);
+                    async move { fetch_batch(&pool, batch).await }
+                })
+                .buffered(self.fetch.connections)
+                .map_ok(|parts| stream::iter(parts.into_iter().map(Ok)))
+                .try_flatten()
+                .boxed();
+
+        let state = State {
+            parts,
+            pool,
+            total: self.segments.len(),
             index: 0,
             expected_offset: 0,
             requested_offset: offset,
@@ -99,20 +188,19 @@ impl ByteSource for NzbByteSource {
                     }
                     return Ok(Some((pending, state)));
                 }
-                if state.index == state.segments.len() {
-                    if let Some(conn) = state.conn.take() {
-                        conn.quit().await;
-                    }
+                if state.index == state.total {
+                    state.pool.quit_all().await;
                     return Ok(None);
                 }
-                let seg = &state.segments[state.index];
-                let conn = state.conn.as_mut().expect("connection is present");
-                let part = read_part(conn, &state.config, seg).await?;
+                let part = match state.parts.next().await {
+                    Some(part) => part?,
+                    None => return Err(SourceError::Changed),
+                };
                 let end = state
                     .expected_offset
                     .checked_add(part.data.len() as u64)
                     .ok_or(SourceError::Changed)?;
-                let is_last = state.index + 1 == state.segments.len();
+                let is_last = state.index + 1 == state.total;
                 if part.offset != state.expected_offset
                     || part.file_size != state.size
                     || part.name != state.yenc_name
@@ -167,9 +255,9 @@ impl ByteSource for NzbByteSource {
 }
 
 struct State {
-    conn: Option<NntpConnection>,
-    config: NntpConfig,
-    segments: Arc<Vec<Segment>>,
+    parts: BoxStream<'static, Result<reborn_yenc::DecodedPart, SourceError>>,
+    pool: Arc<ConnPool>,
+    total: usize,
     index: usize,
     expected_offset: u64,
     requested_offset: u64,
@@ -178,6 +266,120 @@ struct State {
     crc: Hasher,
     expected_crc: Option<u32>,
     pending: Option<Bytes>,
+}
+
+/// Download connections of one opened stream. Concurrency is bounded by
+/// `buffered(connections)` and, with a split, by `split.download`; idle
+/// connections beyond the split's current share are closed so the account's
+/// limit holds while connections move to the posters.
+struct ConnPool {
+    config: NntpConfig,
+    idle: Mutex<Vec<NntpConnection>>,
+    open: AtomicUsize,
+    split: Option<Arc<ConnectionSplit>>,
+}
+
+impl ConnPool {
+    async fn take(&self) -> Result<NntpConnection, NntpError> {
+        let idle = self.idle.lock().unwrap().pop();
+        match idle {
+            Some(conn) => Ok(conn),
+            None => {
+                let conn = NntpConnection::connect(&self.config).await?;
+                self.open.fetch_add(1, Ordering::Relaxed);
+                Ok(conn)
+            }
+        }
+    }
+
+    async fn put(&self, conn: NntpConnection) {
+        let over = self
+            .split
+            .as_ref()
+            .is_some_and(|s| self.open.load(Ordering::Relaxed) > s.download_connections());
+        if over {
+            self.open.fetch_sub(1, Ordering::Relaxed);
+            conn.quit().await;
+        } else {
+            self.idle.lock().unwrap().push(conn);
+        }
+    }
+
+    fn discard(&self) {
+        self.open.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    async fn quit_all(&self) {
+        let conns = std::mem::take(&mut *self.idle.lock().unwrap());
+        self.open.fetch_sub(conns.len(), Ordering::Relaxed);
+        futures::future::join_all(conns.into_iter().map(NntpConnection::quit)).await;
+    }
+}
+
+/// Downloads one batch of consecutive segments over a single connection with
+/// pipelined `BODY` commands. A dropped connection is replaced and the batch
+/// retried; articles the server reports missing get the slower per-article
+/// retry of [`NntpConnection::body_with_retries`].
+async fn fetch_batch(
+    pool: &ConnPool,
+    batch: Vec<Segment>,
+) -> Result<Vec<reborn_yenc::DecodedPart>, SourceError> {
+    const ATTEMPTS: u32 = 3;
+    let ids: Vec<&str> = batch.iter().map(|s| s.message_id.as_str()).collect();
+    let _slot = match &pool.split {
+        Some(split) => Some(split.download.acquire().await),
+        None => None,
+    };
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut conn = match pool.take().await {
+            Ok(conn) => conn,
+            Err(e) if e.is_transient() && attempt < ATTEMPTS => {
+                tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                continue;
+            }
+            Err(e) => return Err(map_nntp_error(e)),
+        };
+        let bodies = match conn.body_pipelined(&ids).await {
+            Ok(bodies) => bodies,
+            Err(e) if e.is_transient() && attempt < ATTEMPTS => {
+                pool.discard();
+                tracing::debug!(error = %e, attempt, "NZB batch failed, retrying on a new connection");
+                tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                continue;
+            }
+            Err(e) => {
+                pool.discard();
+                return Err(map_nntp_error(e));
+            }
+        };
+        let decoded = async {
+            let mut parts = Vec::with_capacity(batch.len());
+            for (segment, body) in batch.iter().zip(bodies) {
+                let body = match body {
+                    Err(NntpError::NotFound) => conn
+                        .body_with_retries(&pool.config, &segment.message_id)
+                        .await
+                        .map_err(map_nntp_error)?,
+                    other => other.map_err(map_nntp_error)?,
+                };
+                parts.push(decode_segment(segment, &body)?);
+            }
+            Ok::<_, SourceError>(parts)
+        }
+        .await;
+        let parts = match decoded {
+            Ok(parts) => parts,
+            Err(e) => {
+                // The connection may be mid-response: never reuse it.
+                pool.discard();
+                return Err(e);
+            }
+        };
+        pool.put(conn).await;
+        return Ok(parts);
+    }
 }
 
 fn quoted_subject_name(subject: &str) -> Option<String> {
@@ -209,7 +411,11 @@ async fn read_part(
         .body_with_retries(config, &segment.message_id)
         .await
         .map_err(map_nntp_error)?;
-    let part = reborn_yenc::decode_part(&body)
+    decode_segment(segment, &body)
+}
+
+fn decode_segment(segment: &Segment, body: &[u8]) -> Result<reborn_yenc::DecodedPart, SourceError> {
+    let part = reborn_yenc::decode_part(body)
         .map_err(|e| SourceError::Unexpected(format!("corrupt NZB segment: {e}")))?;
     if part.part.is_some_and(|number| number != segment.number) {
         return Err(SourceError::Changed);
@@ -294,7 +500,9 @@ mod tests {
         let group = vec!["alt.binaries.test".to_string()];
         let mut connection = NntpConnection::connect(&config).await.unwrap();
         let mut segments = Vec::new();
-        for (i, chunk) in data.chunks(84_000).enumerate() {
+        const PART: usize = 10_000;
+        let parts = data.len().div_ceil(PART);
+        for (i, chunk) in data.chunks(PART).enumerate() {
             let id = format!("source-{i}@mock.example");
             let mut body = Vec::new();
             reborn_yenc::encode_part(
@@ -302,10 +510,10 @@ mod tests {
                 &reborn_yenc::PartHeader {
                     name: "original.mkv",
                     part: i as u32 + 1,
-                    total: 2,
+                    total: parts as u32,
                     file_size: data.len() as u64,
-                    offset: (i * 84_000) as u64,
-                    file_crc32: (i == 1).then(|| crc32fast::hash(&data)),
+                    offset: (i * PART) as u64,
+                    file_crc32: (i + 1 == parts).then(|| crc32fast::hash(&data)),
                     line_len: 128,
                 },
                 &mut body,
@@ -328,9 +536,16 @@ mod tests {
             groups: group.clone(),
             segments,
         };
+        // Pipelined, parallel download sharing 4 connections with the posters.
+        let split = ConnectionSplit::fixed(4, 2);
         let (source, size, name) = NzbByteSource::inspect(config.clone(), file.clone())
             .await
             .unwrap();
+        let source = source.with_fetch(NzbFetch {
+            connections: 3,
+            pipeline: 3,
+            split: None,
+        });
         let offset = 90_000;
         let opened = source.open(offset as u64).await.unwrap();
         assert_eq!(opened.start_offset, offset as u64);
@@ -339,6 +554,8 @@ mod tests {
         let engine = Engine::new(
             EngineConfig {
                 newsgroups: group,
+                nntp_connections: 4,
+                split: Some(Arc::clone(&split)),
                 ..EngineConfig::default()
             },
             config.clone(),
@@ -357,13 +574,21 @@ mod tests {
                 file_index: 0,
                 file_count: 1,
                 size,
-                source: Arc::new(source),
+                source: Arc::new(source.with_fetch(NzbFetch::with_split(Arc::clone(&split)))),
             }],
             &TransferControl::new(),
             &[Arc::new(Progress::default())],
         )
         .await
         .unwrap();
+        assert!(
+            server
+                .state
+                .max_concurrent_connections
+                .load(std::sync::atomic::Ordering::SeqCst)
+                <= 5,
+            "download + posting must stay within the split (+1 for the test's reader)"
+        );
         let original = verify::download_file(&config, &file, None).await.unwrap();
         let reposted = verify::download_file(&config, &result.nzb.files[0], None)
             .await

@@ -447,6 +447,57 @@ impl NntpConnection {
         }
     }
 
+    /// Pipelined `BODY` (RFC 3977 §3.5): sends every command in one write and
+    /// then reads the responses in order, so the round trip is paid once per
+    /// batch instead of once per article.
+    ///
+    /// The outer error means the connection is unusable (I/O, timeout,
+    /// protocol violation, account problem); the inner results are the
+    /// per-article outcomes (e.g. [`NntpError::NotFound`]).
+    pub async fn body_pipelined(
+        &mut self,
+        message_ids: &[&str],
+    ) -> Result<Vec<Result<Vec<u8>, NntpError>>, NntpError> {
+        let mut cmds = String::with_capacity(message_ids.len() * 64);
+        for id in message_ids {
+            check_msgid(id)?;
+            cmds.push_str("BODY <");
+            cmds.push_str(id);
+            cmds.push_str(">\r\n");
+        }
+        tokio::time::timeout(self.io_timeout, async {
+            self.stream.write_all(cmds.as_bytes()).await?;
+            self.stream.flush().await
+        })
+        .await
+        .map_err(|_| NntpError::Timeout)??;
+        let mut out = Vec::with_capacity(message_ids.len());
+        for _ in message_ids {
+            let r = self.read_response().await?;
+            out.push(match r.code {
+                222 => Ok(self.read_multiline(self.max_body).await?),
+                430 => Err(NntpError::NotFound),
+                400 | 502 => {
+                    return Err(NntpError::ServiceUnavailable {
+                        code: r.code,
+                        msg: r.text,
+                    });
+                }
+                480 => {
+                    return Err(NntpError::AuthFailed {
+                        code: 480,
+                        msg: r.text,
+                    });
+                }
+                c => Err(NntpError::Unexpected {
+                    code: c,
+                    msg: r.text,
+                }),
+            });
+        }
+        Ok(out)
+    }
+
     /// Fetches a body again on a fresh connection after a missing response.
     /// A server can return 430 while fetching the article on demand.
     pub async fn body_with_retries(

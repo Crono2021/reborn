@@ -45,6 +45,10 @@ pub struct MockNntpConfig {
     pub store: StoreMode,
     pub max_connections: usize,
     pub tls: bool,
+    /// Time the server takes to start answering each `BODY` (backend
+    /// storage). Pipelined commands on one connection are served in order,
+    /// so this adds up per connection like on a real server.
+    pub body_delay: std::time::Duration,
 }
 
 impl Default for MockNntpConfig {
@@ -57,6 +61,7 @@ impl Default for MockNntpConfig {
             store: StoreMode::Full,
             max_connections: 64,
             tls: false,
+            body_delay: std::time::Duration::ZERO,
         }
     }
 }
@@ -270,6 +275,9 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                 "430 no such article".into()
             }
         } else if let Some(id) = upper.strip_prefix("BODY ").map(|_| msgid_arg(cmd)) {
+            if !cfg.body_delay.is_zero() {
+                tokio::time::sleep(cfg.body_delay).await;
+            }
             let art = st.articles.lock().unwrap().get(&id).cloned();
             match art.and_then(|a| a.body) {
                 Some(body) => {

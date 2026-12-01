@@ -3,6 +3,7 @@
 //! the link and receives the NZB).
 
 use crate::config::{Paths, UsenetProfile, WorkerConfig, write_private};
+use crate::nzb_source::NzbFetch;
 use crate::schedule::{Availability, Scheduler};
 use crate::secrets::{SecretStore, names};
 use reborn_core::Secret;
@@ -10,6 +11,7 @@ use reborn_nntp::NntpConfig;
 use reborn_provider_alldebrid::{AllDebridConfig, AllDebridProvider};
 use reborn_providers::net_guard::{NetPolicy, guarded_client};
 use reborn_providers::{ByteSource, ResolvedLink, SourceError, SourceFile, SourceProvider};
+use reborn_transfer::ConnectionSplit;
 use reborn_transfer::engine::FileInput;
 use reborn_transfer::*;
 use sha2::Digest;
@@ -223,13 +225,15 @@ impl WorkerContext {
         Ok(c)
     }
 
-    fn engine(&self) -> Result<Engine, WorkerError> {
+    /// `split` shares the profile's connections with an NZB download.
+    fn engine(&self, split: Option<Arc<ConnectionSplit>>) -> Result<Engine, WorkerError> {
         let p = self.profile()?;
         let cfg = EngineConfig {
             segment_size: p.segment_size.0,
             buffer_budget: self.config.limits.buffer_budget.0,
             nntp_connections: p.max_connections,
             newsgroups: p.newsgroups.clone(),
+            split,
             ..Default::default()
         };
         Ok(Engine::new(
@@ -298,10 +302,22 @@ impl WorkerContext {
         let nzb_link = normalized
             .as_deref()
             .filter(|url| url.starts_with(NZBINDEX_DOWNLOAD));
-        let engine = self.engine()?;
+        // NZB jobs download from the same Usenet account they post to: its
+        // connections are split between both sides and rebalanced live (D35).
+        // With a single connection there is nothing to split: one reader and
+        // one poster, as before.
+        let connections = self.profile()?.max_connections;
+        let split = nzb_link
+            .filter(|_| connections >= 2)
+            .map(|_| ConnectionSplit::adaptive(connections));
+        let engine = self.engine(split.clone())?;
         let (source, resolved) = if let Some(nzb_link) = nzb_link {
+            let fetch = split
+                .clone()
+                .map(NzbFetch::with_split)
+                .unwrap_or(NzbFetch::SEQUENTIAL);
             tokio::select! {
-                result = self.with_retries(max_attempts, || self.resolve_nzb(nzb_link)) => result?,
+                result = self.with_retries(max_attempts, || self.resolve_nzb(nzb_link, fetch.clone())) => result?,
                 _ = control.token().cancelled() => return Err(WorkerError::Transfer(TransferError::Cancelled)),
             }
         } else {
@@ -445,7 +461,11 @@ impl WorkerContext {
         self.export(job_id, outcome)
     }
 
-    async fn resolve_nzb(&self, link: &str) -> Result<(LinkSource, ResolvedLink), SourceError> {
+    async fn resolve_nzb(
+        &self,
+        link: &str,
+        fetch: NzbFetch,
+    ) -> Result<(LinkSource, ResolvedLink), SourceError> {
         let guid = link
             .strip_prefix(NZBINDEX_DOWNLOAD)
             .and_then(|path| path.strip_suffix(".nzb"))
@@ -534,6 +554,7 @@ impl WorkerContext {
             }
             let (source, size, name) =
                 crate::nzb_source::NzbByteSource::inspect(nntp.clone(), file).await?;
+            let source = source.with_fetch(fetch.clone());
             if is_bin(&name) {
                 continue;
             }
