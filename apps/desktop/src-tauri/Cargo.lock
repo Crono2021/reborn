@@ -3038,7 +3038,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "reborn-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
@@ -3052,7 +3052,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-desktop"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "reborn-core",
  "reborn-nntp",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-nntp"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "reborn-core",
  "rustls",
@@ -3086,7 +3086,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-nzb"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "quick-xml",
  "serde",
@@ -3095,14 +3095,14 @@ dependencies = [
 
 [[package]]
 name = "reborn-protocol"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "reborn-provider-alldebrid"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "reborn-core",
@@ -3118,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-providers"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3134,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-transfer"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3156,7 +3156,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-worker"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3187,7 +3187,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-yenc"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "crc32fast",
  "thiserror 2.0.21",
