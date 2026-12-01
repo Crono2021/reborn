@@ -33,6 +33,10 @@ const es = {
     empty: "El catálogo está vacío.",
     delete: "Eliminar", deleteConfirm: "¿Eliminar «{{name}}» del catálogo? Si era el único archivo de su NZB, también se borra el NZB y el trabajo queda como fallido para poder reintentarlo.",
   },
+  externalQueue: {
+    counts: { total: "Total", pending: "Pendientes", stored: "Guardados", sending: "Enviando", sent: "Enviados", failed: "Fallidos", uncertain: "Sin confirmar" },
+    open: "Cola externa de NZB", title: "Cola de NZB externos", help: "La lista se carga al abrir este panel y muestra 25 elementos por página. Pega un array JSON o { items: [...] } con guid, title y media; añadirlos los encola para procesamiento.", json: "Lote JSON", chooseFile: "Elegir JSON", enqueue: "Añadir a la cola", enqueueConfirm: "¿Encolar {{count}} elementos?", queued: "{{count}} elementos añadidos a la cola.", name: "Título / GUID", state: "Estado", attempts: "Intentos", telegram: "Mensaje de Telegram", error: "Último error", retry: "Reintentar", retryConfirm: "¿Reintentar «{{title}}»?", retryUncertainConfirm: "El resultado anterior puede haber entregado el NZB. Reintentar «{{title}}» podría enviar un duplicado. ¿Continuar?", empty: "No hay elementos en esta página.", previous: "Anterior", next: "Siguiente", page: "Página {{page}}",
+  },
   search: {
     placeholder: "Nombre del contenido autorizado", go: "Buscar", internal: "Catálogo interno", external: "Indexadores",
     noIndexers: "No hay indexadores configurados (es opcional). Sólo se busca en el catálogo interno.",
@@ -81,6 +85,10 @@ const en: typeof es = {
     download: "Download NZB", confirm: "Confirm", reject: "Reject", importNzb: "Import NZB", shaPrompt: "Verified SHA-256 of the content:",
     empty: "The catalog is empty.",
     delete: "Delete", deleteConfirm: "Delete “{{name}}” from the catalog? If it was the only file of its NZB, the NZB is deleted too and the job is marked failed so it can be retried.",
+  },
+  externalQueue: {
+    counts: { total: "Total", pending: "Pending", stored: "Stored", sending: "Sending", sent: "Sent", failed: "Failed", uncertain: "Unconfirmed" },
+    open: "External NZB queue", title: "External NZB queue", help: "The list loads when this panel opens and shows 25 items per page. Paste a JSON array or { items: [...] } with guid, title and media; adding them queues processing.", json: "JSON batch", chooseFile: "Choose JSON", enqueue: "Add to queue", enqueueConfirm: "Queue {{count}} items?", queued: "{{count}} items added to the queue.", name: "Title / GUID", state: "State", attempts: "Attempts", telegram: "Telegram message", error: "Last error", retry: "Retry", retryConfirm: "Retry “{{title}}”?", retryUncertainConfirm: "The previous result may have delivered the NZB. Retrying “{{title}}” could send a duplicate. Continue?", empty: "No items on this page.", previous: "Previous", next: "Next", page: "Page {{page}}",
   },
   search: {
     placeholder: "Name of the authorized content", go: "Search", internal: "Internal catalog", external: "Indexers",

@@ -4,6 +4,7 @@
 
 pub mod admin_ui;
 pub mod api;
+pub mod external_nzb;
 pub mod media;
 pub mod store;
 pub mod telegram;

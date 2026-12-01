@@ -4,7 +4,11 @@
 
 use reborn_core::Secret;
 use reborn_providers::net_guard::{NetPolicy, guarded_client};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
+
+use data_encoding::HEXLOWER;
+use reborn_nzb::published_file_name;
 
 pub const KEY_TOKEN: &str = "telegram_bot_token";
 pub const KEY_CHAT: &str = "telegram_chat_id";
@@ -169,16 +173,152 @@ pub fn caption(title: &str, files: &[BackupFile], published_at: i64) -> String {
     s
 }
 
+/// Filename and caption for an externally sourced NZB.
+pub fn external_nzb_document(
+    title: &str,
+    source: Option<&str>,
+    media: &[crate::media::MediaMeta],
+    xml: &[u8],
+) -> Result<(String, String), reborn_nzb::NzbError> {
+    let nzb = reborn_nzb::Nzb::parse(xml)?;
+    let named_video = nzb.files.iter().filter_map(|file| {
+        let name = published_file_name(&file.subject);
+        let (_, ext) = name.rsplit_once('.')?;
+        [
+            "mkv", "mp4", "avi", "m4v", "ts", "m2ts", "mov", "wmv", "webm", "mpg", "mpeg",
+        ]
+        .iter()
+        .any(|video| ext.eq_ignore_ascii_case(video))
+        .then_some(name)
+    });
+    let mut videos = named_video.take(2).collect::<Vec<_>>();
+    if let [file] = nzb.files.as_slice() {
+        videos = vec![published_file_name(&file.subject)];
+    }
+    let original = match videos.as_slice() {
+        [name] if !name.is_empty() => Some(*name),
+        _ => None,
+    };
+    let base = original
+        .and_then(|name| name.rsplit_once('.').map(|(stem, _)| stem))
+        .or(original)
+        .unwrap_or(title);
+    let file_name = nzb_file_name(base);
+    let heading: String = original.unwrap_or(title).chars().take(360).collect();
+    let mut caption = format!("📦 {heading}\nNZB externo");
+    if let Some(source) = source {
+        caption.push_str(&format!(" · Origen: {source}"));
+    }
+    let count = nzb.files.len();
+    let files = if count == 1 { "archivo" } else { "archivos" };
+    let total = nzb
+        .files
+        .iter()
+        .flat_map(|file| &file.segments)
+        .fold(0u64, |sum, segment| sum.saturating_add(segment.bytes));
+    caption.push_str(&format!(
+        "\n{count} {files} · {} anunciados",
+        human_size(total)
+    ));
+    if let Some(when) = nzb
+        .files
+        .iter()
+        .filter(|file| file.date > 0)
+        .map(|file| file.date)
+        .min()
+        .and_then(|date| jiff::Timestamp::from_second(date).ok())
+    {
+        caption.push_str(&format!(" · {}", when.strftime("%Y-%m-%d %H:%M UTC")));
+    }
+    caption.push_str(&format!(
+        "\nSHA-256 del NZB {}",
+        HEXLOWER.encode(&Sha256::digest(xml))
+    ));
+    for meta in media {
+        if caption.encode_utf16().count() >= MAX_CAPTION_CHARS {
+            break;
+        }
+        caption.push_str(&format!("\nTMDB {}", meta.tmdb_id));
+        if let (Some(season), Some(episode)) = (meta.season, meta.episode) {
+            caption.push_str(&format!(" · S{season:02}E{episode:02}"));
+        }
+        caption.push_str(&format!(" · {} · Audio: {}", meta.quality, meta.audio));
+    }
+    for file in &nzb.files {
+        if caption.encode_utf16().count() >= MAX_CAPTION_CHARS {
+            break;
+        }
+        let name = published_file_name(&file.subject);
+        if !name.is_empty() && Some(name) != original {
+            caption.push_str("\n• ");
+            caption.extend(name.chars().take(MAX_CAPTION_CHARS));
+        }
+    }
+    if caption.encode_utf16().count() > MAX_CAPTION_CHARS {
+        let mut units = 0;
+        if let Some((end, _)) = caption.char_indices().find(|&(_, c)| {
+            units += c.len_utf16();
+            units >= MAX_CAPTION_CHARS
+        }) {
+            caption.truncate(end);
+            caption.push('…');
+        }
+    }
+    Ok((file_name, caption))
+}
+
 pub struct TelegramClient {
     http: reqwest::Client,
     endpoint: TelegramEndpoint,
+    pacing: tokio::sync::Mutex<TelegramPacing>,
+}
+
+#[derive(Default)]
+struct TelegramPacing {
+    last_started: Option<tokio::time::Instant>,
+    last_spacing: Duration,
+    cooldown_until: Option<tokio::time::Instant>,
+}
+
+impl TelegramPacing {
+    fn rate_limited(&mut self, body: &serde_json::Value, header: Option<u64>) -> TelegramError {
+        let seconds = body["parameters"]["retry_after"]
+            .as_u64()
+            .or(header)
+            .unwrap_or(30)
+            .clamp(1, u64::from(u32::MAX));
+        self.cooldown_until = Some(tokio::time::Instant::now() + Duration::from_secs(seconds));
+        TelegramError::RateLimited(seconds)
+    }
+}
+
+fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+}
+
+fn send_spacing(chat_id: &str) -> Duration {
+    // Telegram allows roughly one message per second in private chats, but
+    // groups are limited to 20 per minute. Usernames are ambiguous, so use
+    // the conservative group spacing for them too.
+    if chat_id.trim().starts_with('-') || chat_id.trim().starts_with('@') {
+        Duration::from_millis(3100)
+    } else {
+        Duration::from_millis(1050)
+    }
 }
 
 impl TelegramClient {
     pub fn new(endpoint: TelegramEndpoint) -> Result<Self, TelegramError> {
         let http = guarded_client(endpoint.policy, reborn_providers::http::USER_AGENT)
             .map_err(|e| TelegramError::Network(e.to_string()))?;
-        Ok(Self { http, endpoint })
+        Ok(Self {
+            http,
+            endpoint,
+            pacing: tokio::sync::Mutex::new(TelegramPacing::default()),
+        })
     }
 
     fn url(&self, cfg: &TelegramConfig, method: &str) -> String {
@@ -189,7 +329,27 @@ impl TelegramClient {
         )
     }
 
-    async fn call(&self, req: reqwest::RequestBuilder) -> Result<(), TelegramError> {
+    async fn begin_send(&self, chat_id: &str) -> tokio::sync::MutexGuard<'_, TelegramPacing> {
+        let mut pacing = self.pacing.lock().await;
+        let spacing = send_spacing(chat_id).max(pacing.last_spacing);
+        let now = tokio::time::Instant::now();
+        let spaced_start = pacing.last_started.map(|t| t + spacing);
+        let next_start = match (spaced_start, pacing.cooldown_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
+        if let Some(next) = next_start.filter(|next| *next > now) {
+            tokio::time::sleep_until(next).await;
+        }
+        pacing.last_started = Some(tokio::time::Instant::now());
+        pacing.last_spacing = send_spacing(chat_id);
+        pacing.cooldown_until = None;
+        pacing
+    }
+
+    async fn call(&self, chat_id: &str, req: reqwest::RequestBuilder) -> Result<(), TelegramError> {
+        let mut pacing = self.begin_send(chat_id).await;
         // `without_url`: the URL contains the bot token.
         let r = req
             .timeout(Duration::from_secs(120))
@@ -197,13 +357,13 @@ impl TelegramClient {
             .await
             .map_err(|e| TelegramError::Network(e.without_url().to_string()))?;
         let status = r.status().as_u16();
+        let retry_after = retry_after_header(r.headers());
         let body: serde_json::Value = r.json().await.unwrap_or_default();
         if status == 200 && body["ok"] == true {
             return Ok(());
         }
         if status == 429 {
-            let s = body["parameters"]["retry_after"].as_u64().unwrap_or(30);
-            return Err(TelegramError::RateLimited(s));
+            return Err(pacing.rate_limited(&body, retry_after));
         }
         let desc = body["description"]
             .as_str()
@@ -216,6 +376,48 @@ impl TelegramClient {
             Err(TelegramError::Network(e))
         } else {
             Err(TelegramError::Rejected(e))
+        }
+    }
+
+    async fn call_document(
+        &self,
+        chat_id: &str,
+        req: reqwest::RequestBuilder,
+    ) -> Result<i64, TelegramError> {
+        let mut pacing = self.begin_send(chat_id).await;
+        // The request URL contains the bot token, so never include it in errors.
+        let response = req
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|e| TelegramError::Network(e.without_url().to_string()))?;
+        let status = response.status().as_u16();
+        let retry_after = retry_after_header(response.headers());
+        let body = response.json::<serde_json::Value>().await;
+        if status == 429 {
+            return Err(pacing.rate_limited(&body.unwrap_or_default(), retry_after));
+        }
+        let body =
+            body.map_err(|_| TelegramError::Network("could not parse Telegram response".into()))?;
+        if status == 200 && body["ok"] == true {
+            return body["result"]["message_id"]
+                .as_i64()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| {
+                    TelegramError::Network("Telegram response lacks message_id".into())
+                });
+        }
+        let desc = body["description"]
+            .as_str()
+            .unwrap_or("unknown error")
+            .chars()
+            .take(200)
+            .collect::<String>();
+        let error = format!("HTTP {status}: {}", reborn_core::redact(&desc));
+        if status >= 500 {
+            Err(TelegramError::Network(error))
+        } else {
+            Err(TelegramError::Rejected(error))
         }
     }
 
@@ -232,7 +434,7 @@ impl TelegramClient {
                 "text": text,
                 "disable_web_page_preview": true,
             }));
-        self.call(req).await
+        self.call(&cfg.chat_id, req).await
     }
 
     pub async fn send_document(
@@ -251,6 +453,39 @@ impl TelegramClient {
             .text("caption", caption.to_string())
             .part("document", part);
         self.call(
+            &cfg.chat_id,
+            self.http
+                .post(self.url(cfg, "sendDocument"))
+                .multipart(form),
+        )
+        .await
+    }
+
+    /// Sends an externally queued NZB once and returns Telegram's message id.
+    /// No text fallback is used because successful delivery requires the file.
+    pub async fn send_external_nzb(
+        &self,
+        cfg: &TelegramConfig,
+        file_name: &str,
+        xml: Vec<u8>,
+        caption: &str,
+    ) -> Result<i64, TelegramError> {
+        if xml.len() > MAX_DOCUMENT_BYTES {
+            return Err(TelegramError::Rejected(format!(
+                "document exceeds Telegram limit ({} bytes)",
+                xml.len()
+            )));
+        }
+        let part = reqwest::multipart::Part::bytes(xml)
+            .file_name(file_name.to_owned())
+            .mime_str("application/x-nzb")
+            .map_err(|_| TelegramError::Network("could not prepare NZB document".into()))?;
+        let form = reqwest::multipart::Form::new()
+            .text("chat_id", cfg.chat_id.clone())
+            .text("caption", caption.to_string())
+            .part("document", part);
+        self.call_document(
+            &cfg.chat_id,
             self.http
                 .post(self.url(cfg, "sendDocument"))
                 .multipart(form),
@@ -337,5 +572,35 @@ mod tests {
             })
             .collect();
         assert!(caption("t", &many, 0).chars().count() <= MAX_CAPTION_CHARS);
+    }
+
+    #[test]
+    fn external_caption_includes_names_and_distinguishes_the_nzb_hash() {
+        let media = crate::media::MediaMeta {
+            kind: crate::media::Kind::Movie,
+            tmdb_id: 42,
+            season: None,
+            episode: None,
+            quality: "1080p".into(),
+            audio: "Español".into(),
+        };
+        let xml = br#"<nzb><file subject="&quot;Pelicula [1080p].mkv&quot;" date="1796000000">
+<groups><group>alt.test</group></groups><segments><segment bytes="123" number="1">a@b</segment></segments>
+</file></nzb>"#;
+        let (name, text) =
+            external_nzb_document("Película", Some("indexador"), &[media], xml).unwrap();
+        assert_eq!(name, "Pelicula [1080p].nzb");
+        assert!(text.contains("Pelicula [1080p].mkv"));
+        assert!(text.contains("NZB externo"));
+        assert!(text.contains("Origen: indexador"));
+        assert!(text.contains("1 archivo · 123 B anunciados"));
+        assert!(text.contains("UTC"));
+        assert!(text.contains("TMDB 42"));
+        assert!(text.contains("1080p"));
+        assert!(text.contains("Español"));
+        assert!(text.contains(&format!(
+            "SHA-256 del NZB {}",
+            HEXLOWER.encode(&Sha256::digest(xml))
+        )));
     }
 }

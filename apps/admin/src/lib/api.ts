@@ -79,6 +79,10 @@ export const api = {
   review: (id: number, confirm: boolean, sha256?: string) => req("POST", `/catalog/${id}/review`, { confirm, sha256 }),
   deleteCatalog: (id: number) => req("DELETE", `/catalog/${id}`),
   importNzb: (xml: string) => req<{ nzb_id: string }>("POST", "/nzbs/import", xml, true),
+  externalNzbs: (limit = 25, offset = 0) =>
+    req<{ jobs: ExternalNzbJob[]; counts: Record<string, number> }>("GET", `/external-nzbs?${new URLSearchParams({ limit: String(limit), offset: String(offset) })}`),
+  queueExternalNzbs: (items: ExternalNzbInput[]) => req<{ jobs: ExternalNzbJob[] }>("POST", "/external-nzbs", { items }),
+  retryExternalNzb: (guid: string) => req("POST", `/external-nzbs/${encodeURIComponent(guid)}/retry`),
   search: (q: string) => req<SearchResult>("GET", `/search?q=${encodeURIComponent(q)}`),
   importCandidate: (indexer: string, guid: string) => req<{ nzb_id: string }>("POST", "/search/import", { indexer, guid }),
   nzbUrl: (id: string) => `/api/v1/admin/nzbs/${encodeURIComponent(id)}`,
@@ -170,6 +174,22 @@ export interface CatalogRow {
   episode: number | null;
   quality: string | null;
   audio: string | null;
+}
+export interface ExternalNzbJob {
+  guid: string;
+  title: string;
+  source?: string;
+  state: string;
+  nzb_id?: string | null;
+  attempts: number;
+  last_error?: string | null;
+  telegram_message_id?: string | null;
+}
+export interface ExternalNzbInput {
+  guid: string;
+  title: string;
+  source?: string;
+  media: MediaMeta[];
 }
 export type Kind = "movie" | "series";
 export type BulkAction = "delete" | "cancel" | "retry" | "priority";

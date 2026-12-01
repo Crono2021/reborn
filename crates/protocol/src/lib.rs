@@ -83,6 +83,10 @@ pub struct RecommendedLimits {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimRequest {
     pub protocol_version: u32,
+    /// Worker can fetch NZB source URLs itself (currently nzbindex.com).
+    /// Missing fields from older workers default to false.
+    #[serde(default)]
+    pub supports_nzb_source: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

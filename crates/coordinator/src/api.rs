@@ -1,7 +1,7 @@
 //! HTTP API (Axum). Worker endpoints use Bearer tokens; admin endpoints use
 //! a session cookie plus a CSRF header for every state-changing request.
 
-use crate::store::{Store, StoreError};
+use crate::store::{ExternalNzbBatch, Store, StoreError};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
@@ -47,7 +47,7 @@ pub struct AppState {
     /// Failed logins from all addresses (defence against IP rotation).
     login_failures_global: Mutex<(Instant, u32)>,
     complete_slots: Arc<tokio::sync::Semaphore>,
-    telegram: Option<Arc<crate::telegram::TelegramClient>>,
+    pub(crate) telegram: Option<Arc<crate::telegram::TelegramClient>>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -350,7 +350,11 @@ async fn claim(
         return Err(bad("unsupported protocol version"));
     }
     let n = now();
-    let a = st.store.run(move |s| s.claim(&id, n)).await?;
+    let supports_nzb_source = r.supports_nzb_source;
+    let a = st
+        .store
+        .run(move |s| s.claim_with_nzb_source(&id, n, supports_nzb_source))
+        .await?;
     Ok(Json(proto::ClaimResponse {
         retry_after_secs: if a.is_some() { 0 } else { 60 },
         assignment: a.map(|c| c.assignment),
@@ -424,7 +428,9 @@ async fn complete(
 }
 
 /// Telegram settings, if both are configured.
-fn telegram_config(s: &Store) -> Result<Option<crate::telegram::TelegramConfig>, StoreError> {
+pub(crate) fn telegram_config(
+    s: &Store,
+) -> Result<Option<crate::telegram::TelegramConfig>, StoreError> {
     use crate::telegram::{KEY_CHAT, KEY_TOKEN, TelegramConfig};
     Ok(match (s.setting(KEY_TOKEN)?, s.setting(KEY_CHAT)?) {
         (Some(t), Some(c)) => Some(TelegramConfig {
@@ -846,6 +852,59 @@ async fn import_nzb(State(st): State<Shared>, body: String) -> ApiResult<Json<se
     Ok(Json(serde_json::json!({ "nzb_id": id })))
 }
 
+#[derive(Deserialize)]
+struct ExternalNzbListQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+async fn external_nzbs(
+    State(st): State<Shared>,
+    Query(query): Query<ExternalNzbListQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (jobs, counts) = st
+        .store
+        .run(move |s| {
+            let jobs = s.external_nzb_jobs(
+                query.limit.unwrap_or(50).clamp(1, 200),
+                query.offset.unwrap_or_default().max(0),
+            )?;
+            Ok((jobs, s.external_nzb_counts()?))
+        })
+        .await?;
+    Ok(Json(serde_json::json!({ "jobs": jobs, "counts": counts })))
+}
+
+async fn enqueue_external_nzbs(
+    State(st): State<Shared>,
+    Json(body): Json<ExternalNzbBatch>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let jobs = st
+        .store
+        .run(move |s| s.enqueue_external_nzbs(&body.items, now()))
+        .await?;
+    Ok(Json(serde_json::json!({ "jobs": jobs })))
+}
+
+async fn external_nzb_job(
+    State(st): State<Shared>,
+    Path(guid): Path<String>,
+) -> ApiResult<Json<crate::store::ExternalNzbJob>> {
+    Ok(Json(
+        st.store.run(move |s| s.external_nzb_job(&guid)).await?,
+    ))
+}
+
+async fn retry_external_nzb(
+    State(st): State<Shared>,
+    Path(guid): Path<String>,
+) -> ApiResult<StatusCode> {
+    st.store
+        .run(move |s| s.retry_external_nzb(&guid, now()))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn stats(State(st): State<Shared>) -> ApiResult<Json<crate::store::Stats>> {
     let (n, off) = (now(), st.cfg.offline_after_secs);
     Ok(Json(st.store.run(move |s| s.stats(n, off)).await?))
@@ -1121,6 +1180,12 @@ pub fn router(state: Shared) -> Router {
             "/nzbs/import",
             post(import_nzb).layer(DefaultBodyLimit::max(proto::MAX_NZB_BYTES)),
         )
+        .route(
+            "/external-nzbs",
+            get(external_nzbs).post(enqueue_external_nzbs),
+        )
+        .route("/external-nzbs/{guid}", get(external_nzb_job))
+        .route("/external-nzbs/{guid}/retry", post(retry_external_nzb))
         .route("/stats", get(stats))
         .route("/search", get(search))
         .route("/search/import", post(import_candidate))

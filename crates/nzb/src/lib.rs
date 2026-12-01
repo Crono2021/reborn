@@ -230,6 +230,20 @@ impl Nzb {
     }
 
     pub fn parse_with_limit(input: &[u8], max_bytes: usize) -> Result<Nzb, NzbError> {
+        Self::parse_document(input, max_bytes, false).map(|(nzb, _)| nzb)
+    }
+
+    /// Parses indexer XML while repairing control characters in descriptive
+    /// file headers. Article, group and structure validation remains strict.
+    pub fn parse_indexer(input: &[u8]) -> Result<(Nzb, bool), NzbError> {
+        Self::parse_document(input, DEFAULT_MAX_NZB_BYTES, true)
+    }
+
+    fn parse_document(
+        input: &[u8],
+        max_bytes: usize,
+        repair_headers: bool,
+    ) -> Result<(Nzb, bool), NzbError> {
         if input.len() > max_bytes {
             return Err(NzbError::TooLarge(input.len()));
         }
@@ -380,9 +394,80 @@ impl Nzb {
         if !saw_root {
             return Err(invalid("missing <nzb> root element"));
         }
+        let mut repaired = false;
+        if repair_headers {
+            for file in &mut nzb.files {
+                for field in [&mut file.subject, &mut file.poster] {
+                    if field.chars().any(|c| c.is_control()) {
+                        *field = repair_latin1_as_utf8(std::mem::take(field));
+                        field.retain(|c| !c.is_control());
+                        repaired = true;
+                    }
+                }
+            }
+        }
         nzb.validate()?;
-        Ok(nzb)
+        Ok((nzb, repaired))
     }
+}
+
+/// Reverses Latin-1 interpretations of UTF-8 while each step is valid and
+/// consumes fewer bytes. This also handles repeated misinterpretation.
+pub fn repair_latin1_as_utf8(mut text: String) -> String {
+    while let Some(recovered) = text
+        .chars()
+        .map(|c| u8::try_from(u32::from(c)))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|value| value.len() < text.len())
+    {
+        text = recovered;
+    }
+    text
+}
+
+pub fn published_file_name(subject: &str) -> &str {
+    if let Some((_, rest)) = subject.split_once('"')
+        && let Some((name, _)) = rest.split_once('"')
+        && !name.trim().is_empty()
+    {
+        return name.trim();
+    }
+    let subject = subject.trim();
+    let name = subject
+        .split_once(" yEnc")
+        .map_or(subject, |(name, _)| name);
+    if let Some((prefix, rest)) = name.split_once("] ")
+        && let Some((part, total)) = prefix.strip_prefix('[').and_then(|s| s.split_once('/'))
+        && part.parse::<u32>().is_ok()
+        && total.parse::<u32>().is_ok()
+    {
+        return rest.trim();
+    }
+    name.trim()
+}
+
+pub fn decode_indexer_xml(bytes: Vec<u8>) -> Result<String, NzbError> {
+    // NZBIndex sometimes declares Latin-1 for UTF-8, including filenames
+    // that were themselves decoded as Latin-1 before the XML was generated.
+    let header = &bytes[..bytes.len().min(160)];
+    let header = String::from_utf8_lossy(header).to_ascii_lowercase();
+    if let Some(offset) = header
+        .split("?>")
+        .next()
+        .filter(|header| header.starts_with("<?xml"))
+        .and_then(|header| header.find("iso-8859-1"))
+        && !bytes.is_ascii()
+    {
+        let mut xml: String = match String::from_utf8(bytes) {
+            Ok(text) => repair_latin1_as_utf8(text),
+            Err(error) => error.into_bytes().into_iter().map(char::from).collect(),
+        };
+        xml.replace_range(offset..offset + "iso-8859-1".len(), "utf-8");
+        return Ok(xml);
+    }
+    String::from_utf8(bytes).map_err(|_| invalid("invalid NZB XML encoding"))
 }
 
 fn local_name(e: &BytesStart<'_>) -> String {
@@ -485,6 +570,22 @@ mod tests {
         assert_eq!(p.files[0].segments.len(), 2);
         assert_eq!(p.files[0].segments[0].number, 1, "writer orders segments");
         assert_eq!(p.total_bytes(), 1200);
+    }
+
+    #[test]
+    fn indexer_parser_repairs_escaped_header_characters() {
+        let xml = r#"<nzb><file subject="&quot;ambiciÃ&#131;Â³n.mkv&quot;">
+<groups><group>alt.test</group></groups><segments><segment bytes="123" number="1">article@mock.example</segment></segments>
+</file></nzb>"#;
+        assert!(Nzb::parse(xml.as_bytes()).is_err());
+        let (nzb, repaired) = Nzb::parse_indexer(xml.as_bytes()).unwrap();
+        assert!(repaired);
+        assert_eq!(nzb.files[0].subject, "\"ambición.mkv\"");
+        assert_eq!(nzb.files[0].segments[0].message_id, "article@mock.example");
+        assert_eq!(Nzb::parse(nzb.to_xml().unwrap().as_bytes()).unwrap(), nzb);
+
+        let invalid = xml.replace("article@mock.example", "invalid message");
+        assert!(Nzb::parse_indexer(invalid.as_bytes()).is_err());
     }
 
     #[test]

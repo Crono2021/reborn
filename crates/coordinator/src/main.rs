@@ -8,6 +8,7 @@
 //! * `REBORN_LEASE_SECS`, `REBORN_MAX_ATTEMPTS` — queue tuning
 
 use reborn_coordinator::{api, serve, spawn_reaper, store};
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -60,24 +61,76 @@ async fn healthcheck() -> i32 {
 
 #[tokio::main]
 async fn main() {
-    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
-        std::process::exit(healthcheck().await);
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let result = match args.as_slice() {
+        [command] if command == "healthcheck" => std::process::exit(healthcheck().await),
+        [command] if command == "enqueue-external-nzbs" => external_nzb_command(None, false),
+        [command] if command == "import-nzb-worker-links" => external_nzb_command(None, true),
+        [command, guid] if command == "external-nzb-status" => external_nzb_command(Some(guid), false),
+        [] => run_server().await,
+        _ => Err("expected healthcheck, enqueue-external-nzbs, import-nzb-worker-links, or external-nzb-status GUID".into()),
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        std::process::exit(1);
     }
+}
+
+fn data_dir() -> PathBuf {
+    PathBuf::from(std::env::var("REBORN_COORD_DATA").unwrap_or_else(|_| "./data".into()))
+}
+
+fn external_nzb_command(guid: Option<&str>, as_worker_links: bool) -> Result<(), String> {
+    let path = data_dir().join("coordinator.db");
+    if !path.is_file() {
+        return Err("coordinator database not found".into());
+    }
+    let store =
+        store::Store::open(&path, store::QueueSettings::default()).map_err(|e| e.to_string())?;
+    let output = if let Some(guid) = guid {
+        serde_json::to_value(store.external_nzb_job(guid).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?
+    } else {
+        const MAX_BYTES: usize = 2 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_BYTES {
+            return Err("batch exceeds 2 MiB".into());
+        }
+        let batch: store::ExternalNzbBatch =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if as_worker_links {
+            let report = store
+                .import_external_nzb_links(&batch.items, api::now())
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(report).map_err(|e| e.to_string())?
+        } else {
+            let jobs = store
+                .enqueue_external_nzbs(&batch.items, api::now())
+                .map_err(|e| e.to_string())?;
+            serde_json::json!({ "jobs": jobs })
+        }
+    };
+    serde_json::to_writer(std::io::stdout().lock(), &output).map_err(|e| e.to_string())?;
+    println!();
+    Ok(())
+}
+
+async fn run_server() -> Result<(), String> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("REBORN_LOG")
                 .unwrap_or_else(|_| "info".into()),
         )
         .init();
-    if let Err(e) = run().await {
-        eprintln!("error: {e}");
-        std::process::exit(1);
-    }
+    run().await
 }
 
 async fn run() -> Result<(), String> {
-    let data =
-        PathBuf::from(std::env::var("REBORN_COORD_DATA").unwrap_or_else(|_| "./data".into()));
+    let data = data_dir();
     std::fs::create_dir_all(&data).map_err(|e| format!("data dir: {e}"))?;
     let pw = read_secret("REBORN_ADMIN_PASSWORD")
         .ok_or("REBORN_ADMIN_PASSWORD (or _FILE) is required")?;
@@ -140,6 +193,18 @@ async fn run() -> Result<(), String> {
         indexers,
     );
     drop(pw);
+    let _nzb_worker = if env_bool("REBORN_EXTERNAL_NZB_AUTO", true) {
+        let queue = reborn_coordinator::external_nzb::ExternalNzbRunner::new(
+            state.clone(),
+            "https://nzbindex.com/"
+                .parse()
+                .expect("static NZBIndex URL"),
+            reborn_providers::net_guard::NetPolicy::STRICT,
+        )?;
+        Some(queue.spawn())
+    } else {
+        None
+    };
     spawn_reaper(st, Duration::from_secs(15));
     let bind = std::env::var("REBORN_COORD_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&bind)

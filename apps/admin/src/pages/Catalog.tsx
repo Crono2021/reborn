@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { api, type CatalogRow } from "../lib/api";
 import { stateTone } from "../lib/format";
 import { KindTabs, MetaCell, type KindTab } from "../components/Media";
+import ExternalNzbQueue from "../components/ExternalNzbQueue";
 
 export default function Catalog() {
   const { t } = useTranslation();
@@ -18,6 +19,7 @@ export default function Catalog() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search, conf, tab]);
   return (
+    <>
     <Card className="p-0">
       <KindTabs value={tab} onChange={setTab} />
       <div className="flex flex-wrap items-center gap-2 p-4">
@@ -137,5 +139,7 @@ export default function Catalog() {
         {rows.length === 0 && <p className="p-4 text-sm text-slate-500">{t("catalog.empty")}</p>}
       </div>
     </Card>
+      <ExternalNzbQueue />
+    </>
   );
 }

@@ -148,6 +148,7 @@ impl CoordinatorClient {
             "claim",
             &proto::ClaimRequest {
                 protocol_version: proto::PROTOCOL_VERSION,
+                supports_nzb_source: true,
             },
             true,
         )
