@@ -92,9 +92,14 @@ jobs:
         with:
           workspaces: apps/desktop/src-tauri -> target
           key: ${{ matrix.platform }}-${{ matrix.target }}
+      # libmediainfo 22.12 for the media renamer, bundled with the app
+      # (pinned SHA-256; see scripts/fetch-mediainfo.sh).
+      - name: Fetch libmediainfo
+        shell: bash
+        run: bash scripts/fetch-mediainfo.sh auto
       # Builds installers (NSIS, AppImage, DEB). No signing keys are
       # configured, so binaries are unsigned (see docs/deployment.md).
-      - run: pnpm --filter @reborn/desktop tauri build ${{ matrix.args }}
+      - run: pnpm --filter @reborn/desktop tauri build --config src-tauri/tauri.mediainfo.conf.json ${{ matrix.args }}
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.platform }}${{ matrix.target && format('-{0}', matrix.target) || '' }}

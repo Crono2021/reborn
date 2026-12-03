@@ -27,8 +27,11 @@ export function installMocks() {
     schedule: {}, coordinator: { enabled: joined, url: joined ? "https://coord.example" : null, worker_id: joined ? "w1" : null, consent_at: null },
     output_dir: null, nick: "zeta", source: joined ? "alldebrid" : null, source_usenet_profile: null,
   };
+  // «Renombrador multimedia»: a small in-memory session with sample items.
+  const mr = renamerMock();
   const t0 = Date.now();
   mockIPC((cmd, args) => {
+    if (cmd.startsWith("mr_") || cmd === "plugin:dialog|open") return mr(cmd, args as Record<string, unknown>);
     const el = (Date.now() - t0) / 1000;
     const now = Math.floor(Date.now() / 1000);
     switch (cmd) {
@@ -91,4 +94,50 @@ export function installMocks() {
       default: return null;
     }
   });
+}
+
+function renamerMock() {
+  type Item = Record<string, unknown> & { id: number; status: string; proposed: string | null; original: string };
+  const det = (v: string, a: string) => ({ source: "native", video_format: v, resolution: v === "2160p" ? "3840x2160" : "1920x1080", video_codec: "h265", hdr: v === "2160p" ? "HDR10" : "", audio: [{ codec: a, channels: "6ch", language: "spa" }], size: 4.2e9 });
+  const cand = (id: string, title: string, year: number, score: number, kind = "movie") => ({ provider: kind === "tv" ? "tvdb" : "tmdb", kind, id, title, original_title: title, year, overview: "", has_poster: true, score, tmdb_id: kind === "tv" ? "" : id, tvdb_id: kind === "tv" ? id : "", release_date: `${year}-01-01` });
+  const sample = (): Item[] => [
+    { id: 1, kind: "movie", folder: "/Users/demo/Descargas", original: "Dune.Part.Two.2024.2160p.UHD.mkv", proposed: "Dune Parte dos (2024)/Dune Parte dos (2024) 2160p HDR10 EAC3.mkv", moves: [{ from: "/a/1", to: "/b/1", from_name: "Dune.Part.Two.2024.2160p.UHD.mkv", to_name: "Dune Parte dos (2024)/Dune Parte dos (2024) 2160p HDR10 EAC3.mkv" }], title: "Dune Part Two", year: 2024, season: -1, episodes: [], details: det("2160p", "EAC3"), candidates: [cand("693134", "Dune: Parte dos", 2024, 1)], chosen: cand("693134", "Dune: Parte dos", 2024, 1), auto_chosen: true, status: "ready", problem: null },
+    { id: 2, kind: "movie", folder: "/Users/demo/Descargas", original: "Alien.mkv", proposed: null, moves: [], title: "Alien", year: 0, season: -1, episodes: [], details: det("1080p", "DTS"), candidates: [cand("348", "Alien, el octavo pasajero", 1979, 0.89), cand("8077", "Alien³", 1992, 0.85)], chosen: null, auto_chosen: false, status: "needs_choice", problem: null },
+    { id: 3, kind: "tv", folder: "/Users/demo/Series/The Bear", original: "The.Bear.S02E03.1080p.mkv", proposed: "The Bear - S02E03 - Sundae.mkv", moves: [{ from: "/a/3", to: "/b/3", from_name: "The.Bear.S02E03.1080p.mkv", to_name: "The Bear - S02E03 - Sundae.mkv" }], title: "The Bear", year: 0, season: 2, episodes: [3], details: det("1080p", "EAC3"), candidates: [cand("412", "The Bear", 2022, 1, "tv")], chosen: cand("412", "The Bear", 2022, 1, "tv"), auto_chosen: true, status: "ready", problem: null },
+    { id: 4, kind: "movie", folder: "/Users/demo/Descargas", original: "Alien.1979.mkv", proposed: "Alien, el octavo pasajero (1979)/Alien, el octavo pasajero (1979) 1080p DTS.mkv", moves: [], title: "Alien", year: 1979, season: -1, episodes: [], details: det("1080p", "DTS"), candidates: [], chosen: cand("348", "Alien, el octavo pasajero", 1979, 1), auto_chosen: true, status: "conflict", problem: "exists" },
+  ];
+  let items: Item[] = [];
+  const options = { tv_organize: false, tv_root: null as string | null };
+  const keys = { tmdb: true, tvdb: false, tvdb_pin: false };
+  let undo: Item[] = [];
+  const state = () => structuredClone({ items, options, can_undo: undo.length > 0, keys, mediainfo_library: null, mediainfo_version: null });
+  return (cmd: string, a: Record<string, unknown>) => {
+    switch (cmd) {
+      case "plugin:dialog|open": return ["/Users/demo/Descargas"];
+      case "mr_scan": if (!items.length) items = sample(); return state();
+      case "mr_clear": items = []; undo = []; return state();
+      case "mr_remove": items = items.filter((i) => !(a.ids as number[]).includes(i.id)); return state();
+      case "mr_choose": {
+        const c = a.candidate as Record<string, unknown>;
+        for (const i of items) if ((a.ids as number[]).includes(i.id)) Object.assign(i, { chosen: c, auto_chosen: false, status: "ready", proposed: `${c.title} (${c.year})/${c.title} (${c.year}) 1080p DTS.mkv` });
+        return state();
+      }
+      case "mr_set_kind": { const i = items.find((x) => x.id === a.id); if (i) Object.assign(i, { kind: a.kind, chosen: null, status: "unidentified", proposed: null }); return state(); }
+      case "mr_set_options": Object.assign(options, a.options); return state();
+      case "mr_set_key": (keys as Record<string, boolean>)[a.kind as string] = !!(a.value as string).trim(); return state();
+      case "mr_rename": {
+        const ids = a.ids as number[];
+        undo = structuredClone(items.filter((i) => ids.includes(i.id)));
+        for (const i of items) if (ids.includes(i.id) && i.status === "ready") Object.assign(i, { status: "renamed", original: (i.proposed ?? "").split("/").pop() });
+        return { report: { renamed: undo.length, skipped: 0, failed: [] }, state: state() };
+      }
+      case "mr_undo": {
+        const n = undo.length;
+        items = items.map((i) => undo.find((u) => u.id === i.id) ?? i);
+        undo = [];
+        return { report: { renamed: n, skipped: 0, failed: [] }, state: state() };
+      }
+      default: return state();
+    }
+  };
 }

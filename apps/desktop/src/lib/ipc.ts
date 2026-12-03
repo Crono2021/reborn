@@ -160,3 +160,97 @@ export function formatBytes(n: number): string {
 export function formatSpeed(bytesPerSec: number): string {
   return `${formatBytes(bytesPerSec)}/s`;
 }
+
+// ---------------------------------------------------------------------------
+// «Renombrador multimedia» (src-tauri/src/media_renamer/commands.rs). Local
+// renaming only: nothing here touches the worker or the coordinator.
+
+export type MediaKind = "movie" | "tv";
+export type ScanMode = "auto" | "movies" | "tv";
+export type RenameStatus = "unidentified" | "needs_choice" | "ready" | "unchanged" | "conflict" | "error" | "renamed";
+export interface Candidate {
+  provider: "tmdb" | "tvdb";
+  kind: MediaKind;
+  id: string;
+  title: string;
+  original_title: string;
+  year: number;
+  overview: string;
+  has_poster: boolean;
+  score: number;
+  tmdb_id: string;
+  tvdb_id: string;
+  release_date: string;
+}
+export interface FileMove {
+  from: string;
+  to: string;
+  from_name: string;
+  to_name: string;
+}
+export interface RenameItem {
+  id: number;
+  kind: MediaKind;
+  folder: string;
+  original: string;
+  proposed: string | null;
+  moves: FileMove[];
+  title: string;
+  year: number;
+  season: number;
+  episodes: number[];
+  details: {
+    source: "xml" | "library" | "native" | "none";
+    video_format: string;
+    resolution: string;
+    video_codec: string;
+    hdr: string;
+    audio: { codec: string; channels: string; language: string }[];
+    size: number;
+  };
+  candidates: Candidate[];
+  chosen: Candidate | null;
+  auto_chosen: boolean;
+  status: RenameStatus;
+  problem: string | null;
+}
+export interface RenamerOptions {
+  tv_organize: boolean;
+  tv_root: string | null;
+}
+export interface RenamerState {
+  items: RenameItem[];
+  options: RenamerOptions;
+  can_undo: boolean;
+  keys: { tmdb: boolean; tvdb: boolean; tvdb_pin: boolean };
+  mediainfo_library: string | null;
+  mediainfo_version: string | null;
+}
+export interface RenameReport {
+  renamed: number;
+  skipped: number;
+  failed: [number, string][];
+}
+
+export const renamer = {
+  state: () => invoke<RenamerState>("mr_state"),
+  scan: (paths: string[], mode: ScanMode) => invoke<RenamerState>("mr_scan", { paths, mode }),
+  clear: () => invoke<RenamerState>("mr_clear"),
+  remove: (ids: number[]) => invoke<RenamerState>("mr_remove", { ids }),
+  identify: (ids: number[]) => invoke<RenamerState>("mr_identify", { ids }),
+  search: (id: number, kind: MediaKind, query: string, year: number | null) => invoke<RenamerState>("mr_search", { id, kind, query, year }),
+  choose: (ids: number[], candidate: Candidate) => invoke<RenamerState>("mr_choose", { ids, candidate }),
+  setEpisode: (id: number, season: number, episodes: number[]) => invoke<RenamerState>("mr_set_episode", { id, season, episodes }),
+  setKind: (id: number, kind: MediaKind) => invoke<RenamerState>("mr_set_kind", { id, kind }),
+  setOptions: (options: RenamerOptions) => invoke<RenamerState>("mr_set_options", { options }),
+  rename: (ids: number[]) => invoke<{ report: RenameReport; state: RenamerState }>("mr_rename", { ids }),
+  undo: () => invoke<{ report: RenameReport; state: RenamerState }>("mr_undo"),
+  setKey: (kind: "tmdb" | "tvdb" | "tvdb_pin", value: string) => invoke<RenamerState>("mr_set_key", { kind, value }),
+};
+
+/** Native file/folder picker (tauri-plugin-dialog). `null` = cancelled. */
+export async function pickPaths(directory: boolean, multiple = true): Promise<string[] | null> {
+  const r = await invoke<string | string[] | null>("plugin:dialog|open", { options: { directory, multiple, recursive: directory } });
+  if (r == null) return null;
+  return Array.isArray(r) ? r : [r];
+}

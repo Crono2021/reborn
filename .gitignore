@@ -41,3 +41,6 @@ reborn-data/
 # JS
 .pnpm-store/
 *.tsbuildinfo
+
+# Third-party libraries fetched at build time (scripts/fetch-mediainfo.sh)
+apps/desktop/src-tauri/resources/mediainfo/

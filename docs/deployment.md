@@ -133,6 +133,12 @@ y `reborn coordinator join` dentro del volumen.
   `reborn-desktop_<versión>_macos-{arm64,x64}.dmg` y `SHA256SUMS-macos.txt`.
   `--skip-desktop` compila sólo CLI y coordinador.
 
+Las dos vías incluyen en la app de escritorio la `libmediainfo` 22.12 oficial
+de MediaArea (BSD-2) para el renombrador multimedia: `scripts/fetch-mediainfo.sh`
+la descarga comprobando su SHA-256 y `tauri build --config
+src-tauri/tauri.mediainfo.conf.json` la empaqueta en `mediainfo/` dentro de los
+recursos de la app, junto a su licencia. No se guarda en el repositorio.
+
 Para publicar, renombra los artefactos de CI con el mismo esquema
 (`reborn-cli_<versión>_linux-x64.tar.gz`, `reborn-desktop_<versión>_windows-x64-setup.exe`…),
 sube todo a la release y une las sumas en un único `SHA256SUMS.txt`. Los

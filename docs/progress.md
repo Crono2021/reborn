@@ -118,6 +118,40 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 >   pero no en la UI. Revisada en navegador con IPC simulado (claro/oscuro/estrecho);
 >   **sin probar en la `.app` compilada**.
 
+> **Renombrador multimedia (pestaña de la app de escritorio, 2026-12-03)** — **Simulado**:
+> renombrado local de películas y series que reproduce tinyMediaManager 3.1.18 con los
+> ajustes de la versión «Palantir» (plantillas de `movies.json`/`tvShows.json`, prefijos de
+> título, extensiones, `:` → `-` en películas, carpeta «Specials», idiomas ISO 639-2/T).
+> Independiente de subidas, descargas, coordinador, Usenet, Telegram, AllDebrid, PAR2 y NZB.
+> - Código en `apps/desktop/src-tauri/src/media_renamer/` (motor JMTE, parser de nombres y
+>   episodios, puntuación de coincidencias y reglas de elección automática de tmm, TMDB v3,
+>   TheTVDB v4 o TMDB TV si no hay clave de TheTVDB, MediaInfo) y `src/pages/MediaRenamer.tsx`.
+> - MediaInfo: `<nombre>-mediainfo.xml`, `libmediainfo` cargada en tiempo de ejecución si está
+>   instalada (`REBORN_MEDIAINFO_LIB`, junto al ejecutable o Homebrew) o, si no, lectura propia
+>   de cabeceras MKV/MP4 marcada como aproximada. No se usa Java ni tmm.
+> - Claves de TMDB/TheTVDB en el llavero (`media_renamer.*`), de sólo escritura desde la UI;
+>   ninguna clave en el código. Peticiones con `net_guard` (STRICT).
+> - Renombrado que nunca sobrescribe (`renamex_np(RENAME_EXCL)` / `renameat2(RENAME_NOREPLACE)` /
+>   `MoveFileExW` sin reemplazo), detección de conflictos y duplicados antes de renombrar,
+>   reversión por elemento si falla a mitad y «Deshacer último».
+> - Pruebas: 48 (+1 manual con vídeo real) en `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`, incluidas
+>   las de extremo a extremo contra `reborn_testkit::metadata_mock` (TMDB/TheTVDB simulados:
+>   paginación, 429, token caducado, IMDb, episodios es→en, escaneo → identificación →
+>   elección manual → renombrado). UI revisada en navegador con IPC simulado.
+> - Binarios del RAR de Palantir comprobados sin ejecutarlos: los 90 archivos presentes coinciden
+>   con los SHA-256 de `digest2.txt` de getdown; las 2287 entradas de `tmm.jar` llevan la fecha del
+>   build oficial (2023-02-12) y los literales de las clases de renombrado y análisis coinciden con
+>   la fuente de 3.1.18. `MediaInfo.dll` (sólo Windows) es la 22.12 oficial. La personalización de
+>   Palantir está sólo en `data/` (`tmm.json`, `movies.json`, `tvShows.json`), que es lo portado.
+> - Desviaciones documentadas en el código: no se apilan carpetas (`CD1/`, `CD2/`), los `.nfo`
+>   no se tocan (Palantir los borraría) y el modo «una película por carpeta» exige año en la carpeta.
+> - `libmediainfo` 22.12 oficial incluida en la app (`scripts/fetch-mediainfo.sh`, SHA-256 fijado):
+>   la de Windows y la de macOS son idénticas byte a byte a las de Palantir; Linux usa la
+>   compilación autocontenida de MediaArea (sólo depende de libc/libstdc++/zlib). Probada en local
+>   cargándola desde Rust (versión 22.12) con un MKV real HEVC + E-AC-3/AC-3: mismos datos que el
+>   lector propio.
+> - **Sin validar con servicios reales** (sin claves de TMDB/TheTVDB).
+
 ## Resumen por fase
 
 | Fase | Estado |
@@ -298,3 +332,5 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 - Modo coordinado con más de una transferencia simultánea (el modo
   independiente ya respeta `max_concurrent_jobs`, 1 por defecto; el bucle
   coordinado procesa un trabajo cada vez).
+- Renombrador multimedia: validar con claves reales de TMDB/TheTVDB y con las
+  instalaciones de la release (macOS, Windows y Linux) que la `libmediainfo` incluida carga.

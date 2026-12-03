@@ -11,6 +11,8 @@
 //!   own pull loop (no inbound ports, no remote commands).
 //! * Capabilities restrict the webview to these commands.
 
+mod media_renamer;
+
 use reborn_core::Secret;
 use reborn_transfer::ProgressSnapshot;
 use reborn_worker::config::{Paths, SourceKind};
@@ -438,8 +440,16 @@ pub fn run() {
             show_window(app)
         }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(Arc::clone(&state))
+        .manage(media_renamer::commands::RenamerState::new(Arc::clone(
+            &state.secrets,
+        )))
         .setup(move |app| {
+            // the renamer's bundled libmediainfo (absent in dev builds)
+            if let Ok(dir) = app.path().resource_dir() {
+                media_renamer::mediainfo::ffi::set_bundled_dir(dir.join("mediainfo"));
+            }
             let english = tauri::async_runtime::block_on(state.ctx.read())
                 .config
                 .language
@@ -514,7 +524,20 @@ pub fn run() {
             coordinator_join,
             coordinator_leave,
             worker_start,
-            worker_stop
+            worker_stop,
+            media_renamer::commands::mr_state,
+            media_renamer::commands::mr_scan,
+            media_renamer::commands::mr_clear,
+            media_renamer::commands::mr_remove,
+            media_renamer::commands::mr_identify,
+            media_renamer::commands::mr_search,
+            media_renamer::commands::mr_choose,
+            media_renamer::commands::mr_set_episode,
+            media_renamer::commands::mr_set_kind,
+            media_renamer::commands::mr_set_options,
+            media_renamer::commands::mr_rename,
+            media_renamer::commands::mr_undo,
+            media_renamer::commands::mr_set_key
         ])
         .run(tauri::generate_context!())
         .expect("error while running reborn");

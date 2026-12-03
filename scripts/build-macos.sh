@@ -35,6 +35,9 @@ rustup target add "${targets[@]}" >/dev/null
 pnpm install --frozen-lockfile >/dev/null
 pnpm --filter @reborn/admin build >/dev/null
 
+# libmediainfo for the media renamer (universal, so one copy serves both).
+if [ "$skip_desktop" = 0 ]; then bash scripts/fetch-mediainfo.sh macos; fi
+
 for t in "${targets[@]}"; do
   a=$(arch_of "$t")
   echo "==> CLI + coordinator ($t)"
@@ -43,7 +46,7 @@ for t in "${targets[@]}"; do
 
   if [ "$skip_desktop" = 0 ]; then
     echo "==> Desktop app ($t)"
-    pnpm --filter @reborn/desktop tauri build --target "$t" --bundles dmg
+    pnpm --filter @reborn/desktop tauri build --target "$t" --bundles dmg --config src-tauri/tauri.mediainfo.conf.json
     dmg=$(ls -t apps/desktop/src-tauri/target/"$t"/release/bundle/dmg/*.dmg | head -1)
     cp "$dmg" "$out/reborn-desktop_${ver}_macos-$a.dmg"
   fi
