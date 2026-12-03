@@ -6,6 +6,7 @@
 
 use clap::{Parser, Subcommand};
 use reborn_core::{ByteRate, ByteSize, Secret};
+use reborn_obfuscate::{ObfuscationProfile, ObfuscationSeed};
 use reborn_transfer::TransferControl;
 use reborn_worker::secrets::{LayeredStore, SecretStore, names};
 use reborn_worker::{Paths, UsenetProfile, WorkerConfig, WorkerContext, runner};
@@ -52,6 +53,27 @@ enum Cmd {
         /// Automatic resumptions after network errors.
         #[arg(long, default_value_t = 5)]
         attempts: u32,
+        /// Obfuscation profile: `strong` (per-article headers, default) or `standard` (per-job).
+        #[arg(long)]
+        obfuscate: Option<ObfuscationProfile>,
+        /// Disable in-place MKV metadata sanitization for this transfer.
+        #[arg(long, conflicts_with = "sanitize_media")]
+        no_sanitize_media: bool,
+        /// Enable in-place MKV metadata sanitization for this transfer.
+        #[arg(long)]
+        sanitize_media: bool,
+    },
+    /// Sanitize container metadata (MKV/WebM) in streaming without re-encoding
+    /// or altering tracks, subtitles, fonts or seek offsets. Useful outside Usenet.
+    Obfuscate {
+        /// Input file to sanitize.
+        input: PathBuf,
+        /// Output file path (or directory when --random-name is set).
+        #[arg(long)]
+        out: PathBuf,
+        /// Write to a random 128-bit base32 filename inside --out (keeps extension).
+        #[arg(long)]
+        random_name: bool,
     },
     /// Download (rebuild) files from an NZB and verify them.
     Download {
@@ -422,6 +444,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             max_upload,
             out,
             attempts,
+            obfuscate,
+            no_sanitize_media,
+            sanitize_media,
         } => {
             if links.is_empty() {
                 return Err("give at least one link".into());
@@ -434,6 +459,14 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             if out.is_some() {
                 config.output_dir = out;
+            }
+            if let Some(p) = obfuscate {
+                config.obfuscation.profile = p;
+            }
+            if no_sanitize_media {
+                config.obfuscation.sanitize_media = false;
+            } else if sanitize_media {
+                config.obfuscation.sanitize_media = true;
             }
             let ctx = Arc::new(WorkerContext::open(paths, config, secrets).map_err(e2s)?);
             let control = TransferControl::new();
@@ -523,6 +556,55 @@ async fn run(cli: Cli) -> Result<(), String> {
                     ByteSize(d.size),
                     d.sha256
                 );
+            }
+        }
+        Cmd::Obfuscate {
+            input,
+            out,
+            random_name,
+        } => {
+            let file_name = input
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| "invalid input filename".to_string())?;
+            let target = if random_name {
+                std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+                let id = reborn_core::ids::random_name_id();
+                let name = reborn_transfer::naming::choose_publish_name(file_name, &id, 0, 1);
+                out.join(name)
+            } else {
+                if let Some(parent) = out.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                out
+            };
+            let reader = std::fs::File::open(&input).map_err(|e| e.to_string())?;
+            let tmp = target.with_extension(format!("part.{}", std::process::id()));
+            let writer = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            let seed = ObfuscationSeed::random();
+            let (written, stats) = reborn_obfuscate::sanitize_reader_to_writer(
+                std::io::BufReader::new(reader),
+                std::io::BufWriter::new(writer),
+                seed.media_uid(file_name),
+            )
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+            std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+            println!("✓ {}  ({})", target.display(), ByteSize(written));
+            if stats.detected_mkv {
+                println!(
+                    "  MKV sanitized: info={}  tags={}  voided={}  uid_replaced={}",
+                    stats.info_sanitized,
+                    stats.tags_sanitized,
+                    stats.elements_voided,
+                    stats.uid_replaced
+                );
+            } else {
+                println!("  Non-MKV container: copied untouched (passthrough).");
             }
         }
         Cmd::Restore { manifest, dir } => {

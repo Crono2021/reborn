@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 reborn-core = { workspace = true }
 reborn-nzb = { workspace = true }
+reborn-obfuscate = { workspace = true }
 reborn-protocol = { workspace = true }
 reborn-transfer = { workspace = true }
 reborn-worker = { workspace = true }

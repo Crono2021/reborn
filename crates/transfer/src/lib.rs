@@ -19,4 +19,5 @@ pub use control::{Progress, ProgressSnapshot, TransferControl};
 pub use engine::{Engine, EngineConfig, FileInput, FileOutcome, TransferError};
 pub use job::{JobOutcome, transfer_job};
 pub use limiter::{Limits, RateLimiter};
+pub use reborn_obfuscate::{ObfuscationConfig, ObfuscationProfile};
 pub use split::{ConnectionSplit, DynamicLimit};

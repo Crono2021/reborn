@@ -4,6 +4,7 @@
 
 use crate::schedule::SchedulePolicy;
 use reborn_core::{ByteRate, ByteSize};
+use reborn_transfer::ObfuscationConfig;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -116,6 +117,10 @@ pub struct WorkerConfig {
     /// publishing profile (`active_usenet_profile`).
     #[serde(default)]
     pub source_usenet_profile: Option<String>,
+    /// Obfuscation policy for uploads (D36): per-article NNTP headers and
+    /// streaming in-place MKV metadata sanitization.
+    #[serde(default)]
+    pub obfuscation: ObfuscationConfig,
 }
 
 impl Default for WorkerConfig {
@@ -132,6 +137,7 @@ impl Default for WorkerConfig {
             nick: None,
             source: None,
             source_usenet_profile: None,
+            obfuscation: ObfuscationConfig::default(),
         }
     }
 }

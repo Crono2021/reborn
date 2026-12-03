@@ -33,6 +33,7 @@ worker.
 | Crate | Responsabilidad |
 |---|---|
 | `core` | `Secret` y redacción de logs, unidades (KB/s, MB/s, Mbps), IDs aleatorios CSPRNG, SHA-256 reanudable, configuración TLS común |
+| `obfuscate` | semilla determinista por trabajo (cabeceras aleatorias por artículo) y sanitizador en streaming *in-place* de metadatos MKV/WebM (agnóstico de destino) |
 | `yenc` | codificación/decodificación yEnc 1.3 multiparte, CRC32 |
 | `nzb` | modelo NZB 1.1, escritor, parser endurecido |
 | `nntp` | cliente NNTP asíncrono (TLS obligatorio salvo loopback), artículos con protección contra inyección de cabeceras |
@@ -132,3 +133,25 @@ también en docs/security.md):
 - Los Message-ID ya planificados no cambian nunca (D3): un trabajo empezado con
   una versión anterior conserva los IDs que ya tenía y sólo los segmentos
   nuevos usan la identidad nueva.
+
+## Ofuscación por artículo y sanitización MKV (D36)
+
+- El crate `reborn-obfuscate` es independiente de Usenet y reutilizable desde
+  cualquier destino (`reborn obfuscate` en CLI o integrado en `Engine`).
+- En el perfil por defecto (`strong`):
+  - Cada artículo NNTP deriva deterministamente de una semilla privada de
+    256 bits por trabajo (guardada en `job_identity.obfuscation_seed`) su
+    propio `Subject:`, `From:`, dominio de `Message-ID` y `yEnc name=` (sin
+    extensión ni patrón `yEnc (p/t)`), evitando la correlación entre segmentos
+    mediante cabeceras. Si hay varios grupos configurados, rota por archivo.
+  - El NZB conserva el `<file subject>` estándar con el nombre aleatorio y su
+    extensión (`<id>.mkv`) para compatibilidad directa con streaming NNTP
+    (Stremio, Nuvio, NZBDav, AltMount) y clientes NZB.
+  - El sanitizador MKV/WebM (`MkvSanitizer`) limpia en streaming (0 disco,
+    RAM O(1)) y *in-place* con el mismo tamaño exacto en bytes `Title`,
+    `DateUTC`, `MuxingApp`, `WritingApp`, etiquetas identificativas en `Tags`
+    y sustituye `SegmentUID` (recalculando el `CRC-32` de `Info`/`Tags`), sin
+    modificar `Tracks` (audio, subtítulos, idiomas, flags), `Attachments`
+    (fuentes ASS), `Chapters`, `SeekHead`, `Cues` ni `Cluster`.
+- El perfil `standard` conserva el comportamiento anterior por trabajo (D32)
+  sin sanitización de contenedor.

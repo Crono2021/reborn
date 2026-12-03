@@ -4,6 +4,7 @@ resolver = "3"
 exclude = ["apps/desktop/src-tauri"]
 members = [
     "crates/core",
+    "crates/obfuscate",
     "crates/yenc",
     "crates/nzb",
     "crates/nntp",
@@ -26,6 +27,7 @@ publish = false
 
 [workspace.dependencies]
 reborn-core = { path = "crates/core" }
+reborn-obfuscate = { path = "crates/obfuscate" }
 reborn-yenc = { path = "crates/yenc" }
 reborn-nzb = { path = "crates/nzb" }
 reborn-nntp = { path = "crates/nntp" }

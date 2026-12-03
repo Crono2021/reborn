@@ -43,7 +43,16 @@ pub async fn download_file(
     segs.sort_by_key(|s| s.number);
     let mut sha = ResumableSha256::new();
     let mut expected_offset = 0u64;
-    let mut name = String::new();
+    // Prefer the quoted name in the NZB subject over yEnc `name=`, which may
+    // be randomized per article in strong obfuscation mode.
+    let mut name = file
+        .subject
+        .split_once('"')
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(n, _)| n.trim())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("")
+        .to_string();
     let mut declared_size = None;
     let mut fetched = 0u64;
     for s in segs {
