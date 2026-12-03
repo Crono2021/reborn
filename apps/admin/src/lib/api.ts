@@ -159,6 +159,7 @@ export interface Stats {
   nzbs_imported: number;
   matches_pending_verification: number;
   estimated_bytes_saved: number;
+  queue_paused: boolean;
 }
 export interface Job {
   id: string;

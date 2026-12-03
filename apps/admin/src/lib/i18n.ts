@@ -30,6 +30,10 @@ const es = {
     pendingReview: "Coincidencias por revisar", saved: "Ahorro estimado", savedHint: "Estimado (no medido): tamaño del contenido ya disponible",
     queue: "Cola", pause: "Pausar cola", resume: "Reanudar cola", export: "Exportar metadatos",
   },
+  queue: {
+    running: "En marcha", paused: "En pausa", pause: "Pausar trabajos", resume: "Reanudar trabajos",
+    pausedNotice: "Los trabajos están en pausa: no se reparte nada nuevo. Lo que ya se estaba subiendo termina.",
+  },
   jobs: {
     import: "Importar enlaces", importHelp: "Una línea por enlace con todas las columnas, en este orden (la cabecera es opcional). Los espacios no necesitan comillas; pon entre comillas solo lo que lleve comas (p. ej. \"eng, esp\"). Las líneas incompletas no se suben.", rejectedLine: "Línea {{line}}: {{problem}}", problem: { columns: "faltan o sobran columnas (¿comas sin comillas?)", tmdb: "id de TMDB no válido", season: "temporada no válida", episode: "episodio no válido", link: "enlace no válido", priority: "prioridad no válida (−1000 a 1000)", quality: "falta la calidad", audio: "falta el audio", looks_like_movie: "tiene las columnas de una película: elige «Películas»", looks_like_series: "tiene las columnas de una serie: elige «Series»" },
     priority: "Prioridad", add: "Añadir", file: "Archivo TXT/CSV (cualquier tamaño)", removeFile: "Quitar", importing: "Importando… parte {{done}} de {{total}}", result: "{{added}} añadidos · {{duplicates}} duplicados · {{invalid}} no válidos · {{existing}} repetidos (irán después de lo nuevo)", repeated: "Repetido", repeatedHint: "Este contenido ya está subido o subiéndose: se subirá después de todo lo nuevo", bulk: { selected: "{{count}} seleccionados", selectAll: "Seleccionar los {{count}} que coinciden con el filtro", selectPage: "Seleccionar la página", clear: "Quitar selección", deleteConfirm: "¿Eliminar {{count}} trabajos? Los que estén en curso se saltan; lo publicado sigue en el catálogo.", priorityPrompt: "Nueva prioridad (−1000 a 1000):", result: "{{done}} hechos · {{skipped}} saltados (no aplicaba)" }, page: { range: "{{from}}–{{to}} de {{total}}", of: "Página {{page}} de {{pages}}", perPage: "{{n}} por página", size: "Tamaño de página" },
@@ -102,6 +106,10 @@ const en: typeof es = {
     downloaded: "Downloaded", uploaded: "Published", nzbGenerated: "NZBs generated", nzbImported: "NZBs imported",
     pendingReview: "Matches to review", saved: "Estimated savings", savedHint: "Estimate (not measured): size of content already available",
     queue: "Queue", pause: "Pause queue", resume: "Resume queue", export: "Export metadata",
+  },
+  queue: {
+    running: "Running", paused: "Paused", pause: "Pause jobs", resume: "Resume jobs",
+    pausedNotice: "Jobs are paused: nothing new is handed out. Uploads already in progress finish.",
   },
   jobs: {
     import: "Import links", importHelp: "One line per link with every column, in this order (the header is optional). Spaces need no quotes; quote only what contains commas (e.g. \"eng, esp\"). Incomplete lines are not uploaded.", rejectedLine: "Line {{line}}: {{problem}}", problem: { columns: "missing or extra columns (unquoted commas?)", tmdb: "invalid TMDB id", season: "invalid season", episode: "invalid episode", link: "invalid link", priority: "invalid priority (−1000 to 1000)", quality: "quality missing", audio: "audio missing", looks_like_movie: "it has the columns of a film: choose “Films”", looks_like_series: "it has the columns of a series: choose “Series”" },

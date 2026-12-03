@@ -266,10 +266,13 @@ fn cancel_revoke_and_pause() {
         "retrying",
         "revocation releases the job"
     );
+    assert!(!s.stats(T0 + 5, 60).unwrap().queue_paused);
     s.set_queue_paused(true).unwrap();
+    assert!(s.stats(T0 + 5, 60).unwrap().queue_paused);
     let (w2, _) = worker(&s, "w2");
     assert!(s.claim(&w2, T0 + 6).unwrap().is_none());
     s.set_queue_paused(false).unwrap();
+    assert!(!s.stats(T0 + 6, 60).unwrap().queue_paused);
     assert!(s.claim(&w2, T0 + 7).unwrap().is_some());
 }
 

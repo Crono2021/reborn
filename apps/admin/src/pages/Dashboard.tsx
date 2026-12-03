@@ -1,16 +1,16 @@
-import { CloudUpload, Download, Hourglass, Pause, Play, CircleCheck, Users } from "lucide-react";
+import { CloudUpload, Download, Hourglass, CircleCheck, Users } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Tab } from "../App";
 import { MetaChips } from "../components/Media";
-import { Button, Card, EmptyState, Kpi, LinkButton, Poster, Progress, SectionTitle, formatBytes, formatSpeed } from "../components/ui";
+import { QueueToggle } from "../components/QueueToggle";
+import { Button, Card, EmptyState, Kpi, LinkButton, Poster, Progress, SectionTitle, Status, formatBytes, formatSpeed } from "../components/ui";
 import { api, type Home } from "../lib/api";
 import { ago, catalogTitle, jobTitle } from "../lib/format";
 
 export default function Dashboard({ go }: { go: (t: Tab) => void }) {
   const { t, i18n } = useTranslation();
   const [h, setH] = useState<Home | null>(null);
-  const [queueMsg, setQueueMsg] = useState<string | null>(null);
   const load = () => api.home().then(setH).catch(() => setH(null));
   useEffect(() => {
     load();
@@ -98,15 +98,12 @@ export default function Dashboard({ go }: { go: (t: Tab) => void }) {
         <div className="space-y-6">
           <Card>
             <SectionTitle hint={t("home.queueHint")}>{t("home.queue")}</SectionTitle>
-            <div className="flex flex-wrap gap-2">
-              <Button variant="outline" onClick={async () => (await api.pauseQueue(), setQueueMsg(t("dash.pause")))}>
-                <Pause size={16} /> {t("dash.pause")}
-              </Button>
-              <Button variant="outline" onClick={async () => (await api.resumeQueue(), setQueueMsg(t("dash.resume")))}>
-                <Play size={16} /> {t("dash.resume")}
-              </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Status tone={s.queue_paused ? "warn" : "good"} pulse={!s.queue_paused}>
+                {s.queue_paused ? t("queue.paused") : t("queue.running")}
+              </Status>
+              <QueueToggle paused={s.queue_paused} onChange={(paused) => setH({ ...h, stats: { ...s, queue_paused: paused } })} />
             </div>
-            {queueMsg && <p className="mt-2 text-sm text-good">✓ {queueMsg}</p>}
           </Card>
           <Card>
             <SectionTitle>{t("home.totals")}</SectionTitle>

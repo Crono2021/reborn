@@ -2,6 +2,7 @@ import { Ban, ChevronLeft, ChevronRight, Download, ExternalLink, ListTodo, Penci
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { IMPORT_FORMAT, KindTabs, MetaChips, MetaEditor, type KindTab } from "../components/Media";
+import { QueueToggle } from "../components/QueueToggle";
 import { Button, Card, Chip, EmptyState, Input, Label, LinkButton, Notice, Poster, Progress, Segmented, Select, Status, Textarea, cn, formatBytes } from "../components/ui";
 import { api, importInChunks, type BulkAction, type ImportReport, type Job, type JobFilter, type Kind } from "../lib/api";
 import { ago, jobStatus, jobTitle, linkHost } from "../lib/format";
@@ -229,13 +230,16 @@ export default function Jobs() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [allMatching, setAllMatching] = useState(false);
   const [bulkMsg, setBulkMsg] = useState<string | null>(null);
+  const [paused, setPaused] = useState<boolean | null>(null);
   const filter: JobFilter = { state: state || undefined, search: search || undefined, kind: tab || undefined };
   const pages = Math.max(1, Math.ceil(total / pageSize));
-  const load = () =>
-    api.jobs(filter, pageSize, page * pageSize).then((r) => {
+  const load = () => {
+    api.stats().then((st) => setPaused(st.queue_paused), () => {});
+    return api.jobs(filter, pageSize, page * pageSize).then((r) => {
       setJobs(r.jobs);
       setTotal(r.total);
     });
+  };
   // A new filter starts at the first page with nothing selected.
   useEffect(() => {
     setPage(0);
@@ -300,10 +304,14 @@ export default function Jobs() {
             </option>
           ))}
         </Select>
-        <Button className="ml-auto" onClick={() => setImporting(!importing)}>
-          <Plus size={16} /> {t("jobs.addLinks")}
-        </Button>
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {paused !== null && <QueueToggle paused={paused} onChange={setPaused} />}
+          <Button onClick={() => setImporting(!importing)}>
+            <Plus size={16} /> {t("jobs.addLinks")}
+          </Button>
+        </div>
       </div>
+      {paused && <Notice tone="info">{t("queue.pausedNotice")}</Notice>}
       {importing && <ImportPanel onDone={load} onClose={() => setImporting(false)} />}
       {error && (
         <Notice tone="bad" onClose={() => setError(null)}>

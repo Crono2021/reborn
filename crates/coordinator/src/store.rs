@@ -441,6 +441,8 @@ pub struct Stats {
     pub matches_pending_verification: i64,
     /// Estimate: size of content found already published (not measured traffic).
     pub estimated_bytes_saved: i64,
+    /// No new jobs are handed out while set; running ones may finish.
+    pub queue_paused: bool,
 }
 
 /// Community figures (see [`reborn_protocol::CommunityOverview`]) with each
@@ -2315,6 +2317,14 @@ impl Store {
             estimated_bytes_saved: q(
                 "SELECT SUM(c.size) FROM jobs j JOIN catalog_files c ON c.nzb_id = j.nzb_id WHERE j.state = 'reused'",
             )?,
+            queue_paused: c
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'queue_paused'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .is_some_and(|v| v == "1"),
         })
     }
 
