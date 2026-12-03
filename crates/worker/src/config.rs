@@ -4,7 +4,7 @@
 
 use crate::schedule::SchedulePolicy;
 use reborn_core::{ByteRate, ByteSize};
-use reborn_transfer::ObfuscationConfig;
+use reborn_transfer::{ObfuscationConfig, Par2Config};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -121,6 +121,10 @@ pub struct WorkerConfig {
     /// streaming in-place MKV metadata sanitization.
     #[serde(default)]
     pub obfuscation: ObfuscationConfig,
+    /// Streaming PAR 2.0 recovery volume policy (D37): 5% redundancy and
+    /// 128 MiB max RAM by default, 0 disk.
+    #[serde(default)]
+    pub par2: Par2Config,
 }
 
 impl Default for WorkerConfig {
@@ -138,6 +142,7 @@ impl Default for WorkerConfig {
             source: None,
             source_usenet_profile: None,
             obfuscation: ObfuscationConfig::default(),
+            par2: Par2Config::default(),
         }
     }
 }

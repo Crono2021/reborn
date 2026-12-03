@@ -1895,6 +1895,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "reborn-par2"
+version = "0.1.9"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "reborn-protocol"
 version = "0.1.9"
 dependencies = [
@@ -1970,6 +1981,7 @@ dependencies = [
  "reborn-nntp",
  "reborn-nzb",
  "reborn-obfuscate",
+ "reborn-par2",
  "reborn-providers",
  "reborn-testkit",
  "reborn-yenc",

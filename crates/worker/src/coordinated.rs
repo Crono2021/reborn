@@ -441,8 +441,20 @@ pub async fn run_loop(
             stop.clone(),
             Arc::clone(&ctx.status),
         );
+        if ctx.config.par2.is_enabled() && !claim.accepts_par2_companions {
+            tracing::info!(
+                job = %a.job_id,
+                "coordinator does not advertise PAR2 companion support; disabling PAR2 for this assignment"
+            );
+        }
         let result = ctx
-            .run_link(&a.link, &control, Some(Arc::clone(&observer)), 5)
+            .run_link_with_par2_allowed(
+                &a.link,
+                &control,
+                Some(Arc::clone(&observer)),
+                5,
+                claim.accepts_par2_companions,
+            )
             .await;
         hb.abort();
         ctx.status.set_lease(None);

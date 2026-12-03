@@ -44,7 +44,7 @@ fn complete(s: &Store, w: &str, a: &Assignment, files: &[(&str, u64)], uploaded:
         String::from(r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">"#);
     for (i, _) in files.iter().enumerate() {
         xml.push_str(&format!(
-            r#"<file poster="p" date="1" subject="&quot;f{i}&quot; yEnc (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="10" number="1">{}-{i}@x</segment></segments></file>"#,
+            r#"<file poster="p" date="1" subject="&quot;p{i}&quot; yEnc (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="10" number="1">{}-{i}@x</segment></segments></file>"#,
             a.job_id
         ));
     }

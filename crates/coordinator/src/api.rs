@@ -373,6 +373,7 @@ async fn claim(
         retry_after_secs: if a.is_some() { 0 } else { 60 },
         assignment: a.map(|c| c.assignment),
         recommended_limits: st.cfg.recommended.clone(),
+        accepts_par2_companions: true,
     }))
 }
 

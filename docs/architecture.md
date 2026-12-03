@@ -34,6 +34,7 @@ worker.
 |---|---|
 | `core` | `Secret` y redacción de logs, unidades (KB/s, MB/s, Mbps), IDs aleatorios CSPRNG, SHA-256 reanudable, configuración TLS común |
 | `obfuscate` | semilla determinista por trabajo (cabeceras aleatorias por artículo) y sanitizador en streaming *in-place* de metadatos MKV/WebM (agnóstico de destino) |
+| `par2` | codificador PAR 2.0 en streaming (0 disco, RAM acotada, SIMD $GF(2^{16})$ `AVX2`/`SSSE3`/`NEON` + pool multihilo con *tiling* L1) |
 | `yenc` | codificación/decodificación yEnc 1.3 multiparte, CRC32 |
 | `nzb` | modelo NZB 1.1, escritor, parser endurecido |
 | `nntp` | cliente NNTP asíncrono (TLS obligatorio salvo loopback), artículos con protección contra inyección de cabeceras |
@@ -155,3 +156,32 @@ también en docs/security.md):
     (fuentes ASS), `Chapters`, `SeekHead`, `Cues` ni `Cluster`.
 - El perfil `standard` conserva el comportamiento anterior por trabajo (D32)
   sin sanitización de contenedor.
+
+## Redundancia PAR 2.0 en streaming (D37)
+
+- Activada por defecto (**5 %**, techo de RAM del codificador **128 MiB** por
+  archivo para bloques de recuperación + metadatos IFSC/checksums, aparte del
+  `buffer_budget` de 64 MiB del motor de streaming; 0 disco; desactivable con
+  `--par2 0` o ajustable con `--par2` / `--par2-max-ram`).
+- Durante la lectura del archivo (`read_loop`), cada segmento se comparte
+  *zero-copy* (`Bytes`) entre los publicadores NNTP y una tarea dedicada de
+  `reborn-par2` que calcula en paralelo (pool de hilos persistente por núcleo +
+  *tiling* L1 de 16 KiB + SIMD `AVX2`/`SSSE3`/`NEON` sobre $GF(2^{16})$) los
+  bloques de recuperación solapados con MD5 y CRC32.
+- El tamaño de *slice* se alinea siempre a un múltiplo de `segment_size` para
+  mantener $\le 2.000$ *slices* por archivo (dentro del límite PAR 2.0 de
+  32.768) y ajustar los bloques de recuperación + metadatos al techo de RAM sin
+  escribir nunca en disco ni degradar a *slices* sub-segmento.
+- Al terminar el archivo, el plan PAR 2.0 se guarda atómicamente en SQLite
+  (`par2_sets`) junto con la finalización del archivo padre; `<base>.par2` y
+  los volúmenes exponenciales `<base>.volXX+YY.par2` se publican desde memoria
+  (*zero-copy*) a través del mismo motor (heredando la ofuscación por artículo)
+  y se incluyen en el mismo NZB. Si un fallo interrumpe la subida a mitad de
+  los volúmenes, el reintento regenera deterministamente los volúmenes desde la
+  fuente verificando SHA-256 y reanuda sólo los segmentos pendientes (`STAT`).
+- Si un archivo se reanuda a mitad por HTTP `Range` (sin leer desde el byte 0),
+  se omite PAR2 para ese archivo y se persiste el aviso (`par2_skipped_on_resume`)
+  para no perderlo en reintentos posteriores.
+- En modo coordinado, el coordinador anuncia `accepts_par2_companions: true` en
+  `ClaimResponse`; contra coordinadores antiguos que no anuncian esa capacidad,
+  el worker desactiva PAR2 en ese trabajo para no romper actualizaciones graduales.

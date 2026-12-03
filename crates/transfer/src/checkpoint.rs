@@ -78,6 +78,22 @@ CREATE TABLE job_identity (
     r#"
 ALTER TABLE job_identity ADD COLUMN obfuscation_seed TEXT;
 "#,
+    // D37: persisted PAR 2.0 volume sets per (parent file, reset generation)
+    // so retries and resumes rebuild or recover PAR2 volumes and warnings.
+    r#"
+CREATE TABLE par2_sets (
+    parent_file_id TEXT NOT NULL REFERENCES files(file_id),
+    parent_resets INTEGER NOT NULL,
+    volume_file_ids TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'in_progress'
+        CHECK (state IN ('in_progress','complete','skipped','capped_omitted')),
+    capped INTEGER NOT NULL DEFAULT 0,
+    redundancy_percent INTEGER NOT NULL DEFAULT 0,
+    max_ram_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (parent_file_id, parent_resets)
+);
+"#,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -128,6 +144,44 @@ impl FileStatus {
             o => return Err(StoreError::Corrupt(format!("status {o}"))),
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Par2SetState {
+    InProgress,
+    Complete,
+    Skipped,
+    CappedOmitted,
+}
+
+impl Par2SetState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Par2SetState::InProgress => "in_progress",
+            Par2SetState::Complete => "complete",
+            Par2SetState::Skipped => "skipped",
+            Par2SetState::CappedOmitted => "capped_omitted",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self, StoreError> {
+        Ok(match s {
+            "in_progress" => Par2SetState::InProgress,
+            "complete" => Par2SetState::Complete,
+            "skipped" => Par2SetState::Skipped,
+            "capped_omitted" => Par2SetState::CappedOmitted,
+            o => return Err(StoreError::Corrupt(format!("par2 state {o}"))),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Par2SetRecord {
+    pub volume_file_ids: Vec<String>,
+    pub state: Par2SetState,
+    pub capped: bool,
+    pub redundancy_percent: u8,
+    pub max_ram_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -455,6 +509,18 @@ impl CheckpointStore {
     }
 
     pub fn complete_file(&self, file_id: &str, sha256: &str) -> Result<(), StoreError> {
+        self.complete_file_with_par2(file_id, sha256, None)
+    }
+
+    /// Atomically marks `file_id` complete and (optionally) records its planned
+    /// or skipped PAR 2.0 set in the same SQLite transaction so a crash cannot
+    /// leave a completed parent without its recovery plan.
+    pub fn complete_file_with_par2(
+        &self,
+        file_id: &str,
+        sha256: &str,
+        par2: Option<(u32, &Par2SetRecord)>,
+    ) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let (total, confirmed): (i64, i64) = tx.query_row(
@@ -468,11 +534,37 @@ impl CheckpointStore {
                 "only {confirmed}/{total} segments confirmed"
             )));
         }
+        let t = now();
         tx.execute(
             "UPDATE files SET status = 'complete', sha256 = ?2, confirmed_contiguous = total_segments, updated_at = ?3
              WHERE file_id = ?1",
-            params![file_id, sha256, now()],
+            params![file_id, sha256, t],
         )?;
+        if let Some((parent_resets, set)) = par2 {
+            let json = serde_json::to_string(&set.volume_file_ids)
+                .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO par2_sets
+                    (parent_file_id, parent_resets, volume_file_ids, state, capped, redundancy_percent, max_ram_bytes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(parent_file_id, parent_resets) DO UPDATE SET
+                    volume_file_ids = excluded.volume_file_ids,
+                    state = excluded.state,
+                    capped = excluded.capped,
+                    redundancy_percent = excluded.redundancy_percent,
+                    max_ram_bytes = excluded.max_ram_bytes",
+                params![
+                    file_id,
+                    parent_resets as i64,
+                    json,
+                    set.state.as_str(),
+                    i64::from(set.capped),
+                    i64::from(set.redundancy_percent),
+                    set.max_ram_bytes as i64,
+                    t,
+                ],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -498,13 +590,139 @@ impl CheckpointStore {
             params![file_id, reason, t],
         )?;
         tx.execute("DELETE FROM segments WHERE file_id = ?1", [file_id])?;
+        // Orphan only the exact PAR2 volume file IDs recorded for this parent
+        // (never SQL LIKE, which treats `_`/`%` as wildcards and folds ASCII case).
+        let mut vol_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let mut st =
+                tx.prepare("SELECT volume_file_ids FROM par2_sets WHERE parent_file_id = ?1")?;
+            let rows = st.query_map([file_id], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let json = row?;
+                let ids: Vec<String> = serde_json::from_str(&json)
+                    .map_err(|e| StoreError::Corrupt(format!("par2_sets: {e}")))?;
+                vol_ids.extend(ids);
+            }
+        }
+        let mut n_par2 = 0usize;
+        for vid in &vol_ids {
+            n_par2 += tx.execute(
+                "INSERT INTO orphan_segments (file_id, idx, message_id, status, reason, created_at)
+                 SELECT file_id, idx, message_id, status, ?2, ?3 FROM segments WHERE file_id = ?1",
+                params![vid, reason, t],
+            )?;
+            tx.execute("DELETE FROM segments WHERE file_id = ?1", [vid])?;
+            tx.execute("DELETE FROM files WHERE file_id = ?1", [vid])?;
+        }
+        tx.execute("DELETE FROM par2_sets WHERE parent_file_id = ?1", [file_id])?;
         tx.execute(
             "UPDATE files SET confirmed_contiguous = 0, sha_state = NULL, crc_state = NULL, sha256 = NULL,
                 validators = NULL, status = 'in_progress', resets = resets + 1, updated_at = ?2 WHERE file_id = ?1",
             params![file_id, t],
         )?;
         tx.commit()?;
-        Ok(n as u64)
+        Ok((n + n_par2) as u64)
+    }
+
+    /// Persists the PAR 2.0 volume set state for `(parent_file_id, parent_resets)`.
+    pub fn record_par2_set(
+        &self,
+        parent_file_id: &str,
+        parent_resets: u32,
+        set: &Par2SetRecord,
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(&set.volume_file_ids)
+            .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO par2_sets
+                (parent_file_id, parent_resets, volume_file_ids, state, capped, redundancy_percent, max_ram_bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(parent_file_id, parent_resets) DO UPDATE SET
+                volume_file_ids = excluded.volume_file_ids,
+                state = excluded.state,
+                capped = excluded.capped,
+                redundancy_percent = excluded.redundancy_percent,
+                max_ram_bytes = excluded.max_ram_bytes",
+            params![
+                parent_file_id,
+                parent_resets as i64,
+                json,
+                set.state.as_str(),
+                i64::from(set.capped),
+                i64::from(set.redundancy_percent),
+                set.max_ram_bytes as i64,
+                now(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Marks the PAR 2.0 volume set for `(parent_file_id, parent_resets)` as complete.
+    pub fn complete_par2_set(
+        &self,
+        parent_file_id: &str,
+        parent_resets: u32,
+    ) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE par2_sets SET state = 'complete' WHERE parent_file_id = ?1 AND parent_resets = ?2",
+            params![parent_file_id, parent_resets as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the stored PAR 2.0 set record for `(parent_file_id, parent_resets)`,
+    /// or `None` if no PAR 2.0 set was recorded for that generation.
+    pub fn par2_set(
+        &self,
+        parent_file_id: &str,
+        parent_resets: u32,
+    ) -> Result<Option<Par2SetRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String, i64, i64, i64)> = conn
+            .query_row(
+                "SELECT volume_file_ids, state, capped, redundancy_percent, max_ram_bytes
+                 FROM par2_sets
+                 WHERE parent_file_id = ?1 AND parent_resets = ?2",
+                params![parent_file_id, parent_resets as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some((json, state, capped, pct, ram)) => {
+                let volume_file_ids: Vec<String> = serde_json::from_str(&json)
+                    .map_err(|e| StoreError::Corrupt(format!("par2_sets: {e}")))?;
+                Ok(Some(Par2SetRecord {
+                    volume_file_ids,
+                    state: Par2SetState::parse(&state)?,
+                    capped: capped != 0,
+                    redundancy_percent: u8::try_from(pct)
+                        .map_err(|_| StoreError::Corrupt(format!("par2 pct {pct}")))?,
+                    max_ram_bytes: u64::try_from(ram)
+                        .map_err(|_| StoreError::Corrupt(format!("par2 ram {ram}")))?,
+                }))
+            }
+        }
+    }
+
+    /// Returns `true` when `file_ids` is non-empty and every entry exists in
+    /// `files` with status `complete`.
+    pub fn all_files_complete(&self, file_ids: &[String]) -> Result<bool, StoreError> {
+        if file_ids.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        for vid in file_ids {
+            let status: Option<String> = conn
+                .query_row("SELECT status FROM files WHERE file_id = ?1", [vid], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if status.as_deref() != Some("complete") {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn orphan_message_ids(&self, file_id: &str) -> Result<Vec<String>, StoreError> {
@@ -705,6 +923,70 @@ mod tests {
         assert_eq!(
             s.job_identity("j1", &PosterIdentity::random()).unwrap(),
             loaded
+        );
+    }
+
+    #[test]
+    fn reset_file_does_not_touch_other_files_with_like_wildcards() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        let mut r1 = rec();
+        r1.file_id = "episode_1".into();
+        let mut r2 = rec();
+        r2.file_id = "episodeA1".into();
+        s.get_or_create_file(&r1).unwrap();
+        s.get_or_create_file(&r2).unwrap();
+        let vid1 = "episode_1:r0:par2:a.par2".to_string();
+        let vid2 = "episodeA1:r0:par2:b.par2".to_string();
+        let mut v1 = rec();
+        v1.file_id = vid1.clone();
+        v1.total_segments = 1;
+        let mut v2 = rec();
+        v2.file_id = vid2.clone();
+        v2.total_segments = 1;
+        s.get_or_create_file(&v1).unwrap();
+        s.get_or_create_file(&v2).unwrap();
+        s.plan_segment(&vid1, &seg(0, "p1@x")).unwrap();
+        s.confirm_segment(&vid1, 0, 100).unwrap();
+        s.complete_file(&vid1, "sha_v1").unwrap();
+        s.plan_segment(&vid2, &seg(0, "p2@x")).unwrap();
+        s.confirm_segment(&vid2, 0, 100).unwrap();
+        s.complete_file(&vid2, "sha_v2").unwrap();
+        s.record_par2_set(
+            "episode_1",
+            0,
+            &Par2SetRecord {
+                volume_file_ids: vec![vid1.clone()],
+                state: Par2SetState::Complete,
+                capped: false,
+                redundancy_percent: 5,
+                max_ram_bytes: 128 << 20,
+            },
+        )
+        .unwrap();
+        s.record_par2_set(
+            "episodeA1",
+            0,
+            &Par2SetRecord {
+                volume_file_ids: vec![vid2.clone()],
+                state: Par2SetState::Complete,
+                capped: false,
+                redundancy_percent: 5,
+                max_ram_bytes: 128 << 20,
+            },
+        )
+        .unwrap();
+
+        s.reset_file("episode_1", "changed").unwrap();
+
+        assert!(s.file(&vid1).unwrap().is_none());
+        assert_eq!(s.orphan_message_ids(&vid1).unwrap(), vec!["p1@x"]);
+        // Sibling whose ID matches SQL LIKE `episode_1:r%` must stay intact.
+        assert_eq!(s.file(&vid2).unwrap().unwrap().status, FileStatus::Complete);
+        assert_eq!(s.segments(&vid2).unwrap().len(), 1);
+        assert!(s.orphan_message_ids(&vid2).unwrap().is_empty());
+        assert_eq!(
+            s.par2_set("episodeA1", 0).unwrap().unwrap().state,
+            Par2SetState::Complete
         );
     }
 }

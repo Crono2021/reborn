@@ -62,6 +62,12 @@ enum Cmd {
         /// Enable in-place MKV metadata sanitization for this transfer.
         #[arg(long)]
         sanitize_media: bool,
+        /// PAR 2.0 redundancy percentage (0 to disable, default 5).
+        #[arg(long)]
+        par2: Option<u8>,
+        /// Maximum RAM for streaming PAR 2.0 recovery buffers (e.g. "128 MiB").
+        #[arg(long)]
+        par2_max_ram: Option<ByteSize>,
     },
     /// Sanitize container metadata (MKV/WebM) in streaming without re-encoding
     /// or altering tracks, subtitles, fonts or seek offsets. Useful outside Usenet.
@@ -447,6 +453,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             obfuscate,
             no_sanitize_media,
             sanitize_media,
+            par2,
+            par2_max_ram,
         } => {
             if links.is_empty() {
                 return Err("give at least one link".into());
@@ -468,6 +476,13 @@ async fn run(cli: Cli) -> Result<(), String> {
             } else if sanitize_media {
                 config.obfuscation.sanitize_media = true;
             }
+            if let Some(pct) = par2 {
+                config.par2.redundancy_percent = pct;
+            }
+            if let Some(ram) = par2_max_ram {
+                config.par2.max_ram_bytes = ram.0;
+            }
+            config.par2.validate()?;
             let ctx = Arc::new(WorkerContext::open(paths, config, secrets).map_err(e2s)?);
             let control = TransferControl::new();
             {
@@ -505,6 +520,26 @@ async fn run(cli: Cli) -> Result<(), String> {
                                 "  ⚠ Several files of the same type were published with random names. Some NZB clients\n    \
                                  (NZBGet 26.x with RenameAfterUnpack=yes) rename them all to the job name and overwrite\n    \
                                  them. Disable that option before downloading. See docs/compatibility.md."
+                            );
+                        }
+                        if r.outcome
+                            .warnings
+                            .iter()
+                            .any(|w| w == reborn_transfer::naming::PAR2_SKIPPED_WARNING)
+                        {
+                            println!(
+                                "  ⚠ PAR 2.0 recovery was skipped for one or more files (resumed mid-file via HTTP Range\n    \
+                                 or encoder fallback)."
+                            );
+                        }
+                        if r.outcome
+                            .warnings
+                            .iter()
+                            .any(|w| w == reborn_transfer::naming::PAR2_CAPPED_WARNING)
+                        {
+                            println!(
+                                "  ⚠ PAR 2.0 redundancy was reduced or omitted for one or more files to stay within\n    \
+                                 the configured --par2-max-ram ceiling."
                             );
                         }
                         for f in &r.outcome.files {
