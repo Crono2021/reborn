@@ -205,6 +205,7 @@ async fn run() -> Result<(), String> {
     } else {
         None
     };
+    let _tmdb = api::spawn_tmdb_filler(&state);
     spawn_reaper(st, Duration::from_secs(15));
     let bind = std::env::var("REBORN_COORD_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&bind)

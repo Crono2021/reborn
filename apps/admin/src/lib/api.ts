@@ -42,6 +42,7 @@ export const api = {
     csrf = null;
   },
   stats: () => req<Stats>("GET", "/stats"),
+  home: () => req<Home>("GET", "/home"),
   jobs: (f: JobFilter = {}, limit = 100, offset = 0) => {
     const q = new URLSearchParams({ limit: String(limit), offset: String(offset) });
     if (f.state) q.set("state", f.state);
@@ -69,8 +70,8 @@ export const api = {
   revoke: (id: string) => req("POST", `/workers/${encodeURIComponent(id)}/revoke`),
   enroll: (label: string, ttl_hours: number) =>
     req<{ enrollment_token: string; expires_in_secs: number }>("POST", "/enrollment-tokens", { label, ttl_hours }),
-  catalog: (search?: string, confidence?: string, kind?: Kind) => {
-    const q = new URLSearchParams();
+  catalog: (search?: string, confidence?: string, kind?: Kind, limit = 1000) => {
+    const q = new URLSearchParams({ limit: String(limit) });
     if (kind) q.set("kind", kind);
     if (search) q.set("search", search);
     if (confidence) q.set("confidence", confidence);
@@ -88,9 +89,10 @@ export const api = {
   nzbUrl: (id: string) => `/api/v1/admin/nzbs/${encodeURIComponent(id)}`,
   exportUrl: () => `/api/v1/admin/export`,
   settings: () => req<Settings>("GET", "/settings"),
-  saveSettings: (b: { telegram_bot_token?: string; telegram_chat_id?: string; latest_worker_version?: string; community_visible?: boolean }) =>
+  saveSettings: (b: { telegram_bot_token?: string; telegram_chat_id?: string; latest_worker_version?: string; community_visible?: boolean; tmdb_api_key?: string }) =>
     req("POST", "/settings", b),
   telegramTest: () => req("POST", "/telegram/test"),
+  tmdbTest: () => req("POST", "/tmdb/test"),
 };
 
 export interface Settings {
@@ -99,6 +101,45 @@ export interface Settings {
   latest_worker_version: string | null;
   /** Collaborators see each other (nicks, uploads, ranking) on the app's Home. */
   community_visible: boolean;
+  /** A TMDB key is stored (never returned). */
+  tmdb_key_set: boolean;
+  tmdb_cached: number;
+  tmdb_pending: number;
+  /** Last problem with TMDB: "invalid_key" or "network". */
+  tmdb_error: string | null;
+}
+
+/** Cached TMDB data of a row (absent when the row has no TMDB id). */
+export interface TmdbView {
+  title: string | null;
+  year: number | null;
+  overview: string | null;
+  /** Full image.tmdb.org URL (w342). */
+  poster: string | null;
+  episode_name: string | null;
+  status: "ok" | "not_found" | "pending" | "error";
+}
+
+export interface Home {
+  stats: Stats;
+  published_today: number;
+  /** Sum of every active upload, bytes per second. */
+  upload_bps: number;
+  recent: CatalogRow[];
+  active: Job[];
+}
+
+export interface WorkerActivity {
+  job_id: string;
+  title: string | null;
+  kind: Kind | null;
+  tmdb_id: number | null;
+  season: number | null;
+  episode: number | null;
+  upload_bps: number;
+  bytes_total: number;
+  bytes_confirmed: number;
+  tmdb: TmdbView | null;
 }
 
 export interface Stats {
@@ -144,6 +185,11 @@ export interface Job {
   audio: string | null;
   /** Content already uploaded or being uploaded: waits until new content is done. */
   repeated: boolean;
+  tmdb: TmdbView | null;
+  /** Main file name reported by the worker. */
+  display_title?: string;
+  /** Extra retry rounds used after the queue ran dry (max 3). */
+  rounds?: number;
 }
 export interface Worker {
   id: string;
@@ -160,6 +206,9 @@ export interface Worker {
   jobs_failed: number;
   /** Nick the worker shows to other collaborators. */
   nick: string | null;
+  created_at: number;
+  /** What it is uploading right now. */
+  current: WorkerActivity | null;
 }
 export interface CatalogRow {
   id: number;
@@ -179,6 +228,7 @@ export interface CatalogRow {
   episode: number | null;
   quality: string | null;
   audio: string | null;
+  tmdb: TmdbView | null;
 }
 export interface ExternalNzbJob {
   guid: string;

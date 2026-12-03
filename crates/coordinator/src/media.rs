@@ -12,7 +12,7 @@ const MAX_TMDB: i64 = 99_999_999;
 const MAX_SEASON: i64 = 999;
 const MAX_EPISODE: i64 = 9_999;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Movie,

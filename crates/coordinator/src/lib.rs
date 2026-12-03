@@ -9,6 +9,7 @@ pub mod media;
 pub mod nzb_storage;
 pub mod store;
 pub mod telegram;
+pub mod tmdb;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +24,11 @@ pub fn spawn_reaper(store: store::Store, every: Duration) -> tokio::task::JoinHa
                 Ok(0) => {}
                 Ok(k) => tracing::info!(expired = k, "requeued jobs with expired leases"),
                 Err(e) => tracing::error!(error = %e, "reaper failed"),
+            }
+            match store.run(move |s| s.start_retry_round(n)).await {
+                Ok(0) => {}
+                Ok(k) => tracing::info!(jobs = k, "queue done; retrying failed links"),
+                Err(e) => tracing::error!(error = %e, "retry round failed"),
             }
         }
     })

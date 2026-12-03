@@ -1,6 +1,6 @@
 # Estado del proyecto
 
-Última actualización: 2026-11-30.
+Última actualización: 2026-12-03.
 
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
@@ -45,6 +45,33 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > las conexiones de bajada sobrantes se cierran en ≤ 250 ms y las de bajada
 > tienen un tiempo de espera de 20 s. Test de regresión con un servidor que
 > rechaza lo que supere el límite (falla sin el arreglo: pico 7 de 6).
+
+> **TMDB, panel renovado y rondas de reintento (2026-12-03)** — **Simulado**:
+> - **TMDB en el coordinador** (`crates/coordinator/src/tmdb.rs`): clave v3 o
+>   token v4 guardados como `Secret` desde Ajustes; título, año, sinopsis corta,
+>   portada (`image.tmdb.org`, w342) y nombre de episodio. Caché en SQLite
+>   (`tmdb_meta`, `tmdb_episode`; migración 6), una petición por id, ritmo
+>   mínimo entre peticiones, reintentos ante 5xx/red y respeto de
+>   `Retry-After` en 429; los fallos esperan con back-off y los «no
+>   encontrado» 7 días. Se rellena en segundo plano (también lo ya importado).
+>   Sin clave todo sigue funcionando sólo con el id. Pruebas contra un TMDB
+>   falso (`crates/coordinator/tests/tmdb.rs`): sin clave no hay peticiones,
+>   clave mala detiene la ronda, una petición por id, 500/429/404, portadas
+>   inválidas descartadas y la clave nunca aparece en respuestas.
+>   **Sin probar contra el TMDB real** (no hay clave en el entorno).
+> - **Panel**: Inicio con 4 cifras (en cola, subiendo, publicados hoy,
+>   colaboradores conectados) y actividad con portadas; Catálogo en tarjetas
+>   con portada, series agrupadas por temporada y panel de detalle; Trabajos
+>   con estados en lenguaje claro, portada y título, y barra de acciones al
+>   seleccionar; Colaboradores como personas con su trabajo actual; Ajustes
+>   agrupados; tema claro/oscuro con tokens `@theme`. Revisado en el navegador
+>   integrado contra un coordinador local con datos de ejemplo.
+> - **Rondas de reintento**: un enlace que falla ya no bloquea la cola; tras
+>   agotar sus intentos queda marcado y, cuando no queda nada pendiente, se le
+>   da otra ronda (máx. 3, separadas ≥ 30 min; migración 7, columna `rounds`).
+>   `next_job` sólo sirve los reintentos cuando no quedan pendientes nuevos.
+>   Pendiente: bajar los reintentos internos del worker
+>   (`crates/worker/src/runner.rs`).
 
 ## Resumen por fase
 

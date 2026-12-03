@@ -54,6 +54,10 @@ pub struct AppState {
     pub(crate) telegram: Option<Arc<crate::telegram::TelegramClient>>,
     /// Last community view and when it was computed (see [`COMMUNITY_CACHE`]).
     community: tokio::sync::Mutex<Option<(Instant, Arc<crate::store::CommunitySnapshot>)>>,
+    /// TMDB metadata (posters, titles); used only once a key is configured.
+    pub tmdb: Option<Arc<crate::tmdb::TmdbClient>>,
+    /// Wakes the TMDB filler (new links, new key).
+    pub tmdb_wake: Arc<tokio::sync::Notify>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -208,7 +212,7 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     h.insert(
         "content-security-policy",
-        HeaderValue::from_static("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"),
+        HeaderValue::from_static("default-src 'self'; img-src 'self' data: https://image.tmdb.org; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
@@ -658,7 +662,10 @@ async fn list_jobs(
     };
     let (jobs, total) = st
         .store
-        .run(move |s| s.jobs_page(&f, q.limit.unwrap_or(100), q.offset.unwrap_or(0)))
+        .run(move |s| {
+            let (jobs, total) = s.jobs_page(&f, q.limit.unwrap_or(100), q.offset.unwrap_or(0))?;
+            Ok((with_tmdb_jobs(s, jobs)?, total))
+        })
         .await?;
     Ok(Json(serde_json::json!({ "jobs": jobs, "total": total })))
 }
@@ -728,11 +735,12 @@ async fn import_links(
     Json(b): Json<ImportBody>,
 ) -> ApiResult<Json<crate::store::ImportReport>> {
     let n = now();
-    Ok(Json(
-        st.store
-            .run(move |s| s.import_typed(&b.text, b.kind, n))
-            .await?,
-    ))
+    let report = st
+        .store
+        .run(move |s| s.import_typed(&b.text, b.kind, n))
+        .await?;
+    st.tmdb_wake.notify_one();
+    Ok(Json(report))
 }
 
 async fn cancel_job(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<StatusCode> {
@@ -748,6 +756,7 @@ async fn set_job_meta(
 ) -> ApiResult<StatusCode> {
     let n = now();
     st.store.run(move |s| s.set_job_meta(&id, m, n)).await?;
+    st.tmdb_wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -757,6 +766,7 @@ async fn set_catalog_meta(
     Json(m): Json<crate::media::MediaMeta>,
 ) -> ApiResult<StatusCode> {
     st.store.run(move |s| s.set_catalog_meta(id, m)).await?;
+    st.tmdb_wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -801,7 +811,34 @@ async fn resume_queue(State(st): State<Shared>) -> ApiResult<StatusCode> {
 
 async fn list_workers(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
     let (n, off) = (now(), st.cfg.offline_after_secs);
-    let w = st.store.run(move |s| s.list_workers(n, off)).await?;
+    let w = st
+        .store
+        .run(move |s| {
+            let workers = s.list_workers(n, off)?;
+            let mut activity = s.worker_activity(n)?;
+            let views = s.tmdb_views(
+                activity
+                    .values()
+                    .filter_map(|a| media_key(a.kind, a.tmdb_id, a.season, a.episode)),
+            )?;
+            Ok(workers
+                .into_iter()
+                .map(|w| {
+                    let current = activity.remove(&w.id).map(|a| {
+                        let tmdb = media_key(a.kind, a.tmdb_id, a.season, a.episode)
+                            .and_then(|k| views.get(&k).cloned());
+                        WithTmdb {
+                            row: a,
+                            tmdb,
+                            display_title: None,
+                            rounds: None,
+                        }
+                    });
+                    WorkerView { worker: w, current }
+                })
+                .collect::<Vec<_>>())
+        })
+        .await?;
     Ok(Json(serde_json::json!({ "workers": w })))
 }
 
@@ -851,12 +888,13 @@ async fn catalog(
     let c = st
         .store
         .run(move |s| {
-            s.catalog_in(
+            let rows = s.catalog_in(
                 q.search.as_deref(),
                 q.confidence.as_deref(),
                 q.kind,
                 q.limit.unwrap_or(100),
-            )
+            )?;
+            with_tmdb_catalog(s, rows)
         })
         .await?;
     Ok(Json(serde_json::json!({ "files": c })))
@@ -962,6 +1000,40 @@ async fn retry_external_nzb(
 async fn stats(State(st): State<Shared>) -> ApiResult<Json<crate::store::Stats>> {
     let (n, off) = (now(), st.cfg.offline_after_secs);
     Ok(Json(st.store.run(move |s| s.stats(n, off)).await?))
+}
+
+/// Home page of the panel: today's figures and recent activity with covers.
+async fn home(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let (n, off) = (now(), st.cfg.offline_after_secs);
+    Ok(Json(
+        st.store
+            .run(move |s| {
+                let stats = s.stats(n, off)?;
+                let day_start = n - n.rem_euclid(86_400);
+                let recent = with_tmdb_catalog(s, s.catalog(None, None, 12)?)?;
+                let active = with_tmdb_jobs(
+                    s,
+                    s.jobs_page(
+                        &crate::store::JobFilter {
+                            state: Some("running".into()),
+                            ..Default::default()
+                        },
+                        12,
+                        0,
+                    )?
+                    .0,
+                )?;
+                let upload_bps: i64 = s.worker_activity(n)?.values().map(|a| a.upload_bps).sum();
+                Ok(serde_json::json!({
+                    "stats": stats,
+                    "published_today": s.published_since(day_start)?,
+                    "upload_bps": upload_bps,
+                    "recent": recent,
+                    "active": active,
+                }))
+            })
+            .await?,
+    ))
 }
 
 async fn export(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
@@ -1103,14 +1175,27 @@ struct SettingsView {
     latest_worker_version: Option<String>,
     /// Whether collaborators see each other on the app's Home (D31).
     community_visible: bool,
+    /// Whether a TMDB key is stored (the key itself is never returned).
+    tmdb_key_set: bool,
+    /// Titles with cached TMDB data and ids still to look up.
+    tmdb_cached: i64,
+    tmdb_pending: i64,
+    /// Last problem talking to TMDB (`invalid_key`, `network`), if any.
+    tmdb_error: Option<String>,
 }
 
 async fn get_settings(State(st): State<Shared>) -> ApiResult<Json<SettingsView>> {
     use crate::telegram::{KEY_CHAT, KEY_TOKEN};
+    let n = now();
     Ok(Json(
         st.store
-            .run(|s| {
+            .run(move |s| {
+                let (tmdb_cached, tmdb_pending) = s.tmdb_counts(n)?;
                 Ok(SettingsView {
+                    tmdb_key_set: s.setting(crate::tmdb::KEY_API_KEY)?.is_some(),
+                    tmdb_cached,
+                    tmdb_pending,
+                    tmdb_error: s.setting(crate::tmdb::KEY_LAST_ERROR)?,
                     telegram_chat_id: s.setting(KEY_CHAT)?,
                     telegram_token_set: s.setting(KEY_TOKEN)?.is_some(),
                     latest_worker_version: s.setting(KEY_LATEST_VERSION)?,
@@ -1130,6 +1215,8 @@ struct SettingsBody {
     latest_worker_version: Option<String>,
     /// Absent = keep.
     community_visible: Option<bool>,
+    /// Absent = keep; empty = remove.
+    tmdb_api_key: Option<String>,
 }
 
 async fn save_settings(
@@ -1138,11 +1225,19 @@ async fn save_settings(
 ) -> ApiResult<StatusCode> {
     use crate::telegram::{KEY_CHAT, KEY_TOKEN, valid_bot_token, valid_chat_id};
     let norm = |v: Option<String>| v.map(|v| v.trim().to_string());
-    let (token, chat, ver) = (
+    let (token, chat, ver, tmdb_key) = (
         norm(b.telegram_bot_token),
         norm(b.telegram_chat_id),
         norm(b.latest_worker_version),
+        norm(b.tmdb_api_key),
     );
+    if let Some(k) = &tmdb_key
+        && !k.is_empty()
+        && !crate::tmdb::valid_api_key(k)
+    {
+        return Err(bad("invalid TMDB API key"));
+    }
+    let tmdb_changed = tmdb_key.is_some();
     if let Some(t) = &token
         && !t.is_empty()
         && !valid_bot_token(t)
@@ -1168,10 +1263,14 @@ async fn save_settings(
                 (KEY_TOKEN, token),
                 (KEY_CHAT, chat),
                 (KEY_LATEST_VERSION, ver),
+                (crate::tmdb::KEY_API_KEY, tmdb_key),
             ] {
                 if let Some(v) = v {
                     s.set_setting(k, (!v.is_empty()).then_some(v.as_str()))?;
                 }
+            }
+            if tmdb_changed {
+                s.set_setting(crate::tmdb::KEY_LAST_ERROR, None)?;
             }
             if let Some(visible) = community {
                 s.set_setting(
@@ -1186,6 +1285,28 @@ async fn save_settings(
     if community.is_some() {
         *st.community.lock().await = None;
     }
+    if tmdb_changed {
+        st.tmdb_wake.notify_one();
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Checks the stored TMDB key with one request.
+async fn tmdb_test(State(st): State<Shared>) -> ApiResult<StatusCode> {
+    let client = st
+        .tmdb
+        .clone()
+        .ok_or_else(|| bad("TMDB client unavailable"))?;
+    let key = st
+        .store
+        .run(crate::tmdb::api_key)
+        .await?
+        .ok_or_else(|| bad("configure the TMDB API key first"))?;
+    client
+        .check_key(&key)
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, "tmdb", e.to_string()))?;
+    st.tmdb_wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1271,6 +1392,8 @@ pub fn router(state: Shared) -> Router {
         .route("/export", get(export))
         .route("/settings", get(get_settings).post(save_settings))
         .route("/telegram/test", post(telegram_test))
+        .route("/tmdb/test", post(tmdb_test))
+        .route("/home", get(home))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             admin_guard,
@@ -1303,6 +1426,16 @@ pub fn state_with_indexers(
     cfg: AppConfig,
     indexers: Vec<reborn_indexers::NewznabClient>,
 ) -> Shared {
+    state_with_tmdb(store, cfg, indexers, Default::default())
+}
+
+/// Like [`state_with_indexers`], with a given TMDB endpoint (tests).
+pub fn state_with_tmdb(
+    store: Store,
+    cfg: AppConfig,
+    indexers: Vec<reborn_indexers::NewznabClient>,
+    tmdb: crate::tmdb::TmdbEndpoint,
+) -> Shared {
     let cfg_telegram = cfg.telegram.clone();
     Arc::new(AppState {
         store,
@@ -1318,5 +1451,93 @@ pub fn state_with_indexers(
             .ok()
             .map(Arc::new),
         community: tokio::sync::Mutex::new(None),
+        tmdb: crate::tmdb::TmdbClient::new(tmdb)
+            .map_err(|e| tracing::error!(error = %e, "TMDB client unavailable"))
+            .ok()
+            .map(Arc::new),
+        tmdb_wake: Arc::new(tokio::sync::Notify::new()),
     })
+}
+
+/// Starts filling the TMDB cache in the background (idle without a key).
+pub fn spawn_tmdb_filler(state: &Shared) -> Option<tokio::task::JoinHandle<()>> {
+    let client = state.tmdb.clone()?;
+    Some(crate::tmdb::spawn_filler(
+        state.store.clone(),
+        client,
+        Arc::clone(&state.tmdb_wake),
+    ))
+}
+
+/// A worker and what it is uploading right now.
+#[derive(serde::Serialize)]
+struct WorkerView {
+    #[serde(flatten)]
+    worker: crate::store::WorkerRow,
+    current: Option<WithTmdb<crate::store::WorkerActivity>>,
+}
+
+/// A row plus its TMDB data (and, for jobs, the title the worker reported).
+#[derive(serde::Serialize)]
+struct WithTmdb<T: serde::Serialize> {
+    #[serde(flatten)]
+    row: T,
+    tmdb: Option<crate::tmdb::TmdbView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_title: Option<String>,
+    /// Jobs: extra retry rounds used (see `store::MAX_ROUNDS`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rounds: Option<i64>,
+}
+
+fn media_key(
+    kind: Option<crate::media::Kind>,
+    tmdb_id: Option<i64>,
+    season: Option<i64>,
+    episode: Option<i64>,
+) -> Option<crate::store::MediaKey> {
+    Some((kind?, tmdb_id?, season, episode))
+}
+
+fn with_tmdb_catalog(
+    s: &Store,
+    rows: Vec<crate::store::CatalogRow>,
+) -> Result<Vec<WithTmdb<crate::store::CatalogRow>>, StoreError> {
+    let views = s.tmdb_views(
+        rows.iter()
+            .filter_map(|r| media_key(r.kind, r.tmdb_id, r.season, r.episode)),
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|r| WithTmdb {
+            tmdb: media_key(r.kind, r.tmdb_id, r.season, r.episode)
+                .and_then(|k| views.get(&k).cloned()),
+            row: r,
+            display_title: None,
+            rounds: None,
+        })
+        .collect())
+}
+
+fn with_tmdb_jobs(
+    s: &Store,
+    rows: Vec<crate::store::JobRow>,
+) -> Result<Vec<WithTmdb<crate::store::JobRow>>, StoreError> {
+    let views = s.tmdb_views(
+        rows.iter()
+            .filter_map(|r| media_key(r.kind, r.tmdb_id, r.season, r.episode)),
+    )?;
+    let ids = rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    let mut titles = s.job_titles(&ids)?;
+    let rounds = s.job_rounds(&ids)?;
+    Ok(rows
+        .into_iter()
+        .map(|r| WithTmdb {
+            tmdb: media_key(r.kind, r.tmdb_id, r.season, r.episode)
+                .and_then(|k| views.get(&k).cloned()),
+            display_title: titles.remove(&r.id),
+            rounds: rounds.get(&r.id).copied(),
+            row: r,
+        })
+        .collect())
 }

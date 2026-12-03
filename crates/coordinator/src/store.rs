@@ -186,10 +186,47 @@ ALTER TABLE jobs ADD COLUMN title TEXT;
 CREATE INDEX jobs_completed_at ON jobs(state, completed_at);
 CREATE INDEX catalog_job ON catalog_files(job_id);
 "#,
+    // TMDB cache (see `crate::tmdb`): one row per film/series and per episode.
+    r#"
+CREATE TABLE tmdb_meta (
+    kind TEXT NOT NULL CHECK (kind IN ('movie','series')),
+    tmdb_id INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok','not_found','error')),
+    title TEXT,
+    year INTEGER,
+    overview TEXT,
+    poster_path TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    fetched_at INTEGER NOT NULL,
+    retry_at INTEGER,
+    PRIMARY KEY (kind, tmdb_id)
+);
+CREATE TABLE tmdb_episode (
+    tmdb_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    episode INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok','not_found','error')),
+    name TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    fetched_at INTEGER NOT NULL,
+    retry_at INTEGER,
+    PRIMARY KEY (tmdb_id, season, episode)
+);
+CREATE INDEX catalog_published ON catalog_files(published_at);
+"#,
+    // Failed links get more rounds once the rest of the queue is done
+    // (see `Store::start_retry_round`).
+    r#"
+ALTER TABLE jobs ADD COLUMN rounds INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 mod external_nzb;
+mod rounds;
+mod tmdb;
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
+pub use rounds::MAX_ROUNDS;
+pub use tmdb::{MediaKey, WorkerActivity};
 
 /// Setting that hides the community view from workers (absent = shown).
 pub const KEY_COMMUNITY_HIDDEN: &str = "community_hidden";
@@ -1612,11 +1649,15 @@ impl Store {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                     })
                     .optional()?;
-                // higher priority, then older
+                // A link that failed waits until every pending one was tried:
+                // pending first, then retrying (each by priority and age).
                 if let Some(r) = row
                     && best.as_ref().is_none_or(|b| (-r.0, r.1) < (-b.0, b.1))
                 {
                     best = Some(r);
+                }
+                if best.is_some() {
+                    break;
                 }
             }
             if let Some((_, _, id, link, attempts)) = best {

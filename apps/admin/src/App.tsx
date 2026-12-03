@@ -1,7 +1,7 @@
-import { Button, Card, Input, Label } from "@reborn/ui";
-import { Boxes, LayoutDashboard, ListTodo, LogOut, Search, Server, Settings as SettingsIcon } from "lucide-react";
+import { Clapperboard, Home as HomeIcon, Languages, ListTodo, LogOut, Search, Settings as SettingsIcon, Users } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Button, Card, Input, Label, Notice, cn } from "./components/ui";
 import { api } from "./lib/api";
 import { toggleLanguage } from "./lib/i18n";
 import Catalog from "./pages/Catalog";
@@ -11,7 +11,25 @@ import SearchPage from "./pages/Search";
 import SettingsPage from "./pages/Settings";
 import Workers from "./pages/Workers";
 
-type Tab = "dashboard" | "jobs" | "workers" | "catalog" | "search" | "settings";
+export type Tab = "dashboard" | "jobs" | "workers" | "catalog" | "search" | "settings";
+const TABS: Tab[] = ["dashboard", "jobs", "workers", "catalog", "search", "settings"];
+const ICONS: Record<Tab, typeof HomeIcon> = {
+  dashboard: HomeIcon,
+  jobs: ListTodo,
+  workers: Users,
+  catalog: Clapperboard,
+  search: Search,
+  settings: SettingsIcon,
+};
+
+function Brand() {
+  return (
+    <div className="flex items-center gap-2">
+      <div className="flex size-8 items-center justify-center rounded-lg bg-accent text-sm font-bold text-accent-fg">r</div>
+      <span className="font-semibold tracking-tight">reborn</span>
+    </div>
+  );
+}
 
 function Login({ onDone }: { onDone: () => void }) {
   const { t } = useTranslation();
@@ -20,8 +38,9 @@ function Login({ onDone }: { onDone: () => void }) {
   const [busy, setBusy] = useState(false);
   return (
     <div className="flex min-h-screen items-center justify-center p-4">
-      <Card className="w-full max-w-sm">
-        <h1 className="mb-4 text-lg font-semibold">reborn · {t("login.heading")}</h1>
+      <Card className="w-full max-w-sm p-6">
+        <Brand />
+        <h1 className="mt-4 mb-4 text-lg font-semibold">{t("login.heading")}</h1>
         <form
           onSubmit={async (e) => {
             e.preventDefault();
@@ -40,12 +59,16 @@ function Login({ onDone }: { onDone: () => void }) {
         >
           <Label htmlFor="pw">{t("login.password")}</Label>
           <Input id="pw" type="password" autoComplete="current-password" value={pw} onChange={(e) => setPw(e.target.value)} autoFocus />
-          {err && <p className="mt-2 text-sm text-red-600">{t("login.failed")}</p>}
-          <Button className="mt-4 w-full" disabled={busy || !pw}>
+          {err && (
+            <div className="mt-3">
+              <Notice tone="bad">{t("login.failed")}</Notice>
+            </div>
+          )}
+          <Button type="submit" className="mt-4 w-full" disabled={busy || !pw}>
             {t("login.submit")}
           </Button>
         </form>
-        <button className="mt-4 text-xs text-slate-500 underline" onClick={toggleLanguage}>
+        <button className="mt-4 text-xs text-muted underline" onClick={toggleLanguage}>
           {t("common.lang")}
         </button>
       </Card>
@@ -53,58 +76,108 @@ function Login({ onDone }: { onDone: () => void }) {
   );
 }
 
+function tabFromHash(): Tab {
+  const h = window.location.hash.replace(/^#\/?/, "") as Tab;
+  return TABS.includes(h) ? h : "dashboard";
+}
+
 export default function App() {
   const { t } = useTranslation();
   const [authed, setAuthed] = useState<boolean | null>(null);
-  const [tab, setTab] = useState<Tab>("dashboard");
+  const [tab, setTabState] = useState<Tab>(tabFromHash);
+  const setTab = (v: Tab) => {
+    window.location.hash = `/${v}`;
+    setTabState(v);
+    window.scrollTo({ top: 0 });
+  };
   useEffect(() => {
     api.restore().then(setAuthed);
+    const onHash = () => setTabState(tabFromHash());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
   }, []);
   if (authed === null) return null;
   if (!authed) return <Login onDone={() => setAuthed(true)} />;
-  const tabs: { id: Tab; icon: typeof Server }[] = [
-    { id: "dashboard", icon: LayoutDashboard },
-    { id: "jobs", icon: ListTodo },
-    { id: "workers", icon: Server },
-    { id: "catalog", icon: Boxes },
-    { id: "search", icon: Search },
-    { id: "settings", icon: SettingsIcon },
-  ];
+  const logout = async () => {
+    await api.logout();
+    setAuthed(false);
+  };
   return (
-    <div className="mx-auto max-w-6xl p-3 sm:p-6">
-      <header className="mb-4 flex flex-wrap items-center gap-2">
-        <h1 className="mr-auto text-lg font-semibold">reborn · {t("title")}</h1>
-        <Button variant="ghost" size="sm" onClick={toggleLanguage}>
-          {t("common.lang")}
-        </Button>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={async () => {
-            await api.logout();
-            setAuthed(false);
-          }}
-        >
-          <LogOut size={16} /> {t("nav.logout")}
-        </Button>
-      </header>
-      <nav className="mb-4 flex gap-1 overflow-x-auto rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
-        {tabs.map(({ id, icon: Icon }) => (
-          <button
-            key={id}
-            onClick={() => setTab(id)}
-            className={`flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-sm ${tab === id ? "bg-white shadow dark:bg-slate-800" : "text-slate-600 dark:text-slate-400"}`}
-          >
-            <Icon size={16} /> {t(`nav.${id}`)}
+    <div className="min-h-screen lg:flex">
+      {/* Sidebar (desktop) */}
+      <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r border-line bg-surface px-3 py-4 lg:flex">
+        <div className="px-2">
+          <Brand />
+          <p className="mt-1 text-xs text-muted">{t("title")}</p>
+        </div>
+        <nav className="mt-6 flex flex-col gap-0.5">
+          {TABS.map((id) => {
+            const Icon = ICONS[id];
+            return (
+              <button
+                key={id}
+                onClick={() => setTab(id)}
+                aria-current={tab === id ? "page" : undefined}
+                className={cn(
+                  "flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition",
+                  tab === id ? "bg-accent-soft text-accent" : "text-muted hover:bg-surface-2 hover:text-fg",
+                )}
+              >
+                <Icon size={18} /> {t(`nav.${id}`)}
+              </button>
+            );
+          })}
+        </nav>
+        <div className="mt-auto flex flex-col gap-0.5">
+          <button onClick={toggleLanguage} className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm text-muted hover:bg-surface-2 hover:text-fg">
+            <Languages size={18} /> {t("common.lang")}
           </button>
-        ))}
-      </nav>
-      {tab === "dashboard" && <Dashboard />}
-      {tab === "jobs" && <Jobs />}
-      {tab === "workers" && <Workers />}
-      {tab === "catalog" && <Catalog />}
-      {tab === "search" && <SearchPage />}
-      {tab === "settings" && <SettingsPage />}
+          <button onClick={logout} className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm text-muted hover:bg-surface-2 hover:text-fg">
+            <LogOut size={18} /> {t("nav.logout")}
+          </button>
+        </div>
+      </aside>
+      {/* Top bar (mobile) */}
+      <header className="sticky top-0 z-30 border-b border-line bg-surface/90 backdrop-blur lg:hidden">
+        <div className="flex items-center gap-2 px-4 py-2.5">
+          <Brand />
+          <span className="mr-auto" />
+          <Button variant="ghost" size="icon" onClick={toggleLanguage} aria-label={t("common.lang")}>
+            <Languages size={18} />
+          </Button>
+          <Button variant="ghost" size="icon" onClick={logout} aria-label={t("nav.logout")}>
+            <LogOut size={18} />
+          </Button>
+        </div>
+        <nav className="flex gap-1 overflow-x-auto px-3 pb-2">
+          {TABS.map((id) => {
+            const Icon = ICONS[id];
+            return (
+              <button
+                key={id}
+                onClick={() => setTab(id)}
+                className={cn(
+                  "flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium",
+                  tab === id ? "bg-accent-soft text-accent" : "text-muted",
+                )}
+              >
+                <Icon size={16} /> {t(`nav.${id}`)}
+              </button>
+            );
+          })}
+        </nav>
+      </header>
+      <main className="min-w-0 flex-1 px-4 py-5 sm:px-6 lg:px-8 lg:py-8">
+        <div className="mx-auto max-w-7xl">
+          <h1 className="mb-5 text-2xl font-semibold tracking-tight">{t(`nav.${tab}`)}</h1>
+          {tab === "dashboard" && <Dashboard go={setTab} />}
+          {tab === "jobs" && <Jobs />}
+          {tab === "workers" && <Workers />}
+          {tab === "catalog" && <Catalog />}
+          {tab === "search" && <SearchPage />}
+          {tab === "settings" && <SettingsPage />}
+        </div>
+      </main>
     </div>
   );
 }

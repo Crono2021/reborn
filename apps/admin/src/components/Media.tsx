@@ -1,68 +1,45 @@
-import { Badge, Button, Input, cn } from "@reborn/ui";
+import { Pencil } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Kind, MediaMeta, RowMeta } from "../lib/api";
+import { episodeCode } from "../lib/format";
+import { Button, Chip, Input, Segmented, Select, cn } from "./ui";
 
 /** "" = all. */
 export type KindTab = Kind | "";
 
-/** Películas · Series · Todos. */
+/** Películas · Series · Todo. */
 export function KindTabs({ value, onChange }: { value: KindTab; onChange: (v: KindTab) => void }) {
   const { t } = useTranslation();
-  const tabs: [KindTab, string][] = [
-    ["movie", t("media.movies")],
-    ["series", t("media.series")],
-    ["", t("media.all")],
-  ];
   return (
-    <div role="tablist" className="flex gap-1 border-b border-slate-200 px-4 dark:border-slate-800">
-      {tabs.map(([v, label]) => (
-        <button
-          key={v || "all"}
-          type="button"
-          role="tab"
-          aria-selected={value === v}
-          onClick={() => onChange(v)}
-          className={cn(
-            "-mb-px border-b-2 px-3 py-2 text-sm font-medium",
-            value === v
-              ? "border-sky-600 text-sky-700 dark:text-sky-400"
-              : "border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200",
-          )}
-        >
-          {label}
-        </button>
-      ))}
-    </div>
+    <Segmented
+      label={t("media.kind")}
+      value={value}
+      onChange={onChange}
+      options={[
+        ["movie", t("media.movies")],
+        ["series", t("media.series")],
+        ["", t("media.all")],
+      ]}
+    />
   );
 }
 
-const pad = (n: number) => String(n).padStart(2, "0");
-
-/** Kind, TMDB (linked), S01E03, quality and audio. */
-export function MetaBadges({ m }: { m: RowMeta }) {
+/** Episode, quality and audio as chips. */
+export function MetaChips({ m, className }: { m: RowMeta; className?: string }) {
   const { t } = useTranslation();
-  if (!m.kind) return <Badge tone="warn">{t("media.missing")}</Badge>;
+  if (!m.kind) return <Chip tone="warn">{t("media.missing")}</Chip>;
+  const ep = episodeCode(m);
   return (
-    <>
-      {m.tmdb_id && (
-        <a
-          href={`https://www.themoviedb.org/${m.kind === "series" ? "tv" : "movie"}/${m.tmdb_id}`}
-          target="_blank"
-          rel="noreferrer noopener"
-          className="text-xs text-sky-700 underline dark:text-sky-400"
-        >
-          TMDB {m.tmdb_id}
-        </a>
+    <span className={cn("inline-flex flex-wrap items-center gap-1", className)}>
+      {ep && <Chip tone="accent">{ep}</Chip>}
+      {m.quality && <Chip>{m.quality}</Chip>}
+      {m.audio && (
+        <Chip title={m.audio} className="max-w-48">
+          {m.audio}
+        </Chip>
       )}
-      {m.kind === "series" && m.season != null && m.episode != null && (
-        <Badge tone="info">
-          T{pad(m.season)}E{pad(m.episode)}
-        </Badge>
-      )}
-      {m.quality && <Badge>{m.quality}</Badge>}
-      {m.audio && <Badge>{m.audio}</Badge>}
-    </>
+    </span>
   );
 }
 
@@ -95,24 +72,11 @@ function fromDraft(d: Draft): MediaMeta | null {
   };
 }
 
-/** Badges plus an inline editor where every field is required. */
-export function MetaCell({ m, fallbackKind, save }: { m: RowMeta; fallbackKind: Kind; save: (m: MediaMeta) => Promise<unknown> }) {
+/** Editor where every field is required; shown after "Editar datos". */
+export function MetaEditor({ m, fallbackKind, save, onDone }: { m: RowMeta; fallbackKind: Kind; save: (m: MediaMeta) => Promise<unknown>; onDone: () => void }) {
   const { t } = useTranslation();
-  const [edit, setEdit] = useState<Draft | null>(null);
+  const [edit, setEdit] = useState<Draft>(() => toDraft(m, fallbackKind));
   const [error, setError] = useState<string | null>(null);
-  if (!edit)
-    return (
-      <div className="mt-1 flex flex-wrap items-center gap-1">
-        <MetaBadges m={m} />
-        <button
-          type="button"
-          className="text-xs text-slate-500 underline hover:text-slate-800 dark:hover:text-slate-200"
-          onClick={() => setEdit(toDraft(m, fallbackKind))}
-        >
-          {t("media.edit")}
-        </button>
-      </div>
-    );
   const valid = fromDraft(edit);
   const field = (k: Exclude<keyof Draft, "kind">, cls: string, numeric = false) => (
     <Input
@@ -126,16 +90,11 @@ export function MetaCell({ m, fallbackKind, save }: { m: RowMeta; fallbackKind: 
     />
   );
   return (
-    <div className="mt-1 flex flex-wrap items-center gap-1">
-      <select
-        className="h-8 rounded-md border border-slate-300 bg-transparent px-2 text-sm dark:border-slate-700"
-        aria-label={t("media.kind")}
-        value={edit.kind}
-        onChange={(e) => setEdit({ ...edit, kind: e.target.value as Kind })}
-      >
+    <div className="mt-2 flex flex-wrap items-center gap-1.5 rounded-lg bg-surface-2 p-2">
+      <Select className="h-8" aria-label={t("media.kind")} value={edit.kind} onChange={(e) => setEdit({ ...edit, kind: e.target.value as Kind })}>
         <option value="movie">{t("media.movie")}</option>
         <option value="series">{t("media.serie")}</option>
-      </select>
+      </Select>
       {field("tmdb_id", "w-24", true)}
       {edit.kind === "series" && field("season", "w-20", true)}
       {edit.kind === "series" && field("episode", "w-20", true)}
@@ -149,7 +108,7 @@ export function MetaCell({ m, fallbackKind, save }: { m: RowMeta; fallbackKind: 
           try {
             setError(null);
             await save(valid);
-            setEdit(null);
+            onDone();
           } catch (e) {
             setError(String((e as Error).message));
           }
@@ -157,10 +116,29 @@ export function MetaCell({ m, fallbackKind, save }: { m: RowMeta; fallbackKind: 
       >
         {t("media.save")}
       </Button>
-      <Button size="sm" variant="ghost" onClick={() => setEdit(null)}>
+      <Button size="sm" variant="ghost" onClick={onDone}>
         {t("media.cancel")}
       </Button>
-      {error && <span className="text-xs text-red-600">{error}</span>}
+      {error && <span className="text-xs text-bad">{error}</span>}
+    </div>
+  );
+}
+
+/** Chips plus an "edit" toggle that opens [`MetaEditor`]. */
+export function MetaCell({ m, fallbackKind, save }: { m: RowMeta; fallbackKind: Kind; save: (m: MediaMeta) => Promise<unknown> }) {
+  const { t } = useTranslation();
+  const [editing, setEditing] = useState(false);
+  return (
+    <div>
+      <div className="flex flex-wrap items-center gap-1">
+        <MetaChips m={m} />
+        {!editing && (
+          <button type="button" className="inline-flex items-center gap-1 rounded px-1 text-xs text-muted hover:text-fg" onClick={() => setEditing(true)}>
+            <Pencil size={12} /> {t("media.edit")}
+          </button>
+        )}
+      </div>
+      {editing && <MetaEditor m={m} fallbackKind={fallbackKind} save={save} onDone={() => setEditing(false)} />}
     </div>
   );
 }

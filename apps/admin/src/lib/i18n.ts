@@ -4,8 +4,23 @@ import { initReactI18next } from "react-i18next";
 const es = {
   title: "Coordinador",
   login: { heading: "Acceso de administración", password: "Contraseña", submit: "Entrar", failed: "Contraseña incorrecta o demasiados intentos." },
-  nav: { dashboard: "Resumen", jobs: "Trabajos", workers: "Workers", catalog: "Catálogo", search: "Buscar", settings: "Ajustes", logout: "Salir" },
-  settings: { telegram: "Respaldo de NZB en Telegram", telegramHelp: "Cada NZB generado se envía también a este grupo, con nombre, tamaño y SHA-256 de cada archivo. Crea un bot con @BotFather, añádelo al grupo y pega aquí su token y el id del grupo.", token: "Token del bot", tokenSet: "Guardado (escribe uno nuevo para cambiarlo)", chat: "Id del grupo o canal (p. ej. -1001234567890 o @canal)", remove: "Quitar Telegram", test: "Enviar prueba", tested: "Mensaje de prueba enviado", version: "Versión recomendada del worker", versionHelp: "Los colaboradores con una versión anterior verán un aviso. Vacío = la más nueva que se haya conectado.", save: "Guardar", saved: "Guardado",
+  nav: { dashboard: "Inicio", jobs: "Trabajos", workers: "Colaboradores", catalog: "Catálogo", search: "Buscar", settings: "Ajustes", logout: "Salir" },
+  status: {
+    pending: "En cola", resolving: "Preparando", searching: "Buscando", awaiting_verification: "Por revisar", assigned: "Empezando",
+    running: "Subiendo", paused: "En pausa", retrying: "Falló · se reintentará al final", reused: "Ya estaba publicado", completed: "Publicado",
+    failed: "Falló", cancelled: "Cancelado",
+  },
+  home: {
+    queued: "En cola", uploading: "Subiendo ahora", today: "Publicados hoy", people: "Colaboradores conectados",
+    queuedHint: "{{failed}} fallidos", uploadingHint: "{{speed}} en total", todayHint: "{{total}} en el catálogo", peopleHint: "de {{total}} registrados",
+    nowTitle: "Subiendo ahora", nowEmpty: "Nadie está subiendo nada en este momento.", recentTitle: "Publicado recientemente", recentEmpty: "Aún no se ha publicado nada.",
+    queue: "Cola", queueHint: "Pausar detiene las asignaciones nuevas; lo que ya se está subiendo termina.", seeAll: "Ver todo",
+    totals: "Totales", uploaded: "Publicado", downloaded: "Descargado", reused: "Reutilizado", review: "Por revisar",
+  },
+  settings: { groupNotify: "Avisos y copias", groupData: "Metadatos", groupAccess: "Acceso y colaboradores", groupApp: "App de escritorio",
+    tmdb: "TMDB (portadas y títulos)", tmdbHelp: "Con una clave de la API de TMDB el panel muestra portada, título, año y sinopsis de cada película o serie. Sin clave todo sigue funcionando solo con el id. Se pide cada id una vez y se guarda.", tmdbKey: "Clave de API (v3) o token de lectura (v4)", tmdbKeySet: "Guardada (escribe otra para cambiarla)", tmdbTest: "Comprobar clave", tmdbTested: "La clave funciona", tmdbRemove: "Quitar clave", tmdbStatus: "{{cached}} títulos guardados · {{pending}} pendientes", tmdbErr_invalid_key: "TMDB rechazó la clave: revisa que esté bien copiada.", tmdbErr_network: "No se pudo contactar con TMDB; se reintentará solo.", tmdbOff: "Sin clave: se muestran solo los ids.",
+    enroll: "Tokens de incorporación", enrollHelp: "Genera un token de un solo uso para que un colaborador conecte su app.",
+    telegram: "Respaldo de NZB en Telegram", telegramHelp: "Cada NZB generado se envía también a este grupo, con nombre, tamaño y SHA-256 de cada archivo. Crea un bot con @BotFather, añádelo al grupo y pega aquí su token y el id del grupo.", token: "Token del bot", tokenSet: "Guardado (escribe uno nuevo para cambiarlo)", chat: "Id del grupo o canal (p. ej. -1001234567890 o @canal)", remove: "Quitar Telegram", test: "Enviar prueba", tested: "Mensaje de prueba enviado", version: "Versión recomendada del worker", versionHelp: "Los colaboradores con una versión anterior verán un aviso. Vacío = la más nueva que se haya conectado.", save: "Guardar", saved: "Guardado",
     community: "Comunidad en la app", communityOn: "Mostrar la actividad de la red a los colaboradores",
     communityHelp: "En el Inicio de la app, cada colaborador ve a los demás por su apodo (o «Anónimo»), lo que se está subiendo, la velocidad de todos, el ranking y el progreso del catálogo. Nunca se muestran nombres de equipo, enlaces ni cuentas." },
   dash: {
@@ -18,6 +33,7 @@ const es = {
   jobs: {
     import: "Importar enlaces", importHelp: "Una línea por enlace con todas las columnas, en este orden (la cabecera es opcional). Los espacios no necesitan comillas; pon entre comillas solo lo que lleve comas (p. ej. \"eng, esp\"). Las líneas incompletas no se suben.", rejectedLine: "Línea {{line}}: {{problem}}", problem: { columns: "faltan o sobran columnas (¿comas sin comillas?)", tmdb: "id de TMDB no válido", season: "temporada no válida", episode: "episodio no válido", link: "enlace no válido", priority: "prioridad no válida (−1000 a 1000)", quality: "falta la calidad", audio: "falta el audio", looks_like_movie: "tiene las columnas de una película: elige «Películas»", looks_like_series: "tiene las columnas de una serie: elige «Series»" },
     priority: "Prioridad", add: "Añadir", file: "Archivo TXT/CSV (cualquier tamaño)", removeFile: "Quitar", importing: "Importando… parte {{done}} de {{total}}", result: "{{added}} añadidos · {{duplicates}} duplicados · {{invalid}} no válidos · {{existing}} repetidos (irán después de lo nuevo)", repeated: "Repetido", repeatedHint: "Este contenido ya está subido o subiéndose: se subirá después de todo lo nuevo", bulk: { selected: "{{count}} seleccionados", selectAll: "Seleccionar los {{count}} que coinciden con el filtro", selectPage: "Seleccionar la página", clear: "Quitar selección", deleteConfirm: "¿Eliminar {{count}} trabajos? Los que estén en curso se saltan; lo publicado sigue en el catálogo.", priorityPrompt: "Nueva prioridad (−1000 a 1000):", result: "{{done}} hechos · {{skipped}} saltados (no aplicaba)" }, page: { range: "{{from}}–{{to}} de {{total}}", of: "Página {{page}} de {{pages}}", perPage: "{{n}} por página", size: "Tamaño de página" },
+    addLinks: "Añadir enlaces", searchPlaceholder: "Buscar por enlace", round: "Ronda extra {{n}} de 3", roundHint: "Falló varias veces: se volvió a poner en cola cuando terminó todo lo demás.", title: "Contenido", openLink: "Abrir enlace", editMeta: "Editar datos", added: "Añadido {{when}}",
     filter: "Filtrar", all: "Todos", link: "Enlace", state: "Estado", attempts: "Intentos", progress: "Progreso",
     actions: "Acciones", cancel: "Cancelar", retry: "Reintentar", nzb: "NZB", empty: "No hay trabajos.",
     delete: "Eliminar", deleteConfirm: "¿Eliminar este trabajo de la lista? Lo ya publicado sigue en el catálogo (bórralo desde allí si hace falta) y el enlace se podrá volver a importar.",
@@ -25,11 +41,13 @@ const es = {
   workers: {
     enroll: "Incorporar un worker", label: "Nombre/etiqueta", hours: "Validez (horas)", create: "Generar token",
     tokenOnce: "Cópialo ahora: no se volverá a mostrar. Caduca en {{hours}} h y sólo sirve una vez.",
+    invite: "Invitar colaborador", uploadingNow: "Subiendo", idle: "Sin trabajo ahora", speed: "Velocidad", totals: "{{done}} publicados · {{failed}} fallidos · {{up}} subidos", device: "Equipo", anonymous: "Sin apodo", seen: "visto {{when}}",
     name: "Nombre", status: "Estado", lastSeen: "Última conexión", done: "Completados", revoke: "Revocar", revoked: "Revocado", empty: "Aún no hay workers.", nick: "Apodo: {{nick}}",
     confirmRevoke: "¿Revocar este worker? Perderá el acceso y su trabajo activo volverá a la cola.",
   },
   media: { movies: "Películas", series: "Series", all: "Todos", kind: "Tipo", movie: "Película", serie: "Serie", tmdb_id: "Id TMDB", season: "Temporada", episode: "Episodio", quality: "Calidad", audio: "Audio", missing: "Sin datos", edit: "Editar", save: "Guardar", cancel: "Cancelar" },
   catalog: {
+    searchTitle: "Buscar título, archivo o SHA-256", count: "{{count}} títulos", files_one: "{{count}} archivo", files_other: "{{count}} archivos", episodes_one: "{{count}} episodio", episodes_other: "{{count}} episodios", seasons_one: "{{count}} temporada", seasons_other: "{{count}} temporadas", season: "Temporada {{n}}", unidentified: "Sin identificar", noOverview: "Sin sinopsis.", onTmdb: "Ver en TMDB", filesTitle: "Archivos", tools: "Herramientas", anyConfidence: "Cualquier confianza", published: "Publicado {{when}}", editMeta: "Editar datos",
     search: "Buscar por nombre o SHA-256", confidence: "Confianza", name: "Nombre", size: "Tamaño", origin: "Procedencia",
     download: "Descargar NZB", confirm: "Confirmar", reject: "Descartar", importNzb: "Importar NZB", shaPrompt: "SHA-256 verificado del contenido:",
     empty: "El catálogo está vacío.",
@@ -59,8 +77,23 @@ const es = {
 const en: typeof es = {
   title: "Coordinator",
   login: { heading: "Administration", password: "Password", submit: "Sign in", failed: "Wrong password or too many attempts." },
-  nav: { dashboard: "Overview", jobs: "Jobs", workers: "Workers", catalog: "Catalog", search: "Search", settings: "Settings", logout: "Sign out" },
-  settings: { telegram: "NZB backup on Telegram", telegramHelp: "Every generated NZB is also sent to this group, with the name, size and SHA-256 of each file. Create a bot with @BotFather, add it to the group and paste its token and the group id here.", token: "Bot token", tokenSet: "Saved (type a new one to change it)", chat: "Group or channel id (e.g. -1001234567890 or @channel)", remove: "Remove Telegram", test: "Send test", tested: "Test message sent", version: "Recommended worker version", versionHelp: "Collaborators on an older version will see a notice. Empty = the newest one that has connected.", save: "Save", saved: "Saved",
+  nav: { dashboard: "Home", jobs: "Jobs", workers: "Collaborators", catalog: "Catalog", search: "Search", settings: "Settings", logout: "Sign out" },
+  status: {
+    pending: "Queued", resolving: "Preparing", searching: "Searching", awaiting_verification: "To review", assigned: "Starting",
+    running: "Uploading", paused: "Paused", retrying: "Failed · will retry at the end", reused: "Already published", completed: "Published",
+    failed: "Failed", cancelled: "Cancelled",
+  },
+  home: {
+    queued: "Queued", uploading: "Uploading now", today: "Published today", people: "Collaborators online",
+    queuedHint: "{{failed}} failed", uploadingHint: "{{speed}} in total", todayHint: "{{total}} in the catalog", peopleHint: "of {{total}} registered",
+    nowTitle: "Uploading now", nowEmpty: "Nobody is uploading right now.", recentTitle: "Recently published", recentEmpty: "Nothing has been published yet.",
+    queue: "Queue", queueHint: "Pausing stops new assignments; uploads in progress finish.", seeAll: "See all",
+    totals: "Totals", uploaded: "Published", downloaded: "Downloaded", reused: "Reused", review: "To review",
+  },
+  settings: { groupNotify: "Notifications and backups", groupData: "Metadata", groupAccess: "Access and collaborators", groupApp: "Desktop app",
+    tmdb: "TMDB (posters and titles)", tmdbHelp: "With a TMDB API key the panel shows the poster, title, year and synopsis of every film or series. Without a key everything keeps working with the id alone. Each id is requested once and cached.", tmdbKey: "API key (v3) or read access token (v4)", tmdbKeySet: "Saved (type another to change it)", tmdbTest: "Check key", tmdbTested: "The key works", tmdbRemove: "Remove key", tmdbStatus: "{{cached}} titles cached · {{pending}} pending", tmdbErr_invalid_key: "TMDB rejected the key: check it was copied correctly.", tmdbErr_network: "Could not reach TMDB; it will retry by itself.", tmdbOff: "No key: only ids are shown.",
+    enroll: "Enrollment tokens", enrollHelp: "Creates a single-use token for a collaborator to connect their app.",
+    telegram: "NZB backup on Telegram", telegramHelp: "Every generated NZB is also sent to this group, with the name, size and SHA-256 of each file. Create a bot with @BotFather, add it to the group and paste its token and the group id here.", token: "Bot token", tokenSet: "Saved (type a new one to change it)", chat: "Group or channel id (e.g. -1001234567890 or @channel)", remove: "Remove Telegram", test: "Send test", tested: "Test message sent", version: "Recommended worker version", versionHelp: "Collaborators on an older version will see a notice. Empty = the newest one that has connected.", save: "Save", saved: "Saved",
     community: "Community in the app", communityOn: "Show the network's activity to collaborators",
     communityHelp: "On the app's Home, each collaborator sees the others by their nick (or “Anonymous”), what is being uploaded, everyone's speed, the ranking and the catalog's progress. Computer names, links and accounts are never shown." },
   dash: {
@@ -73,6 +106,7 @@ const en: typeof es = {
   jobs: {
     import: "Import links", importHelp: "One line per link with every column, in this order (the header is optional). Spaces need no quotes; quote only what contains commas (e.g. \"eng, esp\"). Incomplete lines are not uploaded.", rejectedLine: "Line {{line}}: {{problem}}", problem: { columns: "missing or extra columns (unquoted commas?)", tmdb: "invalid TMDB id", season: "invalid season", episode: "invalid episode", link: "invalid link", priority: "invalid priority (−1000 to 1000)", quality: "quality missing", audio: "audio missing", looks_like_movie: "it has the columns of a film: choose “Films”", looks_like_series: "it has the columns of a series: choose “Series”" },
     priority: "Priority", add: "Add", file: "TXT/CSV file (any size)", removeFile: "Remove", importing: "Importing… part {{done}} of {{total}}", result: "{{added}} added · {{duplicates}} duplicates · {{invalid}} invalid · {{existing}} repeated (go after new content)", repeated: "Repeated", repeatedHint: "This content is already uploaded or uploading: it goes after all new content", bulk: { selected: "{{count}} selected", selectAll: "Select all {{count}} matching the filter", selectPage: "Select page", clear: "Clear selection", deleteConfirm: "Delete {{count}} jobs? Jobs in progress are skipped; published content stays in the catalog.", priorityPrompt: "New priority (−1000 to 1000):", result: "{{done}} done · {{skipped}} skipped (not applicable)" }, page: { range: "{{from}}–{{to}} of {{total}}", of: "Page {{page}} of {{pages}}", perPage: "{{n}} per page", size: "Page size" },
+    addLinks: "Add links", searchPlaceholder: "Search by link", round: "Extra round {{n}} of 3", roundHint: "It failed several times: it was queued again once everything else was done.", title: "Content", openLink: "Open link", editMeta: "Edit data", added: "Added {{when}}",
     filter: "Filter", all: "All", link: "Link", state: "State", attempts: "Attempts", progress: "Progress",
     actions: "Actions", cancel: "Cancel", retry: "Retry", nzb: "NZB", empty: "No jobs.",
     delete: "Delete", deleteConfirm: "Delete this job from the list? Anything already published stays in the catalog (delete it there if needed) and the link can be imported again.",
@@ -80,11 +114,13 @@ const en: typeof es = {
   workers: {
     enroll: "Enroll a worker", label: "Name/label", hours: "Valid for (hours)", create: "Create token",
     tokenOnce: "Copy it now: it will not be shown again. Expires in {{hours}} h and works once.",
+    invite: "Invite a collaborator", uploadingNow: "Uploading", idle: "No job right now", speed: "Speed", totals: "{{done}} published · {{failed}} failed · {{up}} uploaded", device: "Computer", anonymous: "No nick", seen: "seen {{when}}",
     name: "Name", status: "Status", lastSeen: "Last seen", done: "Completed", revoke: "Revoke", revoked: "Revoked", empty: "No workers yet.", nick: "Nick: {{nick}}",
     confirmRevoke: "Revoke this worker? It loses access and its active job goes back to the queue.",
   },
   media: { movies: "Films", series: "Series", all: "All", kind: "Type", movie: "Film", serie: "Series", tmdb_id: "TMDB id", season: "Season", episode: "Episode", quality: "Quality", audio: "Audio", missing: "No data", edit: "Edit", save: "Save", cancel: "Cancel" },
   catalog: {
+    searchTitle: "Search title, file or SHA-256", count: "{{count}} titles", files_one: "{{count}} file", files_other: "{{count}} files", episodes_one: "{{count}} episode", episodes_other: "{{count}} episodes", seasons_one: "{{count}} season", seasons_other: "{{count}} seasons", season: "Season {{n}}", unidentified: "Unidentified", noOverview: "No synopsis.", onTmdb: "View on TMDB", filesTitle: "Files", tools: "Tools", anyConfidence: "Any confidence", published: "Published {{when}}", editMeta: "Edit data",
     search: "Search by name or SHA-256", confidence: "Confidence", name: "Name", size: "Size", origin: "Origin",
     download: "Download NZB", confirm: "Confirm", reject: "Reject", importNzb: "Import NZB", shaPrompt: "Verified SHA-256 of the content:",
     empty: "The catalog is empty.",
