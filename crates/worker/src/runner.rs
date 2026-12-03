@@ -250,7 +250,11 @@ impl WorkerContext {
     }
 
     /// `split` shares the profile's connections with an NZB download.
-    fn engine(&self, split: Option<Arc<ConnectionSplit>>) -> Result<Engine, WorkerError> {
+    fn engine(
+        &self,
+        split: Option<Arc<ConnectionSplit>>,
+        par2_allowed: bool,
+    ) -> Result<Engine, WorkerError> {
         let p = self.profile()?;
         let cfg = EngineConfig {
             segment_size: p.segment_size.0,
@@ -259,6 +263,11 @@ impl WorkerContext {
             newsgroups: p.newsgroups.clone(),
             split,
             obfuscation: self.config.obfuscation,
+            par2: if par2_allowed {
+                self.config.par2
+            } else {
+                reborn_transfer::Par2Config::disabled()
+            },
             ..Default::default()
         };
         Ok(Engine::new(
@@ -293,8 +302,23 @@ impl WorkerContext {
         observer: Option<Arc<RunObserver>>,
         max_attempts: u32,
     ) -> Result<JobResult, WorkerError> {
+        self.run_link_with_par2_allowed(link, control, observer, max_attempts, true)
+            .await
+    }
+
+    /// Same as [`Self::run_link`], allowing coordinated runs to disable PAR2
+    /// when connected to an older coordinator that does not advertise
+    /// `accepts_par2_companions`.
+    pub async fn run_link_with_par2_allowed(
+        &self,
+        link: &str,
+        control: &TransferControl,
+        observer: Option<Arc<RunObserver>>,
+        max_attempts: u32,
+        par2_allowed: bool,
+    ) -> Result<JobResult, WorkerError> {
         let r = self
-            .run_link_inner(link, control, observer, max_attempts)
+            .run_link_inner(link, control, observer, max_attempts, par2_allowed)
             .await;
         match &r {
             Ok(_) => self.status.clear_error(),
@@ -311,6 +335,7 @@ impl WorkerContext {
         control: &TransferControl,
         observer: Option<Arc<RunObserver>>,
         max_attempts: u32,
+        par2_allowed: bool,
     ) -> Result<JobResult, WorkerError> {
         // Respect the simultaneous-transfer limit (queued until a slot frees).
         if let Some(o) = &observer {
@@ -341,7 +366,7 @@ impl WorkerContext {
         let split = nzb_link
             .filter(|_| shared && connections >= 2)
             .map(|_| ConnectionSplit::adaptive(connections));
-        let engine = self.engine(split.clone())?;
+        let engine = self.engine(split.clone(), par2_allowed)?;
         let (source, resolved) = if let Some(nzb_link) = nzb_link {
             let fetch = match (&split, source_profile) {
                 (Some(split), _) => NzbFetch::with_split(Arc::clone(split)),

@@ -30,6 +30,7 @@ fn engine_cfg() -> EngineConfig {
         newsgroups: vec!["alt.binaries.test".into()],
         backoff_base: Duration::from_millis(10),
         backoff_max: Duration::from_millis(100),
+        par2: Par2Config::disabled(),
         ..Default::default()
     }
 }
@@ -959,5 +960,381 @@ async fn strong_obfuscation_sanitizes_mkv_headers_preserving_tracks_and_clusters
         rebuilt
             .windows(cluster.len())
             .any(|w| w == cluster.as_slice())
+    );
+}
+
+#[tokio::test]
+async fn default_par2_posts_obfuscated_recovery_volumes_and_repairs_damage() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 2_345_678;
+    origin.add("Pelicula.4K.2026.mkv", FileSpec::new(size, 99));
+
+    // EngineConfig::default() has PAR2 enabled by default (5%, 128 MiB max RAM)
+    // and strong per-article obfuscation enabled.
+    let cfg = EngineConfig {
+        segment_size: SEG,
+        buffer_budget: 8 * 1024 * 1024,
+        nntp_connections: 4,
+        newsgroups: vec!["alt.binaries.test".into()],
+        backoff_base: Duration::from_millis(10),
+        backoff_max: Duration::from_millis(100),
+        ..Default::default()
+    };
+    assert!(cfg.par2.is_enabled());
+    assert_eq!(cfg.par2.redundancy_percent, 5);
+    assert_eq!(cfg.par2.max_ram_bytes, 128 * 1024 * 1024);
+
+    let e = Engine::new(
+        cfg,
+        nntp_cfg(&m),
+        CheckpointStore::open_in_memory().unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap();
+    let out = transfer_job(
+        &e,
+        "job-par2",
+        vec![input(&origin, "Pelicula.4K.2026.mkv", size, "f1")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+
+    // Manifest lists only the original data file; NZB includes data + PAR2 volumes.
+    assert_eq!(out.manifest.files.len(), 1);
+    assert!(out.par2_files.len() >= 2, "index + >=1 recovery volume");
+    assert_eq!(out.nzb.files.len(), 1 + out.par2_files.len());
+
+    // Every PAR2 article posted to Usenet must also have obfuscated headers.
+    for pf in &out.par2_files {
+        assert!(pf.subject.contains(".par2"));
+        for seg in &pf.segments {
+            let subj = header(&m, &seg.message_id, "Subject");
+            assert!(!subj.contains(".par2"), "PAR2 article leaked ext: {subj}");
+            assert!(!subj.contains("yEnc"), "PAR2 article leaked yEnc: {subj}");
+        }
+    }
+
+    // Download every file from the NZB (data + PAR2 volumes) to a temp dir.
+    let dir = tempfile::tempdir().unwrap();
+    let mut data_path = None;
+    let mut index_path = None;
+    for f in &out.nzb.files {
+        let mut bytes = Vec::new();
+        let d = download_file(&nntp_cfg(&m), f, Some(&mut bytes))
+            .await
+            .unwrap();
+        let path = dir.path().join(&d.name);
+        std::fs::write(&path, &bytes).unwrap();
+        if d.name.ends_with(".mkv") {
+            assert_eq!(d.sha256, synthetic::sha256_hex(99, size));
+            data_path = Some(path);
+        } else if d.name.ends_with(".par2") && !d.name.contains(".vol") {
+            index_path = Some(path);
+        }
+    }
+    let data_path = data_path.expect("downloaded mkv");
+    let index_path = index_path.expect("downloaded par2 index");
+
+    // If real par2cmdline is installed, corrupt a full 100 KB Usenet segment
+    // and assert par2 repair restores the exact original bytes!
+    if std::process::Command::new("par2")
+        .arg("-V")
+        .output()
+        .is_ok()
+    {
+        let original = std::fs::read(&data_path).unwrap();
+        let mut damaged = original.clone();
+        damaged[SEG as usize..2 * SEG as usize].fill(0x00);
+        std::fs::write(&data_path, &damaged).unwrap();
+
+        let repair = std::process::Command::new("par2")
+            .arg("repair")
+            .arg("-q")
+            .arg(&index_path)
+            .output()
+            .unwrap();
+        assert!(
+            repair.status.success(),
+            "par2 repair failed: {}",
+            String::from_utf8_lossy(&repair.stderr)
+        );
+        assert_eq!(std::fs::read(&data_path).unwrap(), original);
+    }
+}
+
+#[tokio::test]
+async fn par2_rebuilds_on_multi_file_retry_skips_par2_inputs_and_accounts_traffic() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size1 = 1_500_000;
+    let size_existing_par2 = 250_000;
+    let size2 = 1_500_000;
+    origin.add("ep1.mkv", FileSpec::new(size1, 11));
+    origin.add("existing.par2", FileSpec::new(size_existing_par2, 12));
+    // ep2.mkv is missing on run 1 so the job fails after ep1.mkv + its PAR2
+    // + existing.par2 have already completed.
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cp.db");
+    let cfg = EngineConfig {
+        segment_size: SEG,
+        buffer_budget: 8 * 1024 * 1024,
+        nntp_connections: 4,
+        newsgroups: vec!["alt.binaries.test".into()],
+        backoff_base: Duration::from_millis(5),
+        backoff_max: Duration::from_millis(20),
+        max_source_reopens: 0,
+        ..Default::default()
+    };
+
+    let make_inputs = || {
+        let mut f1 = input(&origin, "ep1.mkv", size1, "f1");
+        let mut f2 = input(&origin, "existing.par2", size_existing_par2, "f2");
+        let mut f3 = input(&origin, "ep2.mkv", size2, "f3");
+        f1.job_id = "multi-par2".into();
+        f2.job_id = "multi-par2".into();
+        f3.job_id = "multi-par2".into();
+        f1.file_count = 3;
+        f2.file_count = 3;
+        f3.file_count = 3;
+        f2.file_index = 1;
+        f3.file_index = 2;
+        vec![f1, f2, f3]
+    };
+
+    // Run 1: fails on ep2.mkv, after ep1.mkv + PAR2 + existing.par2 completed.
+    let e1 = Engine::new(
+        cfg.clone(),
+        nntp_cfg(&m),
+        CheckpointStore::open(&db).unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap();
+    let p1 = vec![
+        Arc::new(Progress::default()),
+        Arc::new(Progress::default()),
+        Arc::new(Progress::default()),
+    ];
+    assert!(
+        transfer_job(
+            &e1,
+            "multi-par2",
+            make_inputs(),
+            &TransferControl::new(),
+            &p1
+        )
+        .await
+        .is_err()
+    );
+    // Download bytes for ep1.mkv must NOT include its in-memory PAR2 volumes,
+    // while upload bytes MUST include both ep1.mkv and its PAR2 volumes!
+    let snap1 = p1[0].snapshot();
+    assert_eq!(snap1.bytes_downloaded, size1);
+    assert!(
+        snap1.bytes_uploaded > size1 + SEG,
+        "upload accounting must include PAR2 volumes ({})",
+        snap1.bytes_uploaded
+    );
+
+    // Run 2: make ep2.mkv available and retry from checkpoint.
+    origin.add("ep2.mkv", FileSpec::new(size2, 13));
+    let e2 = Engine::new(
+        cfg,
+        nntp_cfg(&m),
+        CheckpointStore::open(&db).unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap();
+    let p2 = vec![
+        Arc::new(Progress::default()),
+        Arc::new(Progress::default()),
+        Arc::new(Progress::default()),
+    ];
+    let out = transfer_job(
+        &e2,
+        "multi-par2",
+        make_inputs(),
+        &TransferControl::new(),
+        &p2,
+    )
+    .await
+    .unwrap();
+
+    // ep1.mkv's PAR2 set was rebuilt from SQLite, ep2.mkv got its PAR2 set,
+    // and existing.par2 did NOT get a nested `.par2.par2` set!
+    assert_eq!(out.manifest.files.len(), 3);
+    assert!(out.par2_files.len() >= 4, "PAR2 sets for both ep1 and ep2");
+    assert_eq!(out.nzb.files.len(), 3 + out.par2_files.len());
+    for pf in &out.par2_files {
+        assert!(
+            !pf.subject.contains(".par2.par2") && !pf.subject.contains(".par2.vol"),
+            "must not generate PAR2 of an existing .par2 input: {}",
+            pf.subject
+        );
+    }
+    let total_nzb_segs: usize = out.nzb.files.iter().map(|f| f.segments.len()).sum();
+    assert_eq!(
+        m.article_count(),
+        total_nzb_segs,
+        "no duplicate or orphaned articles across multi-file retry"
+    );
+
+    // Verify reset_file also orphans PAR2 volume segments cleanly.
+    let store = CheckpointStore::open(&db).unwrap();
+    let orphaned = store.reset_file("f1", "source changed").unwrap();
+    assert!(
+        orphaned > size1.div_ceil(SEG),
+        "reset_file must orphan both parent and PAR2 segments ({orphaned})"
+    );
+    assert!(store.par2_set("f1", 0).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn par2_interrupted_during_volume_upload_and_before_commit_recovers_cleanly() {
+    use reborn_transfer::Par2Config;
+    use reborn_transfer::checkpoint::{Par2SetRecord, Par2SetState};
+
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    const SEG: u64 = 65_536;
+    let size = 6 * SEG + 777; // 7 data segments
+    origin.add("movie.mkv", FileSpec::new(size, 42));
+
+    // Allow the 7 data segments + 1 PAR2 index segment to succeed, then fail
+    // the first recovery volume POST.
+    let mut faults: Vec<Option<Fault>> = vec![None; 8];
+    faults.push(Some(Fault::DropBeforeStore));
+    m.push_faults(faults);
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cp.db");
+    let cfg = EngineConfig {
+        segment_size: SEG,
+        buffer_budget: 8 * 1024 * 1024,
+        nntp_connections: 1,
+        newsgroups: vec!["alt.binaries.test".into()],
+        max_post_attempts: 1,
+        backoff_base: Duration::from_millis(5),
+        backoff_max: Duration::from_millis(20),
+        par2: Par2Config {
+            redundancy_percent: 10,
+            max_ram_bytes: 16 * 1024 * 1024,
+        },
+        ..Default::default()
+    };
+
+    let make_input = || {
+        let mut f = input(&origin, "movie.mkv", size, "f-int");
+        f.job_id = "job-int".into();
+        f
+    };
+
+    // Attempt 1: data file + index `.par2` complete; recovery volume fails.
+    let e1 = Engine::new(
+        cfg.clone(),
+        nntp_cfg(&m),
+        CheckpointStore::open(&db).unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap();
+    assert!(
+        transfer_job(
+            &e1,
+            "job-int",
+            vec![make_input()],
+            &TransferControl::new(),
+            &[Arc::new(Progress::default())],
+        )
+        .await
+        .is_err()
+    );
+    let store_mid = CheckpointStore::open(&db).unwrap();
+    let set_mid = store_mid.par2_set("f-int", 0).unwrap().expect("plan saved");
+    assert_eq!(set_mid.state, Par2SetState::InProgress);
+    assert!(set_mid.volume_file_ids.len() >= 2);
+    // Index volume already completed before failure.
+    assert_eq!(
+        store_mid
+            .file(&set_mid.volume_file_ids[0])
+            .unwrap()
+            .unwrap()
+            .status,
+        reborn_transfer::checkpoint::FileStatus::Complete
+    );
+
+    // Attempt 2: recovers the interrupted PAR2 set deterministically, skipping
+    // the completed parent + index volume and finishing the recovery volume.
+    let e2 = Engine::new(
+        cfg.clone(),
+        nntp_cfg(&m),
+        CheckpointStore::open(&db).unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap();
+    let out2 = transfer_job(
+        &e2,
+        "job-int",
+        vec![make_input()],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(out2.par2_files.len(), set_mid.volume_file_ids.len());
+    assert_eq!(out2.nzb.files.len(), 1 + out2.par2_files.len());
+    assert!(out2.warnings.is_empty());
+    let expected_articles: usize = out2.nzb.files.iter().map(|f| f.segments.len()).sum();
+    assert_eq!(
+        m.article_count(),
+        expected_articles,
+        "no duplicate articles after interrupted PAR2 retry"
+    );
+
+    // Boundary 2: simulate a crash after every volume completed but before
+    // `complete_par2_set` committed. Retry must finalize and rebuild with 0
+    // new network articles and 0 source reads.
+    let store_b2 = CheckpointStore::open(&db).unwrap();
+    store_b2
+        .record_par2_set(
+            "f-int",
+            0,
+            &Par2SetRecord {
+                volume_file_ids: set_mid.volume_file_ids.clone(),
+                state: Par2SetState::InProgress,
+                capped: false,
+                redundancy_percent: 10,
+                max_ram_bytes: 16 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+    let e3 = Engine::new(
+        cfg,
+        nntp_cfg(&m),
+        CheckpointStore::open(&db).unwrap(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap();
+    let out3 = transfer_job(
+        &e3,
+        "job-int",
+        vec![make_input()],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert_eq!(out3.par2_files.len(), set_mid.volume_file_ids.len());
+    assert_eq!(m.article_count(), expected_articles);
+    assert_eq!(
+        CheckpointStore::open(&db)
+            .unwrap()
+            .par2_set("f-int", 0)
+            .unwrap()
+            .unwrap()
+            .state,
+        Par2SetState::Complete
     );
 }

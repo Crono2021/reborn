@@ -1934,7 +1934,7 @@ impl Store {
     ) -> Result<(String, bool), StoreError> {
         let nzb = reborn_nzb::Nzb::parse(req.nzb_xml.as_bytes())
             .map_err(|e| StoreError::Invalid(format!("NZB: {e}")))?;
-        if req.files.len() != nzb.files.len() {
+        if !nzb_matches_completed_files(&nzb, &req.files) {
             return Err(StoreError::Invalid("file list does not match NZB".into()));
         }
         for f in &req.files {
@@ -2432,5 +2432,181 @@ mod claim_capability_tests {
                 .is_none(),
             "only the hoster link is left"
         );
+    }
+}
+
+/// Validates that `nzb.files` matches `files` (catalog entries).
+///
+/// * Every `files[*].publish_name` must match a distinct entry in `nzb.files`.
+/// * Any extra NZB entry must be a unique `.par2` companion whose base stem
+///   matches one of the job's non-PAR2 catalog files (so jobs whose source
+///   already included `.par2` files also pass cleanly, while mismatched names
+///   or duplicate companion entries are rejected).
+fn nzb_matches_completed_files(
+    nzb: &reborn_nzb::Nzb,
+    files: &[reborn_protocol::CompletedFile],
+) -> bool {
+    if files.is_empty() || nzb.files.len() < files.len() {
+        return false;
+    }
+    let mut expected: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut catalog_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut allowed_bases: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for f in files {
+        *expected.entry(f.publish_name.as_str()).or_insert(0) += 1;
+        catalog_names.insert(f.publish_name.as_str());
+        if !is_par2_ext(&f.publish_name) {
+            allowed_bases.insert(f.publish_name.as_str());
+            if files.len() == 1
+                && let Some((stem, ext)) = f.publish_name.rsplit_once('.')
+                && !stem.is_empty()
+                && !ext.is_empty()
+                && ext.len() <= 8
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                allowed_bases.insert(stem);
+            }
+        }
+    }
+    let mut seen_companions: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for nf in &nzb.files {
+        let name = reborn_nzb::published_file_name(&nf.subject);
+        if let Some(rem) = expected.get_mut(name)
+            && *rem > 0
+        {
+            *rem -= 1;
+            continue;
+        }
+        if catalog_names.contains(name) || !seen_companions.insert(name) {
+            return false;
+        }
+        let Some(base) = par2_companion_base(name) else {
+            return false;
+        };
+        if !allowed_bases.contains(base) {
+            return false;
+        }
+    }
+    expected.values().all(|&rem| rem == 0)
+}
+
+fn is_par2_ext(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("par2"))
+}
+
+/// Extracts `<base>` from `<base>.par2` or `<base>.vol<digits>+<digits>.par2`.
+fn par2_companion_base(name: &str) -> Option<&str> {
+    let (without_ext, ext) = name.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("par2") || without_ext.is_empty() {
+        return None;
+    }
+    if let Some((base, vol)) = without_ext.rsplit_once('.')
+        && let Some(rest) = vol.strip_prefix("vol").or_else(|| vol.strip_prefix("VOL"))
+        && let Some((a, b)) = rest.split_once('+')
+        && !base.is_empty()
+        && !a.is_empty()
+        && !b.is_empty()
+        && a.bytes().all(|c| c.is_ascii_digit())
+        && b.bytes().all(|c| c.is_ascii_digit())
+    {
+        return Some(base);
+    }
+    Some(without_ext)
+}
+
+#[cfg(test)]
+mod par2_match_tests {
+    use super::*;
+    use reborn_nzb::{Nzb, NzbFile, Segment};
+    use reborn_protocol::CompletedFile;
+
+    fn nzb_with(names: &[&str]) -> Nzb {
+        Nzb {
+            meta: vec![],
+            files: names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| NzbFile {
+                    poster: "p@x.net".into(),
+                    date: 1,
+                    subject: format!("\"{n}\" yEnc (1/1)"),
+                    groups: vec!["alt.binaries.test".into()],
+                    segments: vec![Segment {
+                        number: 1,
+                        bytes: 10,
+                        message_id: format!("m{i}@x.net"),
+                    }],
+                })
+                .collect(),
+        }
+    }
+
+    fn completed(names: &[&str]) -> Vec<CompletedFile> {
+        names
+            .iter()
+            .map(|n| CompletedFile {
+                original_name: (*n).into(),
+                publish_name: (*n).into(),
+                size: 10,
+                sha256: "a".repeat(64),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn validates_single_file_with_par2_companions() {
+        let nzb = nzb_with(&["abc.mkv", "abc.par2", "abc.vol0+1.par2", "abc.vol1+2.par2"]);
+        assert!(nzb_matches_completed_files(&nzb, &completed(&["abc.mkv"])));
+    }
+
+    #[test]
+    fn validates_source_containing_preexisting_par2_plus_generated_companions() {
+        // Source release had movie.mkv + movie.par2; worker published both and
+        // generated PAR2 companions for movie.mkv only.
+        let nzb = nzb_with(&[
+            "abc-1.mkv",
+            "abc.par2",
+            "abc-1.mkv.par2",
+            "abc-1.mkv.vol0+1.par2",
+        ]);
+        assert!(nzb_matches_completed_files(
+            &nzb,
+            &completed(&["abc-1.mkv", "abc.par2"])
+        ));
+    }
+
+    #[test]
+    fn rejects_unrelated_or_missing_entries() {
+        let bogus_par2 = nzb_with(&["abc.mkv", "other.par2"]);
+        assert!(!nzb_matches_completed_files(
+            &bogus_par2,
+            &completed(&["abc.mkv"])
+        ));
+        let missing_catalog = nzb_with(&["wrong.mkv", "abc.par2"]);
+        assert!(!nzb_matches_completed_files(
+            &missing_catalog,
+            &completed(&["abc.mkv"])
+        ));
+        let extra_video = nzb_with(&["abc.mkv", "extra.mkv"]);
+        assert!(!nzb_matches_completed_files(
+            &extra_video,
+            &completed(&["abc.mkv"])
+        ));
+        let dup_companion = nzb_with(&["abc.mkv", "abc.par2", "abc.par2"]);
+        assert!(!nzb_matches_completed_files(
+            &dup_companion,
+            &completed(&["abc.mkv"])
+        ));
+        let equal_count_wrong_name = nzb_with(&["wrong.mkv"]);
+        assert!(!nzb_matches_completed_files(
+            &equal_count_wrong_name,
+            &completed(&["abc.mkv"])
+        ));
+        let equal_count_par2_only = nzb_with(&["abc.par2"]);
+        assert!(!nzb_matches_completed_files(
+            &equal_count_par2_only,
+            &completed(&["abc.mkv"])
+        ));
     }
 }

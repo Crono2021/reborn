@@ -20,7 +20,8 @@
 //!   outcomes are reconciled with `STAT`. See docs/architecture.md.
 
 use crate::checkpoint::{
-    CheckpointStore, FileRecord, FileStatus, PosterIdentity, SegmentRecord, StoreError,
+    CheckpointStore, FileRecord, FileStatus, Par2SetRecord, Par2SetState, PosterIdentity,
+    SegmentRecord, StoreError,
 };
 use crate::control::{Progress, TransferControl};
 use crate::limiter::Limits;
@@ -32,7 +33,8 @@ use reborn_core::{ResumableSha256, Sha256State};
 use reborn_nntp::{Article, NntpConfig, NntpConnection, NntpError};
 use reborn_nzb::{NzbFile, Segment};
 use reborn_obfuscate::{MkvSanitizer, ObfuscationConfig};
-use reborn_providers::{ByteSource, SourceError};
+use reborn_par2::{Par2Config, Par2Plan, Par2Volume, StreamingPar2};
+use reborn_providers::{ByteSource, NameHints, OpenedStream, SourceError, Validators};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -62,6 +64,8 @@ pub struct EngineConfig {
     pub split: Option<Arc<ConnectionSplit>>,
     /// Per-article header obfuscation and streaming container sanitization.
     pub obfuscation: ObfuscationConfig,
+    /// Streaming PAR 2.0 recovery volume generation (zero-disk, bounded RAM).
+    pub par2: Par2Config,
 }
 
 impl Default for EngineConfig {
@@ -78,6 +82,7 @@ impl Default for EngineConfig {
             backoff_max: Duration::from_secs(60),
             split: None,
             obfuscation: ObfuscationConfig::default(),
+            par2: Par2Config::default(),
         }
     }
 }
@@ -112,6 +117,7 @@ impl EngineConfig {
                 reborn_core::ByteSize(need)
             )));
         }
+        self.par2.validate().map_err(TransferError::Config)?;
         Ok(())
     }
 }
@@ -184,6 +190,14 @@ pub struct FileOutcome {
     pub posted: u64,
     /// Segments already confirmed in an earlier run (not re-posted).
     pub skipped: u64,
+    /// Streaming PAR 2.0 volumes produced during this run (empty if PAR2 is
+    /// disabled, the file was already complete, or resumed mid-file via Range).
+    pub par2_volumes: Vec<Par2Volume>,
+    /// `true` if PAR2 was enabled for this file but had to be skipped (e.g.
+    /// mid-file HTTP Range resume).
+    pub par2_skipped: bool,
+    /// `true` if `par2.max_ram_bytes` capped recovery below the requested %.
+    pub par2_capped: bool,
 }
 
 pub struct Engine {
@@ -196,7 +210,7 @@ pub struct Engine {
 struct SegJob {
     idx: u64,
     offset: u64,
-    data: Vec<u8>,
+    data: Bytes,
     message_id: String,
     needs_stat: bool,
     file_crc32: Option<u32>,
@@ -232,6 +246,10 @@ struct Ctx {
     file_count: usize,
     size: u64,
     total: u64,
+    /// `true` for in-memory PAR2 volumes (never charges download limits).
+    is_in_memory: bool,
+    /// Optional parent progress slot receiving `bytes_uploaded` for traffic/quota accounting.
+    upload_sink: Option<Arc<Progress>>,
 }
 
 impl Ctx {
@@ -300,6 +318,360 @@ impl Engine {
         control: &TransferControl,
         progress: Arc<Progress>,
     ) -> Result<FileOutcome, TransferError> {
+        self.transfer_file_inner(input, None, true, None, control, progress)
+            .await
+    }
+
+    /// Posts an in-memory PAR 2.0 volume (`<base>.par2` or `<base>.volX+Y.par2`)
+    /// through the same NNTP pool and obfuscation policy without touching disk,
+    /// without charging the download limiter, and forwarding uploaded bytes to
+    /// `upload_sink`.
+    pub async fn transfer_par2_volume(
+        &self,
+        vol_file_id: String,
+        job_id: &str,
+        vol: Par2Volume,
+        control: &TransferControl,
+        upload_sink: Arc<Progress>,
+    ) -> Result<NzbFile, TransferError> {
+        let size = vol.len();
+        let name = vol.file_name;
+        let input = FileInput {
+            file_id: vol_file_id,
+            job_id: job_id.to_string(),
+            file_index: 0,
+            file_count: 1,
+            original_name: name.clone(),
+            path: vec![],
+            size,
+            source: Arc::new(MemByteSource(vol.chunks)),
+        };
+        let par2_progress = Arc::new(Progress::default());
+        let outcome = self
+            .transfer_file_inner(
+                input,
+                Some(name),
+                false,
+                Some(upload_sink),
+                control,
+                par2_progress,
+            )
+            .await?;
+        Ok(outcome.nzb_file)
+    }
+
+    /// Rebuilds completed PAR 2.0 volume `NzbFile` entries from SQLite without
+    /// touching the network (used when retrying or resuming a job whose earlier
+    /// files and PAR2 sets already completed).
+    pub async fn rebuild_par2_nzb_files(
+        &self,
+        job_id: &str,
+        volume_file_ids: &[String],
+    ) -> Result<Vec<NzbFile>, TransferError> {
+        let job = job_id.to_string();
+        let fresh = PosterIdentity::random();
+        let identity = self
+            .store
+            .run(move |s| s.job_identity(&job, &fresh))
+            .await?;
+        let mut out = Vec::with_capacity(volume_file_ids.len());
+        for vid in volume_file_ids {
+            let id = vid.clone();
+            let Some(rec) = self.store.run(move |s| s.file(&id)).await? else {
+                return Err(TransferError::Internal(format!(
+                    "missing PAR2 volume record {vid}"
+                )));
+            };
+            if rec.status != FileStatus::Complete {
+                return Err(TransferError::Internal(format!(
+                    "PAR2 volume {vid} is not complete"
+                )));
+            }
+            let id = vid.clone();
+            let segs = self.store.run(move |s| s.segments(&id)).await?;
+            let groups = if self.cfg.obfuscation.is_per_article() && self.cfg.newsgroups.len() > 1 {
+                identity
+                    .obfuscation_seed
+                    .pick_group(&rec.file_id, &self.cfg.newsgroups)
+                    .map(|g| vec![g.to_string()])
+                    .unwrap_or_else(|| self.cfg.newsgroups.clone())
+            } else {
+                self.cfg.newsgroups.clone()
+            };
+            out.push(NzbFile {
+                poster: identity.poster.clone(),
+                date: reborn_core::now_unix(),
+                subject: naming::subject(&rec.publish_name, 0, 1, 1, rec.total_segments as u32),
+                groups,
+                segments: segs
+                    .iter()
+                    .map(|s| Segment {
+                        number: s.idx as u32 + 1,
+                        bytes: s.article_bytes.unwrap_or(s.len),
+                        message_id: s.message_id.clone(),
+                    })
+                    .collect(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Deterministically regenerates the PAR 2.0 volumes for an already-complete
+    /// parent file by re-streaming `source` from byte 0 (applying the same
+    /// container sanitizer if enabled) and verifying SHA-256 against
+    /// `record.sha256`. Used to recover cleanly if a previous attempt was
+    /// interrupted before all PAR2 volumes finished posting.
+    pub async fn regenerate_par2_volumes(
+        &self,
+        record: &FileRecord,
+        file_count: usize,
+        par2_cfg: Par2Config,
+        source: Arc<dyn ByteSource>,
+        control: &TransferControl,
+    ) -> Result<Vec<Par2Volume>, TransferError> {
+        let Some(expected_sha) = record.sha256.as_deref() else {
+            return Err(TransferError::Internal(format!(
+                "missing sha256 for completed file {}",
+                record.file_id
+            )));
+        };
+        let Some(mut enc) = StreamingPar2::new(
+            record.publish_name.clone(),
+            file_count,
+            record.size,
+            record.segment_size,
+            par2_cfg,
+        ) else {
+            return Ok(Vec::new());
+        };
+        let identity = {
+            let job = record.job_id.clone();
+            let fresh = PosterIdentity::random();
+            self.store
+                .run(move |s| s.job_identity(&job, &fresh))
+                .await?
+        };
+        let stop = control.token().child_token();
+        let open_at = |offset: u64| {
+            let source = Arc::clone(&source);
+            let stop = stop.clone();
+            let cfg = self.cfg.clone();
+            async move {
+                let mut attempt = 0u32;
+                loop {
+                    let r = tokio::select! {
+                        r = source.open(offset) => r,
+                        _ = stop.cancelled() => return Err(TransferError::Cancelled),
+                    };
+                    match r {
+                        Ok(o) => return Ok(o),
+                        Err(e) if e.is_transient() && attempt < cfg.max_source_reopens => {
+                            if let SourceError::RateLimited {
+                                retry_after_secs: Some(s),
+                            } = &e
+                            {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_secs(*s)) => {}
+                                    _ = stop.cancelled() => return Err(TransferError::Cancelled),
+                                }
+                            } else {
+                                let base = cfg.backoff_base.as_millis() as u64;
+                                let exp = base
+                                    .saturating_mul(1u64 << attempt.min(16))
+                                    .min(cfg.backoff_max.as_millis() as u64);
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(exp)) => {}
+                                    _ = stop.cancelled() => return Err(TransferError::Cancelled),
+                                }
+                            }
+                            attempt += 1;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+        };
+
+        let mut opened = open_at(0).await?;
+        if opened.start_offset != 0 {
+            return Err(TransferError::SourceChanged(
+                "server returned an unexpected range during PAR2 recovery".into(),
+            ));
+        }
+        if let Some(size) = opened.validators.size
+            && size != record.size
+        {
+            return Err(TransferError::SourceChanged(format!(
+                "size is {size}, expected {}",
+                record.size
+            )));
+        }
+        if let Some(v) = &record.validators
+            && !v.compatible_with(&opened.validators)
+        {
+            return Err(TransferError::SourceChanged(
+                "ETag/Last-Modified changed before PAR2 recovery completed".into(),
+            ));
+        }
+
+        let mut sanitizer = self
+            .cfg
+            .obfuscation
+            .should_sanitize_media()
+            .then(|| MkvSanitizer::new(identity.obfuscation_seed.media_uid(&record.file_id)));
+        let (tx, mut rx) = mpsc::channel::<Bytes>(2);
+        let stop_par2 = stop.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            while let Some(chunk) = rx.blocking_recv() {
+                if stop_par2.is_cancelled() {
+                    return Ok(Vec::new());
+                }
+                enc.push_bytes(chunk);
+            }
+            if stop_par2.is_cancelled() {
+                return Ok(Vec::new());
+            }
+            enc.finish()
+        });
+
+        let mut sha = ResumableSha256::new();
+        let mut raw_pos = 0u64;
+        let mut pos = 0u64;
+        let mut reopens = 0u32;
+        loop {
+            if control.is_paused() {
+                tokio::select! {
+                    _ = control.wait_while_paused() => {}
+                    _ = stop.cancelled() => return Err(TransferError::Cancelled),
+                }
+            }
+            if stop.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
+            let next = tokio::select! {
+                n = opened.stream.next() => n,
+                _ = stop.cancelled() => return Err(TransferError::Cancelled),
+            };
+            match next {
+                Some(Ok(b)) => {
+                    if b.is_empty() {
+                        continue;
+                    }
+                    self.limits.download.acquire(b.len() as u64).await;
+                    raw_pos += b.len() as u64;
+                    let chunk = if let Some(san) = &mut sanitizer {
+                        if san.try_advance_passthrough(b.len()) {
+                            b
+                        } else {
+                            let mut out = Vec::with_capacity(b.len());
+                            san.push(&b, &mut out);
+                            Bytes::from(out)
+                        }
+                    } else {
+                        b
+                    };
+                    if !chunk.is_empty() {
+                        pos += chunk.len() as u64;
+                        if pos > record.size {
+                            return Err(TransferError::SourceChanged(
+                                "source is larger than announced".into(),
+                            ));
+                        }
+                        sha.update(&chunk);
+                        let sent = tokio::select! {
+                            r = tx.send(chunk) => r.is_ok(),
+                            _ = stop.cancelled() => return Err(TransferError::Cancelled),
+                        };
+                        if !sent {
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    if let Some(san) = &mut sanitizer {
+                        let mut tail = Vec::new();
+                        san.finish(&mut tail);
+                        if !tail.is_empty() {
+                            let chunk = Bytes::from(tail);
+                            pos += chunk.len() as u64;
+                            if pos > record.size {
+                                return Err(TransferError::SourceChanged(
+                                    "source is larger than announced".into(),
+                                ));
+                            }
+                            sha.update(&chunk);
+                            let _ = tokio::select! {
+                                r = tx.send(chunk) => r,
+                                _ = stop.cancelled() => return Err(TransferError::Cancelled),
+                            };
+                        }
+                    }
+                    if pos == record.size {
+                        break;
+                    }
+                    reopens += 1;
+                    if reopens > self.cfg.max_source_reopens {
+                        return Err(TransferError::Truncated {
+                            expected: record.size,
+                            got: pos,
+                        });
+                    }
+                    let o = open_at(raw_pos).await?;
+                    if o.start_offset != raw_pos {
+                        return Err(TransferError::Truncated {
+                            expected: record.size,
+                            got: pos,
+                        });
+                    }
+                    opened = o;
+                }
+                Some(Err(e)) => {
+                    if e.is_permanent() || e.is_account_problem() {
+                        return Err(TransferError::Source(e));
+                    }
+                    reopens += 1;
+                    if reopens > self.cfg.max_source_reopens {
+                        return Err(TransferError::Source(e));
+                    }
+                    let o = open_at(raw_pos).await?;
+                    if o.start_offset != raw_pos {
+                        return Err(TransferError::Truncated {
+                            expected: record.size,
+                            got: pos,
+                        });
+                    }
+                    opened = o;
+                }
+            }
+        }
+        drop(tx);
+        if pos != record.size {
+            return Err(TransferError::Truncated {
+                expected: record.size,
+                got: pos,
+            });
+        }
+        let actual_sha = sha.finalize_hex();
+        if actual_sha != expected_sha {
+            return Err(TransferError::SourceChanged(
+                "source content changed before PAR2 recovery completed".into(),
+            ));
+        }
+        handle
+            .await
+            .map_err(|e| TransferError::Internal(format!("PAR2 worker failed: {e}")))?
+            .map_err(|e| TransferError::Internal(format!("PAR2 finalization failed: {e}")))
+    }
+
+    async fn transfer_file_inner(
+        &self,
+        input: FileInput,
+        publish_name_override: Option<String>,
+        allow_par2: bool,
+        upload_sink: Option<Arc<Progress>>,
+        control: &TransferControl,
+        progress: Arc<Progress>,
+    ) -> Result<FileOutcome, TransferError> {
         let total = total_segments(input.size, self.cfg.segment_size);
         let candidate = FileRecord {
             file_id: input.file_id.clone(),
@@ -322,23 +694,28 @@ impl Engine {
         // One random id per job, persisted through the first
         // file record of the job (reused on retries and resumes).
         let mut candidate = candidate;
-        let job_random_id = {
-            let job = input.job_id.clone();
-            let existing = self.store.run(move |s| s.files_of_job(&job)).await?;
-            existing
-                .iter()
-                .find_map(|f| {
-                    let p = f.publish_name.split(['.', '-']).next().unwrap_or("");
-                    (p.len() == 26).then(|| p.to_string())
-                })
-                .unwrap_or_else(reborn_core::ids::random_name_id)
+        candidate.publish_name = match publish_name_override {
+            Some(exact) => exact,
+            None => {
+                let job_random_id = {
+                    let job = input.job_id.clone();
+                    let existing = self.store.run(move |s| s.files_of_job(&job)).await?;
+                    existing
+                        .iter()
+                        .find_map(|f| {
+                            let p = f.publish_name.split(['.', '-']).next().unwrap_or("");
+                            (p.len() == 26).then(|| p.to_string())
+                        })
+                        .unwrap_or_else(reborn_core::ids::random_name_id)
+                };
+                naming::choose_publish_name(
+                    &input.original_name,
+                    &job_random_id,
+                    input.file_index,
+                    input.file_count,
+                )
+            }
         };
-        candidate.publish_name = naming::choose_publish_name(
-            &input.original_name,
-            &job_random_id,
-            input.file_index,
-            input.file_count,
-        );
         let rec = self
             .store
             .run(move |s| s.get_or_create_file(&candidate))
@@ -365,8 +742,22 @@ impl Engine {
             self.cfg.newsgroups.clone()
         };
 
+        let mut cfg = self.cfg.clone();
+        // Never generate PAR2 for PAR2 volumes or inputs that are already `.par2`.
+        if !allow_par2
+            || reborn_par2::is_par2_name(&input.original_name)
+            || reborn_par2::is_par2_name(&rec.publish_name)
+        {
+            cfg.par2 = Par2Config::disabled();
+        }
+        if !allow_par2 {
+            cfg.obfuscation.sanitize_media = false;
+            // In-memory PAR2 volumes do not compete with an active NNTP download.
+            cfg.split = None;
+        }
+
         let ctx = Arc::new(Ctx {
-            cfg: self.cfg.clone(),
+            cfg,
             nntp: self.nntp.clone(),
             store: self.store.clone(),
             limits: Arc::clone(&self.limits),
@@ -381,6 +772,8 @@ impl Engine {
             file_count: input.file_count,
             size: rec.size,
             total,
+            is_in_memory: !allow_par2,
+            upload_sink,
         });
 
         if rec.status == FileStatus::Complete {
@@ -402,6 +795,9 @@ impl Engine {
                 nzb_file,
                 posted: 0,
                 skipped: segs.len() as u64,
+                par2_volumes: Vec::new(),
+                par2_skipped: false,
+                par2_capped: false,
             });
         }
 
@@ -433,7 +829,8 @@ impl Engine {
                 r
             })
         };
-        let posters: Vec<_> = (0..self.cfg.nntp_connections)
+        let poster_count = ctx.cfg.nntp_connections.min(total as usize).max(1);
+        let posters: Vec<_> = (0..poster_count)
             .map(|i| {
                 let ctx = Arc::clone(&ctx);
                 let rx = Arc::clone(&job_rx);
@@ -454,7 +851,7 @@ impl Engine {
             })
             .collect();
         drop(ev_tx);
-        let controller = self
+        let controller = ctx
             .cfg
             .split
             .as_ref()
@@ -543,8 +940,8 @@ impl Engine {
         if let Some(e) = first_error {
             return Err(e);
         }
-        let sha256 = match reader_result {
-            Ok(h) => h,
+        let (sha256, par2_volumes, par2_skipped, par2_capped) = match reader_result {
+            Ok(v) => v,
             Err(e) => return Err(e),
         };
         if control.is_cancelled() {
@@ -555,12 +952,56 @@ impl Engine {
                 "only {contiguous}/{total} segments confirmed"
             )));
         }
+        let par2_record = if allow_par2 {
+            if !par2_volumes.is_empty() {
+                let vol_ids: Vec<String> = par2_volumes
+                    .iter()
+                    .map(|v| format!("{}:r{}:par2:{}", ctx.file_id, rec.resets, v.file_name))
+                    .collect();
+                Some((
+                    rec.resets,
+                    Par2SetRecord {
+                        volume_file_ids: vol_ids,
+                        state: Par2SetState::InProgress,
+                        capped: par2_capped,
+                        redundancy_percent: ctx.cfg.par2.redundancy_percent,
+                        max_ram_bytes: ctx.cfg.par2.max_ram_bytes,
+                    },
+                ))
+            } else if par2_skipped {
+                Some((
+                    rec.resets,
+                    Par2SetRecord {
+                        volume_file_ids: Vec::new(),
+                        state: Par2SetState::Skipped,
+                        capped: par2_capped,
+                        redundancy_percent: ctx.cfg.par2.redundancy_percent,
+                        max_ram_bytes: ctx.cfg.par2.max_ram_bytes,
+                    },
+                ))
+            } else if par2_capped {
+                Some((
+                    rec.resets,
+                    Par2SetRecord {
+                        volume_file_ids: Vec::new(),
+                        state: Par2SetState::CappedOmitted,
+                        capped: true,
+                        redundancy_percent: ctx.cfg.par2.redundancy_percent,
+                        max_ram_bytes: ctx.cfg.par2.max_ram_bytes,
+                    },
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let id = ctx.file_id.clone();
         let sha = sha256.clone();
         let segs = self
             .store
             .run(move |s| {
-                s.complete_file(&id, &sha)?;
+                s.complete_file_with_par2(&id, &sha, par2_record.as_ref().map(|(r, p)| (*r, p)))?;
                 s.segments(&id)
             })
             .await?;
@@ -577,6 +1018,9 @@ impl Engine {
             nzb_file,
             posted,
             skipped: total - posted,
+            par2_volumes,
+            par2_skipped,
+            par2_capped,
         })
     }
 }
@@ -644,7 +1088,7 @@ async fn read_loop(
     job_tx: mpsc::Sender<SegJob>,
     ev_tx: mpsc::UnboundedSender<Event>,
     budget: Arc<Semaphore>,
-) -> Result<String, TransferError> {
+) -> Result<(String, Vec<Par2Volume>, bool, bool), TransferError> {
     let seg_size = ctx.cfg.segment_size;
     let k = rec.confirmed_contiguous.min(ctx.total);
     let k_bytes = (k * seg_size).min(ctx.size);
@@ -709,6 +1153,68 @@ async fn read_loop(
     let mut sanitizer = (ctx.cfg.obfuscation.should_sanitize_media() && opened.start_offset == 0)
         .then(|| MkvSanitizer::new(ctx.identity.obfuscation_seed.media_uid(&ctx.file_id)));
 
+    // Pipelined multi-threaded SIMD PAR 2.0 encoding overlapped 100% with
+    // download and NNTP posting (zero disk, bounded RAM).
+    let (mut par2_tx, par2_handle, par2_skipped, par2_capped) = if ctx.cfg.par2.is_enabled() {
+        if opened.start_offset == 0 {
+            if let Some(mut enc) = StreamingPar2::new(
+                ctx.publish_name.clone(),
+                ctx.file_count,
+                ctx.size,
+                ctx.cfg.segment_size,
+                ctx.cfg.par2,
+            ) {
+                let plan = enc.plan();
+                let capped = plan.is_capped();
+                if capped {
+                    tracing::info!(
+                        file = %ctx.file_id,
+                        requested_pct = ctx.cfg.par2.redundancy_percent,
+                        effective_pct = format!("{:.2}", plan.effective_percent()),
+                        recovery_slices = plan.recovery_slices,
+                        "PAR2 capped by max_ram_bytes"
+                    );
+                }
+                let (tx, mut rx) = mpsc::channel::<Bytes>(2);
+                let stop_par2 = ctx.stop.clone();
+                let handle = tokio::task::spawn_blocking(move || {
+                    while let Some(chunk) = rx.blocking_recv() {
+                        if stop_par2.is_cancelled() {
+                            return Ok(Vec::new());
+                        }
+                        enc.push_bytes(chunk);
+                    }
+                    if stop_par2.is_cancelled() {
+                        return Ok(Vec::new());
+                    }
+                    enc.finish()
+                });
+                (Some(tx), Some(handle), false, capped)
+            } else {
+                let omitted_by_ram =
+                    Par2Plan::is_omitted_by_ram(ctx.size, ctx.cfg.segment_size, ctx.cfg.par2);
+                if omitted_by_ram {
+                    tracing::warn!(
+                        file = %ctx.file_id,
+                        max_ram_bytes = ctx.cfg.par2.max_ram_bytes,
+                        segment_size = ctx.cfg.segment_size,
+                        "PAR2 omitted: max_ram_bytes cannot fit one segment-aligned recovery slice"
+                    );
+                }
+                (None, None, false, omitted_by_ram)
+            }
+        } else {
+            tracing::info!(
+                file = %ctx.file_id,
+                offset = opened.start_offset,
+                "resumed mid-file via Range; skipping PAR2 for this file"
+            );
+            (None, None, true, false)
+        }
+    } else {
+        (None, None, false, false)
+    };
+
     for idx in start_idx..ctx.total {
         wait_unpaused(ctx).await;
         if ctx.stop.is_cancelled() {
@@ -732,10 +1238,12 @@ async fn read_loop(
                 };
                 match next {
                     Some(Ok(b)) => {
-                        ctx.limits.download.acquire(b.len() as u64).await;
-                        ctx.progress
-                            .bytes_downloaded
-                            .fetch_add(b.len() as u64, Ordering::Relaxed);
+                        if !ctx.is_in_memory {
+                            ctx.limits.download.acquire(b.len() as u64).await;
+                            ctx.progress
+                                .bytes_downloaded
+                                .fetch_add(b.len() as u64, Ordering::Relaxed);
+                        }
                         raw_pos += b.len() as u64;
                         if let Some(san) = &mut sanitizer {
                             if san.try_advance_passthrough(b.len()) {
@@ -811,6 +1319,16 @@ async fn read_loop(
             sha.update(&buf);
             crc.update(&buf);
         }
+        let seg_bytes = Bytes::from(buf);
+        if let Some(tx) = &par2_tx {
+            let sent = tokio::select! {
+                r = tx.send(seg_bytes.clone()) => r.is_ok(),
+                _ = ctx.stop.cancelled() => return Err(TransferError::Cancelled),
+            };
+            if !sent {
+                par2_tx = None;
+            }
+        }
         let snapshot = (sha.snapshot(), crc.clone().finalize());
         let existing = {
             let id = ctx.file_id.clone();
@@ -874,7 +1392,7 @@ async fn read_loop(
         let job = SegJob {
             idx,
             offset: idx * seg_size,
-            data: buf,
+            data: seg_bytes,
             message_id,
             needs_stat,
             file_crc32,
@@ -890,6 +1408,7 @@ async fn read_loop(
         }
     }
     drop(job_tx);
+    drop(par2_tx);
 
     // The source must not contain more data than announced.
     let extra = if !leftover.is_empty() {
@@ -911,7 +1430,61 @@ async fn read_loop(
             got: pos,
         });
     }
-    Ok(sha.finalize_hex())
+    let (par2_volumes, par2_skipped) = match par2_handle {
+        Some(h) => match h.await {
+            Ok(Ok(vols)) => (vols, par2_skipped),
+            Ok(Err(e)) => {
+                tracing::warn!(file = %ctx.file_id, error = %e, "PAR2 finalization failed; skipping");
+                (Vec::new(), true)
+            }
+            Err(e) => {
+                tracing::warn!(file = %ctx.file_id, error = %e, "PAR2 worker panicked; skipping");
+                (Vec::new(), true)
+            }
+        },
+        None => (Vec::new(), par2_skipped),
+    };
+    Ok((sha.finalize_hex(), par2_volumes, par2_skipped, par2_capped))
+}
+
+/// Zero-disk, zero-copy in-memory [`ByteSource`] streaming a chain of `Bytes`
+/// chunks (used to post generated PAR2 volumes without copying them).
+struct MemByteSource(Vec<Bytes>);
+
+#[async_trait::async_trait]
+impl ByteSource for MemByteSource {
+    async fn open(&self, offset: u64) -> Result<OpenedStream, SourceError> {
+        let total: u64 = self.0.iter().map(|c| c.len() as u64).sum();
+        let start = offset.min(total);
+        let mut skip = start as usize;
+        let mut chunks: Vec<Result<Bytes, SourceError>> = Vec::with_capacity(self.0.len());
+        for c in &self.0 {
+            if skip >= c.len() {
+                skip -= c.len();
+                continue;
+            }
+            let slice = if skip > 0 {
+                let s = c.slice(skip..);
+                skip = 0;
+                s
+            } else {
+                c.clone()
+            };
+            if !slice.is_empty() {
+                chunks.push(Ok(slice));
+            }
+        }
+        Ok(OpenedStream {
+            start_offset: start,
+            range_supported: true,
+            validators: Validators {
+                size: Some(total),
+                ..Default::default()
+            },
+            name_hints: NameHints::default(),
+            stream: Box::pin(futures::stream::iter(chunks)),
+        })
+    }
 }
 
 async fn wait_unpaused(ctx: &Ctx) {
@@ -1156,6 +1729,9 @@ async fn post_loop(
             ctx.progress
                 .bytes_uploaded
                 .fetch_add(size, Ordering::Relaxed);
+            if let Some(sink) = &ctx.upload_sink {
+                sink.bytes_uploaded.fetch_add(size, Ordering::Relaxed);
+            }
             let id = ctx.file_id.clone();
             let idx = job.idx;
             ctx.store

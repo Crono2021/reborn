@@ -115,6 +115,12 @@ pub fn choose_publish_name(
 /// that rename obfuscated files to the job name (observed with NZBGet 26.3
 /// and its default `RenameAfterUnpack=yes`; see docs/compatibility.md).
 pub const COLLISION_WARNING: &str = "random_names_same_type";
+/// Warning emitted when PAR 2.0 generation had to be skipped for at least one
+/// file (e.g. mid-file HTTP Range resume or interrupted PAR2 posting).
+pub const PAR2_SKIPPED_WARNING: &str = "par2_skipped_on_resume";
+/// Warning emitted when `par2.max_ram_bytes` capped a file's recovery data
+/// below the requested redundancy percentage.
+pub const PAR2_CAPPED_WARNING: &str = "par2_capped_by_ram";
 
 pub fn collision_risk(originals: &[&str]) -> bool {
     if originals.len() < 2 {

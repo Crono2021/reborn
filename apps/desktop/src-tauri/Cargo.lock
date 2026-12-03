@@ -3107,6 +3107,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "reborn-par2"
+version = "0.1.9"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "serde",
+]
+
+[[package]]
 name = "reborn-protocol"
 version = "0.1.9"
 dependencies = [
@@ -3149,6 +3158,7 @@ dependencies = [
 name = "reborn-transfer"
 version = "0.1.9"
 dependencies = [
+ "async-trait",
  "bytes",
  "crc32fast",
  "futures",
@@ -3156,6 +3166,7 @@ dependencies = [
  "reborn-nntp",
  "reborn-nzb",
  "reborn-obfuscate",
+ "reborn-par2",
  "reborn-providers",
  "reborn-yenc",
  "rusqlite",

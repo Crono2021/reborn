@@ -119,6 +119,10 @@ pub struct ClaimResponse {
     pub recommended_limits: RecommendedLimits,
     /// When no job is available: suggested wait before asking again.
     pub retry_after_secs: u64,
+    /// Coordinator accepts PAR 2.0 companion `.par2` / `.vol*.par2` entries in
+    /// `CompleteRequest::nzb_xml`. Missing from older coordinators: defaults to false.
+    #[serde(default)]
+    pub accepts_par2_companions: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

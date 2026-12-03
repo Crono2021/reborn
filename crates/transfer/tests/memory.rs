@@ -69,9 +69,15 @@ fn rss() -> u64 {
         .unwrap_or(0)
 }
 
+/// Serializes both memory tests inside the same binary so their global
+/// `LIVE` / `LIVE_PEAK` allocator measurements never overlap under parallel
+/// `cargo test --test memory -- --ignored`.
+static MEM_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "large: run explicitly in release mode"]
 async fn memory_stays_bounded_for_large_files() {
+    let _guard = MEM_TEST_LOCK.lock().await;
     let gb: f64 = std::env::var("REBORN_MEM_TEST_GB")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -90,6 +96,7 @@ async fn memory_stays_bounded_for_large_files() {
         buffer_budget: BUDGET,
         nntp_connections: 8,
         newsgroups: vec!["alt.binaries.test".into()],
+        par2: Par2Config::disabled(),
         ..Default::default()
     };
     let nntp = NntpConfig::new("127.0.0.1", m.addr.port(), false)
@@ -217,5 +224,88 @@ async fn memory_stays_bounded_for_large_files() {
         streaming_growth < BUDGET + OVERHEAD + 2 * metadata_allowance,
         "streaming RSS grew by {} MB",
         streaming_growth / 1_000_000
+    );
+}
+
+/// Bounded-RAM verification with streaming PAR 2.0 enabled (5%, 32 MiB cap).
+/// Run with:
+/// `REBORN_MEM_TEST_GB=1 cargo test --release -p reborn-transfer --test memory memory_stays_bounded_with_par2_enabled -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "large (1+ GB) test with PAR2 enabled: run explicitly in release mode"]
+async fn memory_stays_bounded_with_par2_enabled() {
+    let _guard = MEM_TEST_LOCK.lock().await;
+    let gb: u64 = std::env::var("REBORN_MEM_TEST_GB")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let size = gb * 1024 * 1024 * 1024;
+    let par2_cap = 32 * 1024 * 1024;
+    let seed = 0x5A17;
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig {
+        store: StoreMode::VerifyOnly,
+        ..Default::default()
+    })
+    .await;
+    origin.add("big-par2.mkv", FileSpec::new(size, seed));
+
+    let cfg = EngineConfig {
+        buffer_budget: BUDGET,
+        nntp_connections: 8,
+        newsgroups: vec!["alt.binaries.test".into()],
+        par2: Par2Config {
+            redundancy_percent: 5,
+            max_ram_bytes: par2_cap,
+        },
+        ..Default::default()
+    };
+    let nntp = NntpConfig::new("127.0.0.1", m.addr.port(), false)
+        .with_credentials("user", Secret::new("pass"));
+    let dir = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::open(&dir.path().join("cp.db")).unwrap();
+    let e = Engine::new(cfg, nntp, store, Arc::new(Limits::unlimited())).unwrap();
+    let src = HttpByteSource::new(
+        Secret::new(origin.url("big-par2.mkv")),
+        HttpClientOptions {
+            policy: NetPolicy::LOCAL_TESTING,
+        },
+    )
+    .unwrap();
+
+    let heap_baseline = LIVE.load(Ordering::Relaxed);
+    LIVE_PEAK.store(heap_baseline, Ordering::Relaxed);
+    let out = transfer_job(
+        &e,
+        "j-par2",
+        vec![FileInput {
+            file_id: "big-par2".into(),
+            job_id: "j-par2".into(),
+            file_index: 0,
+            file_count: 1,
+            original_name: "big-par2.mkv".into(),
+            path: vec![],
+            size,
+            source: Arc::new(src),
+        }],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    assert!(!out.par2_files.is_empty());
+    let live_peak = LIVE_PEAK
+        .load(Ordering::Relaxed)
+        .saturating_sub(heap_baseline);
+    eprintln!(
+        "PAR2 memory test ({gb} GB, cap {} MB): peak live heap = {:.1} MB, par2 volumes = {}",
+        par2_cap / (1024 * 1024),
+        live_peak as f64 / (1024.0 * 1024.0),
+        out.par2_files.len()
+    );
+    let metadata_allowance = out.nzb.files[0].segments.len() as u64 * 1000;
+    assert!(
+        live_peak < BUDGET + par2_cap + 24 * 1024 * 1024 + metadata_allowance,
+        "PAR2 live heap exceeded bound: {} MB",
+        live_peak / 1_000_000
     );
 }

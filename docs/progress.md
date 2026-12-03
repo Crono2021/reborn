@@ -279,6 +279,16 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   Carga medida: 300 000 trabajos y 300 equipos → cálculo ~60 ms, 200
   peticiones simultáneas en 1 s, 13 MB de RAM.
 
+- **Generación PAR 2.0 en streaming** (D37): implementada en `crates/par2`
+  (0 dependencias externas, 0 disco, SIMD `AVX2`/`SSSE3`/`NEON` + pool por
+  núcleo, activada por defecto al 5 % con techo de 128 MiB/archivo) e integrada
+  en motor, checkpoint SQLite (`par2_sets`), worker, CLI (`--par2`,
+  `--par2-max-ram`) y coordinador (`accepts_par2_companions`). Validado con
+  `par2cmdline` 0.8.1 real (verificación y reparación de archivos MKV con
+  *slices* destruidos), pruebas E2E/coordinadas contra NNTP simulado y
+  compilación cruzada `x86_64-pc-windows-msvc`. Pendiente: validación con
+  publicación real en Usenet y ejecución nativa en Windows/x86_64.
+
 ## Pendiente (sin bloqueo)
 
 - Verificación completa de coincidencias descargando en streaming desde la UI
@@ -288,4 +298,3 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 - Modo coordinado con más de una transferencia simultánea (el modo
   independiente ya respeta `max_concurrent_jobs`, 1 por defecto; el bucle
   coordinado procesa un trabajo cada vez).
-- Generación PAR2 (fuera del MVP).

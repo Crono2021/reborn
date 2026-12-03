@@ -124,7 +124,7 @@ async fn two_workers_complete_all_jobs_once() {
     let ad = AllDebridMock::start().await;
     let origin = HttpOrigin::start().await;
     let nntp = MockNntp::start(MockNntpConfig::default()).await;
-    let sizes = [250_000u64, 410_000, 99_999, 300_001];
+    let sizes = [250_000u64, 610_000, 99_999, 300_001];
     let mut links = String::new();
     for (i, sz) in sizes.iter().enumerate() {
         let url = origin.add(&format!("f{i}"), FileSpec::new(*sz, 100 + i as u64));
@@ -177,15 +177,29 @@ async fn two_workers_complete_all_jobs_once() {
             Ok(coordinated::LoopExit::Stopped)
         ));
     }
-    let expected_articles: u64 = sizes.iter().map(|s| s.div_ceil(100_000)).sum();
-    assert_eq!(
-        nntp.article_count() as u64,
-        expected_articles,
-        "no duplicate publications"
-    );
     let catalog = c.store.catalog(None, Some("confirmed"), 100).unwrap();
     assert_eq!(catalog.len(), 4);
+    let mut expected_articles = 0u64;
+    let mut jobs_with_par2 = 0usize;
     for row in &catalog {
+        let raw = std::fs::read(
+            c._dir
+                .path()
+                .join("nzb")
+                .join(reborn_coordinator::nzb_storage::file_name(&row.nzb_id)),
+        )
+        .unwrap();
+        let xml = reborn_coordinator::nzb_storage::decode(&raw, reborn_nzb::DEFAULT_MAX_NZB_BYTES)
+            .unwrap();
+        let nzb = reborn_nzb::Nzb::parse(&xml).unwrap();
+        if nzb.files.len() >= 3 {
+            jobs_with_par2 += 1;
+        }
+        expected_articles += nzb
+            .files
+            .iter()
+            .map(|f| f.segments.len() as u64)
+            .sum::<u64>();
         let i: usize = row
             .original_name
             .trim_start_matches("file")
@@ -197,6 +211,15 @@ async fn two_workers_complete_all_jobs_once() {
             Some(synthetic::sha256_hex(100 + i as u64, sizes[i]).as_str())
         );
     }
+    assert_eq!(
+        jobs_with_par2, 1,
+        "only the 610 KB file (>= 5 segments) gets default 5% PAR2; tiny files skip disproportionate overhead"
+    );
+    assert_eq!(
+        nntp.article_count() as u64,
+        expected_articles,
+        "no duplicate publications"
+    );
     let workers = c.store.list_workers(api::now(), 300).unwrap();
     assert_eq!(workers.iter().map(|w| w.jobs_completed).sum::<i64>(), 4);
 
