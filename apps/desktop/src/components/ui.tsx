@@ -2,22 +2,14 @@
 import { ChevronDown, Eye, EyeOff, Loader2, X } from "lucide-react";
 import { type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
+import logo from "../assets/logo.png";
 
 const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(" ");
 
 export function Logo({ size = 28 }: { size?: number }) {
   return (
     <div className="flex items-center gap-2">
-      <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden>
-        <defs>
-          <linearGradient id="rb" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stopColor="#8b5cf6" />
-            <stop offset="1" stopColor="#4f46e5" />
-          </linearGradient>
-        </defs>
-        <rect width="32" height="32" rx="9" fill="url(#rb)" />
-        <path d="M10 21.5V11h6.2a4 4 0 0 1 .9 7.9L21 21.5" fill="none" stroke="#fff" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
+      <img src={logo} width={size} height={size} alt="" className="rounded-[28%] bg-white object-cover ring-1 ring-line" />
       <span className="text-[17px] font-semibold tracking-tight">reborn</span>
     </div>
   );

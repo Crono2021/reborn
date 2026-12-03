@@ -1,5 +1,7 @@
-# Builds release binaries and checksums for every platform as workflow
+# Builds release binaries and checksums for Linux and Windows as workflow
 # artifacts. It does NOT publish GitHub Releases (manual, explicit step).
+# macOS is built locally with scripts/build-macos.sh (GitHub's macOS runners
+# queue for a long time); see docs/deployment.md.
 name: Build artifacts
 
 on:
@@ -19,9 +21,6 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          # Both macOS targets in one job (one wait in the macOS queue);
-          # Intel is cross-compiled: Intel runners are retired.
-          - { os: macos-latest, target: aarch64-apple-darwin, target2: x86_64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     steps:
@@ -41,14 +40,14 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          for t in ${{ matrix.target }} ${{ matrix.target2 }}; do
+          for t in ${{ matrix.target }}; do
             rustup target add "$t"
             cargo build --release --locked --target "$t" -p reborn-cli -p reborn-coordinator
           done
       - name: Package with checksums
         shell: bash
         run: |
-          for t in ${{ matrix.target }} ${{ matrix.target2 }}; do
+          for t in ${{ matrix.target }}; do
             mkdir -p "dist/$t"
             for b in reborn reborn-coordinator; do
               f=target/$t/release/$b; [ -f "$f.exe" ] && f="$f.exe"
@@ -62,11 +61,6 @@ jobs:
         with:
           name: reborn-${{ matrix.target }}
           path: dist/${{ matrix.target }}/
-      - if: matrix.target2
-        uses: actions/upload-artifact@v4
-        with:
-          name: reborn-${{ matrix.target2 }}
-          path: dist/${{ matrix.target2 }}/
 
   desktop:
     name: Desktop app (${{ matrix.platform }})
@@ -76,8 +70,6 @@ jobs:
         include:
           - { platform: ubuntu-22.04, args: "" }
           - { platform: ubuntu-24.04-arm, args: "" }
-          - { platform: macos-latest, args: "--target aarch64-apple-darwin", target: aarch64-apple-darwin }
-          - { platform: macos-latest, args: "--target x86_64-apple-darwin", target: x86_64-apple-darwin }  # cross-compiled
           - { platform: windows-latest, args: "" }
     runs-on: ${{ matrix.platform }}
     steps:
@@ -100,7 +92,7 @@ jobs:
         with:
           workspaces: apps/desktop/src-tauri -> target
           key: ${{ matrix.platform }}-${{ matrix.target }}
-      # Builds installers (NSIS, DMG/.app, AppImage, DEB). No signing keys are
+      # Builds installers (NSIS, AppImage, DEB). No signing keys are
       # configured, so binaries are unsigned (see docs/deployment.md).
       - run: pnpm --filter @reborn/desktop tauri build ${{ matrix.args }}
       - uses: actions/upload-artifact@v4

@@ -10,6 +10,7 @@ import Jobs from "./pages/Jobs";
 import SearchPage from "./pages/Search";
 import SettingsPage from "./pages/Settings";
 import Workers from "./pages/Workers";
+import logo from "./assets/logo.png";
 
 export type Tab = "dashboard" | "jobs" | "workers" | "catalog" | "search" | "settings";
 const TABS: Tab[] = ["dashboard", "jobs", "workers", "catalog", "search", "settings"];
@@ -25,7 +26,7 @@ const ICONS: Record<Tab, typeof HomeIcon> = {
 function Brand() {
   return (
     <div className="flex items-center gap-2">
-      <div className="flex size-8 items-center justify-center rounded-lg bg-accent text-sm font-bold text-accent-fg">r</div>
+      <img src={logo} alt="" className="size-8 rounded-lg bg-white object-cover" />
       <span className="font-semibold tracking-tight">reborn</span>
     </div>
   );

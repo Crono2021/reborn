@@ -81,6 +81,24 @@ git pull && docker compose -f deploy/compose.yaml up -d --build
 Las migraciones de la base de datos se aplican automáticamente al arrancar
 (`rusqlite_migration`). Haz una copia antes de actualizar.
 
+### Sin Docker (binario + systemd)
+
+El coordinador de producción corre así: binario en
+`/usr/local/bin/reborn-coordinator`, servicio `reborn-coordinator` (usuario
+`reborn`, datos en `REBORN_COORD_DATA`, variables en
+`/etc/reborn/coordinator.env`) y Caddy delante. Para actualizar:
+
+1. Descarga el artefacto `reborn-x86_64-unknown-linux-gnu` del workflow
+   *Build artifacts* y comprueba `SHA256SUMS`.
+2. Sube el binario como `reborn-coordinator.new`.
+3. Para el servicio, copia `coordinator.db*` a una carpeta de respaldo y
+   guarda el binario anterior como `reborn-coordinator.prev`.
+4. Instala el nuevo, arranca y revisa `journalctl -u reborn-coordinator`
+   (debe decir `Database migrated to version N` y `coordinator listening`).
+
+Vuelta atrás: para el servicio, restaura `reborn-coordinator.prev` y la copia
+de la base de datos (una migración nueva no se deshace con el binario viejo).
+
 ## Recuperación tras reinicios
 
 Las asignaciones activas siguen en la base de datos; los workers renuevan sus
@@ -103,3 +121,20 @@ y `reborn coordinator join` dentro del volumen.
 
 > Estado: la imagen Docker no se ha podido construir en este equipo porque el
 > daemon de Docker no estaba en ejecución; el build está cubierto en CI.
+
+## Binarios para una versión (release)
+
+- **Linux y Windows**: workflow *Build artifacts* (`.github/workflows/build.yml`),
+  al empujar una etiqueta `v*` o a mano. Genera artefactos, no publica nada.
+- **macOS**: en local, con `scripts/build-macos.sh` en un Mac (los runners de
+  macOS de GitHub tardan mucho en asignarse). Compila Apple Silicon e Intel
+  (cruzado) y deja en `dist/release-<versión>/`:
+  `reborn-cli_<versión>_macos-{arm64,x64}.tar.gz`,
+  `reborn-desktop_<versión>_macos-{arm64,x64}.dmg` y `SHA256SUMS-macos.txt`.
+  `--skip-desktop` compila sólo CLI y coordinador.
+
+Para publicar, renombra los artefactos de CI con el mismo esquema
+(`reborn-cli_<versión>_linux-x64.tar.gz`, `reborn-desktop_<versión>_windows-x64-setup.exe`…),
+sube todo a la release y une las sumas en un único `SHA256SUMS.txt`. Los
+binarios no están firmados (instrucciones para el usuario en las notas de la
+release).
