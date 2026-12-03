@@ -296,10 +296,11 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 ## Despliegue
 
 - Repositorio público en GitHub (2026-11-29).
-- **Coordinador desplegado en Dokploy** (2026-11-29) con `deploy/compose.dokploy.yaml`:
-  contenedor *healthy*, HTTPS con Let's Encrypt, `/healthz` y panel responden 200,
-  login de administración OK (contraseña correcta 200, incorrecta 401).
-  Aún sin workers reales conectados.
+- **Coordinador de producción en la VPS** (`reborn-vps`): binario
+  `/usr/local/bin/reborn-coordinator` con el servicio systemd `reborn-coordinator`,
+  datos en `/hdd/reborn` y Caddy delante (procedimiento en docs/deployment.md,
+  «Sin Docker»). Ya no está en Dokploy; la primera prueba allí (2026-11-29, con
+  `deploy/compose.dokploy.yaml`) dio `/healthz`, panel y login correctos.
 
 - **Nombres siempre aleatorios** (D29): eliminada la opción de publicar con el
   nombre original en la app, la CLI y la configuración. Pruebas: el motor por

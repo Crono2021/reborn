@@ -83,7 +83,7 @@ Las migraciones de la base de datos se aplican automáticamente al arrancar
 
 ### Sin Docker (binario + systemd)
 
-El coordinador de producción corre así: binario en
+El coordinador de producción (VPS `reborn-vps`) corre así: binario en
 `/usr/local/bin/reborn-coordinator`, servicio `reborn-coordinator` (usuario
 `reborn`, datos en `REBORN_COORD_DATA`, variables en
 `/etc/reborn/coordinator.env`) y Caddy delante. Para actualizar:
