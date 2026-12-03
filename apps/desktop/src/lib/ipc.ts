@@ -28,7 +28,6 @@ export interface CommunityOverview {
   total_bytes_uploaded: number;
   total_jobs_completed: number;
   catalog: { done: number; active: number; pending: number };
-  /** Optional: older coordinators of this feature did not send it. */
   online_count?: number;
   online: {
     nick: string | null;
@@ -52,15 +51,20 @@ export interface RuntimeStatus {
   premium_until: number | null;
   premium_checked_at: number | null;
 }
+export type SourceKind = "alldebrid" | "usenet";
 export interface Overview {
   alldebrid_configured: boolean;
-  usenet_configured: boolean;
+  source: SourceKind | null;
+  source_configured: boolean;
+  destination_configured: boolean;
+  coordinator_joined: boolean;
   keyring_available: boolean;
-  coordinator_enabled: boolean;
   coordinator_url: string | null;
+  default_coordinator_url: string | null;
   worker_running: boolean;
   worker_error: string | null;
   worker_job: Progress | null;
+  current_file: string | null;
   availability: { state: string; until?: string; next_start?: string; resets_at?: string };
   usage: { downloaded_today: number; uploaded_today: number; active_secs_today: number; break_until: string | null; manual_pause: boolean };
   language: string;
@@ -69,7 +73,6 @@ export interface Overview {
   bytes_up_total: number;
   connections_open: number;
   connections_max: number;
-  quota: { daily_download_limit: number | null; daily_upload_limit: number | null; max_active_minutes_per_day: number | null };
   status: RuntimeStatus;
   app_version: string;
   update_available: string | null;
@@ -80,26 +83,13 @@ export interface UsenetProfile {
   port: number;
   tls: boolean;
   username: string | null;
+  /** Connections the account allows. */
   max_connections: number;
+  /** Share of them the app may use (1–100). */
+  usage_percent: number;
   newsgroups: string[];
   segment_size: number;
   ca_pem?: string | null;
-}
-export interface TimeWindow {
-  start: string;
-  end: string;
-}
-export interface SchedulePolicy {
-  break_after_job_minutes: number | null;
-  break_after_bytes: number | null;
-  break_after_active_minutes: number | null;
-  break_minutes: number | null;
-  max_active_minutes_per_day: number | null;
-  daily_download_limit: number | null;
-  daily_upload_limit: number | null;
-  allowed_windows: TimeWindow[];
-  allowed_days: string[];
-  timezone: string | null;
 }
 export interface WorkerConfig {
   version: number;
@@ -107,50 +97,44 @@ export interface WorkerConfig {
   usenet_profiles: UsenetProfile[];
   active_usenet_profile: string | null;
   limits: { download: number; upload: number; buffer_budget: number; max_concurrent_jobs: number };
-  schedule: SchedulePolicy;
+  schedule: unknown;
   coordinator: { enabled: boolean; url: string | null; worker_id: string | null; consent_at: number | null };
   output_dir: string | null;
-  /** Nick shown to the other collaborators; null = anonymous. */
   nick?: string | null;
+  source?: SourceKind | null;
+  source_usenet_profile?: string | null;
 }
-export interface TransferView {
-  id: string;
-  link: string;
-  files: [string, number | null][];
-  state: "queued" | "running" | "paused" | "completed" | "failed" | "cancelled";
-  error: string | null;
-  nzb_path: string | null;
-  warnings: string[];
-  progress: Progress;
-  started_at: number;
-}
-export interface NzbEntry {
-  name: string;
-  path: string;
-  size: number;
-  modified: number;
-  has_manifest: boolean;
+export interface UsenetCheck {
+  connected: boolean;
+  authenticated: boolean;
+  posting_allowed: boolean | null;
 }
 
 export const ipc = {
   overview: () => invoke<Overview>("overview"),
   community: () => invoke<CommunityOverview | null>("network_community"),
   getConfig: () => invoke<WorkerConfig>("get_config"),
-  saveConfig: (config: WorkerConfig) => invoke<void>("save_config", { config }),
+  saveConfig: (config: WorkerConfig, restart = false) => invoke<void>("save_config", { config, restart }),
   setSecret: (kind: "alldebrid" | "usenet", value: string, profile?: string) => invoke<void>("set_secret", { kind, value, profile }),
   checkAlldebrid: () => invoke<{ username: string; premium: boolean; premium_until: number | null }>("check_alldebrid"),
-  checkUsenet: () => invoke<{ connected: boolean; authenticated: boolean; posting_allowed: boolean | null }>("check_usenet"),
-  startTransfer: (link: string) => invoke<string>("start_transfer", { link }),
-  listTransfers: () => invoke<TransferView[]>("list_transfers"),
-  control: (id: string, action: "pause" | "resume" | "cancel") => invoke<void>("control_transfer", { id, action }),
-  listNzbs: () => invoke<NzbEntry[]>("list_nzbs"),
-  outputDir: () => invoke<string>("output_dir"),
+  checkUsenet: (role: "source" | "destination") => invoke<UsenetCheck>("check_usenet", { role }),
   setManualPause: (paused: boolean) => invoke<void>("set_manual_pause", { paused }),
   join: (url: string, token: string, name: string, consent: boolean) => invoke<string>("coordinator_join", { url, token, name, consent }),
   leave: () => invoke<void>("coordinator_leave"),
   workerStart: () => invoke<void>("worker_start"),
   workerStop: () => invoke<void>("worker_stop"),
 };
+
+/** Profile names the app uses. */
+export const PROFILE = { source: "origen", destination: "destino" } as const;
+export const DEFAULT_GROUP = "alt.binaries.flowed";
+export const DEFAULT_SEGMENT = 716800;
+export const DEFAULT_PERCENT = 75;
+
+/** Connections the app opens for an account (same rule as the backend). */
+export function effectiveConnections(max: number, percent: number): number {
+  return Math.max(1, Math.floor((Math.max(0, max) * Math.min(100, Math.max(0, percent))) / 100));
+}
 
 /**
  * Same rules as the backend (`reborn_protocol::normalize_nick`): spaces and
@@ -165,13 +149,14 @@ export function normalizeNick(raw: string): string | null | undefined {
   return s;
 }
 
-/** Speed units for the UI. Backend stores bytes/second; 0 = unlimited. */
-export const units = {
-  toBytesPerSec(v: number, unit: "KB/s" | "MB/s" | "Mbps"): number {
-    if (!v || v <= 0) return 0;
-    return Math.round(unit === "KB/s" ? v * 1e3 : unit === "MB/s" ? v * 1e6 : (v * 1e6) / 8);
-  },
-  fromBytesPerSec(b: number): { v: number; unit: "MB/s" } {
-    return { v: b ? Math.round((b / 1e6) * 100) / 100 : 0, unit: "MB/s" };
-  },
-};
+export function formatBytes(n: number): string {
+  if (!n || n < 1) return "0 B";
+  const u = ["B", "KB", "MB", "GB", "TB", "PB"];
+  const i = Math.min(u.length - 1, Math.floor(Math.log10(n) / 3));
+  const v = n / 10 ** (i * 3);
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${u[i]}`;
+}
+
+export function formatSpeed(bytesPerSec: number): string {
+  return `${formatBytes(bytesPerSec)}/s`;
+}

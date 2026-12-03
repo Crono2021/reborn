@@ -14,7 +14,13 @@ pub struct UsenetProfile {
     pub port: u16,
     pub tls: bool,
     pub username: Option<String>,
+    /// Connections the account allows (what the provider sells).
     pub max_connections: usize,
+    /// Share of `max_connections` this app may use, in percent (default 75):
+    /// leaves room for the user's own downloader and for sessions the
+    /// provider has not expired yet. Older configs without it use 100 %.
+    #[serde(default = "full_usage")]
+    pub usage_percent: u8,
     pub newsgroups: Vec<String>,
     pub segment_size: ByteSize,
     /// Private CA (PEM) for self-hosted servers; validation stays on.
@@ -23,6 +29,36 @@ pub struct UsenetProfile {
     // No `poster` / `message_id_domain` here any more: every job posts under
     // a random identity (D32). Older config files that still contain those
     // keys load fine (unknown keys are ignored) and lose them on next save.
+}
+
+fn full_usage() -> u8 {
+    100
+}
+
+/// Default share of an account's connections the app uses.
+pub const DEFAULT_USAGE_PERCENT: u8 = 75;
+
+impl UsenetProfile {
+    /// Connections the app actually opens: `max_connections × usage_percent`,
+    /// rounded down, at least 1.
+    pub fn connections(&self) -> usize {
+        (self.max_connections * usize::from(self.usage_percent.min(100)) / 100).max(1)
+    }
+
+    /// Same Usenet account (host and user), whatever the profile names.
+    pub fn same_account(&self, other: &UsenetProfile) -> bool {
+        self.host.eq_ignore_ascii_case(&other.host) && self.username == other.username
+    }
+}
+
+/// Where the content to republish comes from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    /// Hoster links through AllDebrid.
+    Alldebrid,
+    /// Existing NZBs, downloaded from a Usenet account.
+    Usenet,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -72,6 +108,14 @@ pub struct WorkerConfig {
     /// = anonymous. Stored normalized ([`reborn_protocol::normalize_nick`]).
     #[serde(default)]
     pub nick: Option<String>,
+    /// Where content comes from. `None` (configs from before this choice):
+    /// both AllDebrid links and NZBs, as before.
+    #[serde(default)]
+    pub source: Option<SourceKind>,
+    /// Usenet profile NZB articles are downloaded from. `None`: the
+    /// publishing profile (`active_usenet_profile`).
+    #[serde(default)]
+    pub source_usenet_profile: Option<String>,
 }
 
 impl Default for WorkerConfig {
@@ -86,6 +130,8 @@ impl Default for WorkerConfig {
             coordinator: CoordinatorSettings::default(),
             output_dir: None,
             nick: None,
+            source: None,
+            source_usenet_profile: None,
         }
     }
 }
@@ -210,6 +256,12 @@ impl WorkerConfig {
             if p.max_connections == 0 || p.max_connections > 100 {
                 return inv(format!("profile '{}': connections must be 1-100", p.name));
             }
+            if p.usage_percent == 0 || p.usage_percent > 100 {
+                return inv(format!(
+                    "profile '{}': the share of connections must be 1-100 %",
+                    p.name
+                ));
+            }
             if p.newsgroups.is_empty()
                 || !p.newsgroups.iter().all(|g| reborn_nzb::validate_group(g))
             {
@@ -220,6 +272,11 @@ impl WorkerConfig {
             && !self.usenet_profiles.iter().any(|p| &p.name == a)
         {
             return inv(format!("active profile '{a}' does not exist"));
+        }
+        if let Some(a) = &self.source_usenet_profile
+            && !self.usenet_profiles.iter().any(|p| &p.name == a)
+        {
+            return inv(format!("source profile '{a}' does not exist"));
         }
         self.schedule.validate().map_err(ConfigError::Invalid)?;
         if let Some(n) = &self.nick
@@ -237,6 +294,24 @@ impl WorkerConfig {
         let name = self.active_usenet_profile.as_ref()?;
         self.usenet_profiles.iter().find(|p| &p.name == name)
     }
+
+    /// Profile NZB articles are read from (the publishing one by default).
+    pub fn source_profile(&self) -> Option<&UsenetProfile> {
+        match &self.source_usenet_profile {
+            Some(name) => self.usenet_profiles.iter().find(|p| &p.name == name),
+            None => self.active_profile(),
+        }
+    }
+
+    /// Takes jobs that are hoster links (AllDebrid).
+    pub fn accepts_hoster_links(&self) -> bool {
+        self.source != Some(SourceKind::Usenet)
+    }
+
+    /// Takes jobs that are existing NZBs (downloaded over Usenet).
+    pub fn accepts_nzb_links(&self) -> bool {
+        self.source != Some(SourceKind::Alldebrid)
+    }
 }
 
 #[cfg(test)]
@@ -252,10 +327,67 @@ mod tests {
             tls: true,
             username: Some("u".into()),
             max_connections: 8,
+            usage_percent: 100,
             newsgroups: vec!["alt.binaries.test".into()],
             segment_size: ByteSize(716_800),
             ca_pem: None,
         }
+    }
+
+    #[test]
+    fn connections_use_the_configured_share_of_the_account() {
+        let mut p = profile();
+        p.max_connections = 40;
+        p.usage_percent = 75;
+        assert_eq!(p.connections(), 30);
+        p.max_connections = 1;
+        assert_eq!(p.connections(), 1, "never zero");
+        p.max_connections = 10;
+        p.usage_percent = 100;
+        assert_eq!(p.connections(), 10);
+    }
+
+    #[test]
+    fn old_configs_keep_every_connection_and_both_sources() {
+        let mut c = WorkerConfig::default();
+        c.usenet_profiles.push(profile());
+        c.active_usenet_profile = Some("main".into());
+        let mut json = serde_json::to_value(&c).unwrap();
+        json["usenet_profiles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("usage_percent");
+        json.as_object_mut().unwrap().remove("source");
+        json.as_object_mut()
+            .unwrap()
+            .remove("source_usenet_profile");
+        let old: WorkerConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(old.usenet_profiles[0].usage_percent, 100);
+        assert_eq!(old.usenet_profiles[0].connections(), 8);
+        assert!(old.accepts_hoster_links() && old.accepts_nzb_links());
+        assert_eq!(old.source_profile().unwrap().name, "main");
+    }
+
+    #[test]
+    fn a_separate_source_profile_must_exist() {
+        let mut c = WorkerConfig::default();
+        c.usenet_profiles.push(profile());
+        c.active_usenet_profile = Some("main".into());
+        c.source = Some(SourceKind::Usenet);
+        c.source_usenet_profile = Some("other".into());
+        assert!(c.validate().is_err());
+        let mut other = profile();
+        other.name = "other".into();
+        other.host = "news.source.example".into();
+        c.usenet_profiles.push(other);
+        c.validate().unwrap();
+        assert_eq!(c.source_profile().unwrap().name, "other");
+        assert!(!c.accepts_hoster_links());
+        assert!(
+            !c.source_profile()
+                .unwrap()
+                .same_account(c.active_profile().unwrap())
+        );
     }
 
     #[test]

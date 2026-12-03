@@ -73,6 +73,51 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 >   Pendiente: bajar los reintentos internos del worker
 >   (`crates/worker/src/runner.rs`).
 
+> **Validado real: AllDebrid → Vipernews → NZB (2026-12-03)** — CLI con `REBORN_HOME`
+> aislado, cuenta de 40 conexiones al 75 % (30), grupo `alt.binaries.test`, archivo
+> *Big Buck Bunny* (CC-BY, 276,13 MB) por un enlace de AllDebrid. `reborn check` confirmó
+> autenticación y permiso de publicar. Subida a ~40 MB/s, 386 segmentos, 0 reintentos.
+> `reborn download` reconstruyó el archivo desde Vipernews con el mismo SHA-256
+> (`ae510058…7658`). El número de conexiones abiertas **no se midió desde fuera** (la
+> subida duró ~7 s y el muestreo con `lsof` no las captó); el tope de 30 lo garantiza el
+> código y sus tests.
+>
+> **Validado real en modo colaborar con la `.app` nueva (2026-12-03)**: alta de 3 pasos
+> (AllDebrid → Vipernews 40 × 75 % → token de uploader) contra el coordinador desplegado,
+> con la cola vaciada y sólo *Big Buck Bunny* importado. El worker arrancó solo, cogió el
+> trabajo y publicó los 386 segmentos. Conexiones a Vipernews medidas desde fuera con
+> `lsof` cada 0,5 s: subida escalonada 1 → 11 → 17 → 22 → 28 → 30 y **máximo 30**, nunca
+> más. El NZB generado (identificadores nuevos) reconstruye el archivo con el mismo
+> SHA-256 (`ae510058…7658`).
+>
+> **Puesta a punto para colaborar (2026-12-03)** — **Simulado** (mocks) salvo que se indique:
+> - **Tope de conexiones estricto**: las reconexiones de descarga (`ConnPool::reconnect`,
+>   `body_with_retries`) cierran la sesión vieja antes de abrir la nueva; con varios
+>   trabajos a la vez el tope se reparte entre ellos.
+> - **% de conexiones por cuenta** (`usage_percent`, 75 % por defecto, configurable en la
+>   app y con `--usage-percent` en la CLI): 40 conexiones al 75 % → 30. Configs antiguas = 100 %.
+> - **"Too many connections"** (400/481/482/502 con ese texto) ya no para el worker como si
+>   fueran credenciales malas: espera y reintenta; si otras conexiones siguen publicando,
+>   la que no cabe espera sin gastar intentos (test e2e con servidor limitado a 2).
+> - Escritura del artículo con timeout por trozo (64 KiB) en vez de 60 s para todo: una
+>   subida lenta ya no se confunde con una conexión muerta. Rechazos por duplicado con backoff.
+> - Cabecera `Date:` (RFC 5536) en cada artículo. Arranque escalonado de las conexiones (100 ms).
+> - **Reanudar un NZB sin releer desde 0**: `open(offset)` empieza en el segmento que contiene
+>   el desplazamiento (comprobado con su offset yEnc). Errores de protocolo/códigos inesperados
+>   ya no se reintentan como temporales. Artículo ausente a mitad de archivo = fallo permanente
+>   sin reabrir (regresión 0.1.7: 26 relecturas en 8 min).
+> - **Origen y destino separados**: `source` (AllDebrid | Usenet) y `source_usenet_profile`;
+>   si origen y destino son la misma cuenta comparten conexiones (D35), si no, cada una usa
+>   su tope. El worker anuncia al coordinador qué puede descargar (`supports_hoster_source`,
+>   por defecto `true` para workers antiguos) y el coordinador no le da lo que no puede hacer.
+> - **App de escritorio sólo para colaborar**: alta en 3 pasos (origen, destino, token de
+>   uploader), pantalla única con estado + Pausar/Reanudar + velocidades + red, ajustes en
+>   panel lateral, errores en lenguaje claro con botón para corregirlos, arranque automático
+>   del worker y Pausar/Reanudar en la bandeja. Eliminados el modo independiente y las
+>   pestañas Transferencias/NZB/Colaborar; cuotas, descansos y horario siguen en el backend
+>   pero no en la UI. Revisada en navegador con IPC simulado (claro/oscuro/estrecho);
+>   **sin probar en la `.app` compilada**.
+
 ## Resumen por fase
 
 | Fase | Estado |

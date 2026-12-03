@@ -225,13 +225,37 @@ impl WorkerContext {
         Ok(c)
     }
 
+    /// Connections of `p` one job may open: the profile's share of the
+    /// account, divided between the transfers that may run at once (they
+    /// all use the same account).
+    fn job_connections(&self, p: &UsenetProfile) -> usize {
+        (p.connections() / self.config.limits.max_concurrent_jobs.max(1)).max(1)
+    }
+
+    /// Which jobs this worker can fetch, from its configuration: `(NZBs,
+    /// hoster links)`. NZBs need a Usenet source profile; hoster links an
+    /// AllDebrid key.
+    pub fn source_capabilities(&self) -> (bool, bool) {
+        let nzb = self.config.accepts_nzb_links() && self.config.source_profile().is_some();
+        let hoster = self.config.accepts_hoster_links()
+            && matches!(self.secrets.get(names::ALLDEBRID_API_KEY), Ok(Some(_)));
+        (nzb, hoster)
+    }
+
+    /// Profile NZB articles are downloaded from.
+    pub fn source_profile(&self) -> Result<&UsenetProfile, WorkerError> {
+        self.config
+            .source_profile()
+            .ok_or_else(|| WorkerError::NotConfigured("Usenet source profile".into()))
+    }
+
     /// `split` shares the profile's connections with an NZB download.
     fn engine(&self, split: Option<Arc<ConnectionSplit>>) -> Result<Engine, WorkerError> {
         let p = self.profile()?;
         let cfg = EngineConfig {
             segment_size: p.segment_size.0,
             buffer_budget: self.config.limits.buffer_budget.0,
-            nntp_connections: p.max_connections,
+            nntp_connections: self.job_connections(p),
             newsgroups: p.newsgroups.clone(),
             split,
             ..Default::default()
@@ -302,20 +326,31 @@ impl WorkerContext {
         let nzb_link = normalized
             .as_deref()
             .filter(|url| url.starts_with(NZBINDEX_DOWNLOAD));
-        // NZB jobs download from the same Usenet account they post to: its
-        // connections are split between both sides and rebalanced live (D35).
-        // With a single connection there is nothing to split: one reader and
-        // one poster, as before.
-        let connections = self.profile()?.max_connections;
+        // When NZB jobs download from the same Usenet account they post to,
+        // its connections are split between both sides and rebalanced live
+        // (D35). With a single connection there is nothing to split: one
+        // reader and one poster. A separate source account has its own limit.
+        let destination = self.profile()?;
+        let source_profile = match nzb_link {
+            Some(_) => Some(self.source_profile()?),
+            None => None,
+        };
+        let shared = source_profile.is_some_and(|s| s.same_account(destination));
+        let connections = self.job_connections(destination);
         let split = nzb_link
-            .filter(|_| connections >= 2)
+            .filter(|_| shared && connections >= 2)
             .map(|_| ConnectionSplit::adaptive(connections));
         let engine = self.engine(split.clone())?;
         let (source, resolved) = if let Some(nzb_link) = nzb_link {
-            let fetch = split
-                .clone()
-                .map(NzbFetch::with_split)
-                .unwrap_or(NzbFetch::SEQUENTIAL);
+            let fetch = match (&split, source_profile) {
+                (Some(split), _) => NzbFetch::with_split(Arc::clone(split)),
+                (None, Some(src)) if !shared => NzbFetch {
+                    connections: self.job_connections(src),
+                    pipeline: crate::nzb_source::DEFAULT_PIPELINE,
+                    split: None,
+                },
+                _ => NzbFetch::SEQUENTIAL,
+            };
             tokio::select! {
                 result = self.with_retries(max_attempts, || self.resolve_nzb(nzb_link, fetch.clone())) => result?,
                 _ = control.token().cancelled() => return Err(WorkerError::Transfer(TransferError::Cancelled)),
@@ -483,7 +518,7 @@ impl WorkerContext {
                 SourceError::Unsupported("expected a direct NZBIndex NZB link".into())
             })?;
         let nntp = self
-            .profile()
+            .source_profile()
             .and_then(|profile| self.nntp_config(profile))
             .map_err(|e| SourceError::Auth(e.to_string()))?;
         let http = guarded_client(NetPolicy::STRICT, reborn_providers::http::USER_AGENT)
@@ -756,7 +791,15 @@ pub async fn check_alldebrid(
 pub async fn check_usenet(
     ctx: &WorkerContext,
 ) -> Result<reborn_nntp::ConnectionCheck, WorkerError> {
-    let cfg = ctx.nntp_config(ctx.profile()?)?;
+    check_usenet_profile(ctx, ctx.profile()?).await
+}
+
+/// Connects to `profile` once (never posts) to validate it.
+pub async fn check_usenet_profile(
+    ctx: &WorkerContext,
+    profile: &UsenetProfile,
+) -> Result<reborn_nntp::ConnectionCheck, WorkerError> {
+    let cfg = ctx.nntp_config(profile)?;
     reborn_nntp::check_connection(&cfg).await.map_err(|e| {
         if e.is_account_problem() {
             WorkerError::AccountProblem(e.to_string())

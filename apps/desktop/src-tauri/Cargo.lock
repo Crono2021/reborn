@@ -3075,6 +3075,7 @@ dependencies = [
 name = "reborn-nntp"
 version = "0.1.7"
 dependencies = [
+ "jiff 1.0.3",
  "reborn-core",
  "rustls",
  "serde",

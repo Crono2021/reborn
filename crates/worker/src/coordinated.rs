@@ -179,12 +179,14 @@ impl CoordinatorClient {
         }
     }
 
-    pub async fn claim(&self) -> Result<proto::ClaimResponse, CoordError> {
+    /// Asks for a job this worker can fetch: NZBs and/or hoster links.
+    pub async fn claim(&self, nzb: bool, hoster: bool) -> Result<proto::ClaimResponse, CoordError> {
         self.post(
             "claim",
             &proto::ClaimRequest {
                 protocol_version: proto::PROTOCOL_VERSION,
-                supports_nzb_source: true,
+                supports_nzb_source: nzb,
+                supports_hoster_source: hoster,
             },
             true,
         )
@@ -389,7 +391,8 @@ pub async fn run_loop(
             sleep_or_stop(timing.idle_poll, &stop).await;
             continue;
         }
-        let claim = match client.claim().await {
+        let (nzb, hoster) = ctx.source_capabilities();
+        let claim = match client.claim(nzb, hoster).await {
             Ok(c) => {
                 ctx.status.coordinator_ok();
                 c

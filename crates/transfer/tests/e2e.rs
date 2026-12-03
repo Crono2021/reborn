@@ -714,3 +714,53 @@ async fn duplicate_looking_rejections_are_verified_with_stat() {
         vec![synthetic::sha256_hex(77, size)]
     );
 }
+
+/// An account that is already partly busy (or a server still counting old
+/// sessions) answers "502 too many connections". Before, that was taken as
+/// bad credentials and stopped the worker; now the posters that do get in
+/// carry on and the rest wait for room.
+#[tokio::test]
+async fn too_many_connections_does_not_stop_the_transfer() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig {
+        max_connections: 2,
+        ..MockNntpConfig::default()
+    })
+    .await;
+    let size = 1_234_567;
+    origin.add("busy.mkv", FileSpec::new(size, 9));
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap()); // 4 posters
+    let out = transfer_job(
+        &e,
+        "busy",
+        vec![input(&origin, "busy.mkv", size, "f1")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+    let expected = synthetic::sha256_hex(9, size);
+    let xml = out.nzb.to_xml().unwrap();
+    assert_eq!(roundtrip_sha(&m, &xml).await, vec![expected]);
+    assert_eq!(m.article_count() as u64, size.div_ceil(SEG));
+}
+
+#[test]
+fn articles_carry_a_date_header() {
+    let a = reborn_nntp::Article::new(
+        "a@b.example",
+        &["alt.binaries.test".to_string()],
+        "s",
+        "id@b.example",
+        b"x\r\n".to_vec(),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    futures::executor::block_on(a.write_dot_stuffed(&mut out)).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let date = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Date: "))
+        .expect("Date header");
+    assert!(date.ends_with(" GMT"), "{date}");
+}

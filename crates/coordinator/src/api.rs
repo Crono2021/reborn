@@ -364,10 +364,10 @@ async fn claim(
         return Err(bad("unsupported protocol version"));
     }
     let n = now();
-    let supports_nzb_source = r.supports_nzb_source;
+    let (nzb, hoster) = (r.supports_nzb_source, r.supports_hoster_source);
     let a = st
         .store
-        .run(move |s| s.claim_with_nzb_source(&id, n, supports_nzb_source))
+        .run(move |s| s.claim_with_sources(&id, n, nzb, hoster))
         .await?;
     Ok(Json(proto::ClaimResponse {
         retry_after_secs: if a.is_some() { 0 } else { 60 },

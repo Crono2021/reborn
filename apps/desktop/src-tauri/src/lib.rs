@@ -1,71 +1,40 @@
 //! Desktop shell: exposes the worker runtime to the UI as Tauri commands.
 //!
+//! The app only collaborates with a coordinator: the user configures where
+//! content comes from (AllDebrid or a Usenet account), where it is published
+//! (a Usenet account) and an uploader token; the worker then runs on its own.
+//!
 //! Security notes:
 //! * Secrets flow UI → backend only (when the user types them). No command
 //!   returns a secret; the UI only learns whether one is configured.
 //! * The coordinator cannot reach this process except through the worker's
 //!   own pull loop (no inbound ports, no remote commands).
-//! * Capabilities restrict the webview to these commands plus revealing the
-//!   NZB folder.
+//! * Capabilities restrict the webview to these commands.
 
 use reborn_core::Secret;
-use reborn_transfer::{ProgressSnapshot, TransferControl};
-use reborn_worker::config::Paths;
+use reborn_transfer::ProgressSnapshot;
+use reborn_worker::config::{Paths, SourceKind};
 use reborn_worker::runner::{self, RunObserver};
 use reborn_worker::secrets::{LayeredStore, SecretStore, names};
 use reborn_worker::{WorkerConfig, WorkerContext, coordinated};
 use serde::Serialize;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, State, WindowEvent};
+use tauri::{AppHandle, Manager, State, WindowEvent};
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 type Res<T> = Result<T, String>;
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum TState {
-    Queued,
-    Running,
-    Paused,
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-struct Transfer {
-    id: String,
-    link: String,
-    control: TransferControl,
-    observer: Arc<RunObserver>,
-    state: TState,
-    error: Option<String>,
-    nzb_path: Option<String>,
-    warnings: Vec<String>,
-    started_at: i64,
-}
-
-#[derive(Serialize)]
-struct TransferView {
-    id: String,
-    link: String,
-    files: Vec<(String, Option<u64>)>,
-    state: TState,
-    error: Option<String>,
-    nzb_path: Option<String>,
-    warnings: Vec<String>,
-    progress: ProgressSnapshot,
-    started_at: i64,
-}
+/// Coordinator offered by default in the setup (set at build time with
+/// `REBORN_DEFAULT_COORDINATOR`); the user can change it under "Advanced".
+const DEFAULT_COORDINATOR: Option<&str> = option_env!("REBORN_DEFAULT_COORDINATOR");
 
 pub struct App {
     paths: Paths,
     secrets: Arc<LayeredStore>,
     ctx: RwLock<Arc<WorkerContext>>,
-    transfers: Mutex<HashMap<String, Transfer>>,
     worker_stop: Mutex<Option<CancellationToken>>,
     worker_observer: Arc<Mutex<Option<Arc<RunObserver>>>>,
     worker_error: Arc<Mutex<Option<String>>>,
@@ -86,7 +55,6 @@ impl App {
             paths,
             secrets,
             ctx: RwLock::new(Arc::new(ctx)),
-            transfers: Mutex::new(HashMap::new()),
             worker_stop: Mutex::new(None),
             worker_observer: Arc::new(Mutex::new(None)),
             worker_error: Arc::new(Mutex::new(None)),
@@ -113,18 +81,118 @@ impl App {
         *self.ctx.write().await = Arc::new(ctx);
         Ok(())
     }
+
+    /// What is configured, from the config and the secret store.
+    fn readiness(&self, ctx: &WorkerContext) -> Res<Readiness> {
+        let has = |name: &str| -> Res<bool> { Ok(ctx.secrets.get(name).map_err(err)?.is_some()) };
+        let profile_ready = |p: Option<&reborn_worker::UsenetProfile>| -> Res<bool> {
+            Ok(match p {
+                Some(p) => p.username.is_none() || has(&names::usenet_password(&p.name))?,
+                None => false,
+            })
+        };
+        let alldebrid = has(names::ALLDEBRID_API_KEY)?;
+        let destination = profile_ready(ctx.config.active_profile())?;
+        let source_usenet = profile_ready(ctx.config.source_profile())?;
+        let source = match ctx.config.source {
+            Some(SourceKind::Alldebrid) => alldebrid,
+            Some(SourceKind::Usenet) => source_usenet,
+            None => alldebrid || source_usenet,
+        };
+        let joined = ctx.config.coordinator.enabled
+            && ctx.config.coordinator.worker_id.is_some()
+            && has(names::COORDINATOR_TOKEN)?;
+        Ok(Readiness {
+            alldebrid,
+            source,
+            destination,
+            joined,
+        })
+    }
+
+    /// Starts the coordinator pull loop if it is not running.
+    async fn start_worker(self: &Arc<Self>) -> Res<()> {
+        let mut guard = self.worker_stop.lock().await;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let ctx = self.ctx.read().await.clone();
+        let client = Arc::new(coordinated::client_for(&ctx).map_err(err)?);
+        let stop = CancellationToken::new();
+        *guard = Some(stop.clone());
+        *self.worker_error.lock().await = None;
+        let obs = Arc::clone(&self.worker_observer);
+        let werr = Arc::clone(&self.worker_error);
+        let app = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let r = coordinated::run_loop(ctx, client, stop, Default::default(), Some(obs)).await;
+            if let Err(e) = r {
+                *werr.lock().await = Some(err(e));
+            }
+            *app.worker_stop.lock().await = None;
+        });
+        Ok(())
+    }
+
+    async fn stop_worker(&self) {
+        if let Some(t) = self.worker_stop.lock().await.take() {
+            t.cancel();
+        }
+    }
+
+    /// Restarts the loop so it uses a new configuration (accounts changed).
+    async fn restart_worker(self: &Arc<Self>) -> Res<()> {
+        let was_running = self.worker_stop.lock().await.is_some();
+        self.stop_worker().await;
+        let ctx = self.ctx.read().await.clone();
+        let ready = self.readiness(&ctx)?;
+        if was_running || ready.complete() {
+            // give the old loop a moment to release its connections
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            self.start_worker().await?;
+        }
+        Ok(())
+    }
+
+    async fn set_paused(&self, paused: bool) -> Res<()> {
+        let ctx = self.ctx.read().await.clone();
+        let mut s = ctx.scheduler.lock().await;
+        s.set_manual_pause(paused);
+        if !paused {
+            s.skip_break();
+        }
+        s.save(&ctx.paths.counters_file()).map_err(err)
+    }
+}
+
+struct Readiness {
+    alldebrid: bool,
+    source: bool,
+    destination: bool,
+    joined: bool,
+}
+
+impl Readiness {
+    fn complete(&self) -> bool {
+        self.source && self.destination && self.joined
+    }
 }
 
 #[derive(Serialize)]
 struct Overview {
     alldebrid_configured: bool,
-    usenet_configured: bool,
+    source: Option<SourceKind>,
+    source_configured: bool,
+    destination_configured: bool,
+    coordinator_joined: bool,
     keyring_available: bool,
-    coordinator_enabled: bool,
     coordinator_url: Option<String>,
+    default_coordinator_url: Option<&'static str>,
     worker_running: bool,
     worker_error: Option<String>,
     worker_job: Option<ProgressSnapshot>,
+    /// Name of the file being transferred (local only, never sent).
+    current_file: Option<String>,
     availability: serde_json::Value,
     usage: serde_json::Value,
     language: String,
@@ -134,17 +202,9 @@ struct Overview {
     bytes_up_total: u64,
     connections_open: u64,
     connections_max: usize,
-    quota: Quota,
     status: reborn_worker::status::StatusSnapshot,
     app_version: &'static str,
     update_available: Option<String>,
-}
-
-#[derive(Serialize)]
-struct Quota {
-    daily_download_limit: Option<u64>,
-    daily_upload_limit: Option<u64>,
-    max_active_minutes_per_day: Option<u32>,
 }
 
 /// How often the AllDebrid premium expiry is re-checked.
@@ -153,47 +213,24 @@ const PREMIUM_REFRESH_SECS: i64 = 6 * 3600;
 #[tauri::command]
 async fn overview(app: State<'_, Arc<App>>) -> Res<Overview> {
     let ctx = app.ctx.read().await.clone();
-    let ad = ctx
-        .secrets
-        .get(names::ALLDEBRID_API_KEY)
-        .map_err(err)?
-        .is_some();
-    let us = match ctx.config.active_profile() {
-        Some(p) => {
-            p.username.is_none()
-                || ctx
-                    .secrets
-                    .get(&names::usenet_password(&p.name))
-                    .map_err(err)?
-                    .is_some()
-        }
-        None => false,
-    };
+    let ready = app.readiness(&ctx)?;
     let avail = ctx.availability().await;
     let usage = serde_json::to_value(&ctx.scheduler.lock().await.counters).map_err(err)?;
     let running = app.worker_stop.lock().await.is_some();
-    let job = app
-        .worker_observer
-        .lock()
-        .await
+    let observer = app.worker_observer.lock().await.clone();
+    let job = observer.as_ref().map(|o| o.totals());
+    let current_file = observer
         .as_ref()
-        .map(|o| o.totals());
-    let connections_open = job.map_or(0, |j| j.connections_open)
-        + app
-            .transfers
-            .lock()
-            .await
-            .values()
-            .map(|t| t.observer.totals().connections_open)
-            .sum::<u64>();
+        .and_then(|o| o.files.lock().unwrap().first().map(|(n, _)| n.clone()));
     let status = ctx.status.snapshot();
     // Refresh the premium expiry in the background, at most every 6 h.
     let stale = status
         .premium_checked_at
         .is_none_or(|t| reborn_core::now_unix() - t > PREMIUM_REFRESH_SECS);
-    if ad && stale {
+    if ready.alldebrid && ctx.config.accepts_hoster_links() && stale {
         // mark as checked now so concurrent polls do not start more checks
-        ctx.status.set_premium(status.premium.unwrap_or(false), status.premium_until);
+        ctx.status
+            .set_premium(status.premium.unwrap_or(false), status.premium_until);
         let c = Arc::clone(&ctx);
         tauri::async_runtime::spawn(async move {
             if let Ok(a) = runner::check_alldebrid(&c).await {
@@ -201,38 +238,36 @@ async fn overview(app: State<'_, Arc<App>>) -> Res<Overview> {
             }
         });
     }
-    let sched = &ctx.config.schedule;
     Ok(Overview {
-        alldebrid_configured: ad,
-        usenet_configured: us,
+        alldebrid_configured: ready.alldebrid,
+        source: ctx.config.source,
+        source_configured: ready.source,
+        destination_configured: ready.destination,
+        coordinator_joined: ready.joined,
         keyring_available: app.secrets.keyring_available(),
-        coordinator_enabled: ctx.config.coordinator.enabled,
         coordinator_url: ctx.config.coordinator.url.clone(),
+        default_coordinator_url: DEFAULT_COORDINATOR,
         worker_running: running,
         worker_error: app.worker_error.lock().await.clone(),
+        connections_open: job.map_or(0, |j| j.connections_open),
         worker_job: job,
+        current_file,
         availability: serde_json::to_value(&avail).map_err(err)?,
         usage,
         language: ctx.config.language.clone(),
-        setup_complete: ad && us,
+        setup_complete: ready.complete(),
         bytes_down_total: ctx.limits.download.total(),
         bytes_up_total: ctx.limits.upload.total(),
-        connections_open,
-        connections_max: ctx.config.active_profile().map_or(0, |p| p.max_connections),
-        quota: Quota {
-            daily_download_limit: sched.daily_download_limit.map(|b| b.0),
-            daily_upload_limit: sched.daily_upload_limit.map(|b| b.0),
-            max_active_minutes_per_day: sched.max_active_minutes_per_day,
-        },
+        connections_max: ctx.config.active_profile().map_or(0, |p| p.connections()),
         update_available: reborn_worker::status::update_available(status.network.as_ref()),
         status,
         app_version: reborn_worker::status::APP_VERSION,
     })
 }
 
-/// Collaborators, ranking and catalog progress for Home. `None` when not
-/// joined to a coordinator or when the coordinator is older. The nick is
-/// shared first if the coordinator does not have it yet.
+/// Collaborators, ranking and catalog progress. `None` when not joined to a
+/// coordinator or when the coordinator is older. The nick is shared first
+/// if the coordinator does not have it yet.
 #[tauri::command]
 async fn network_community(
     app: State<'_, Arc<App>>,
@@ -255,10 +290,20 @@ async fn get_config(app: State<'_, Arc<App>>) -> Res<WorkerConfig> {
     Ok(app.ctx.read().await.config.clone())
 }
 
+/// Saves the configuration. With `restart`, the worker is restarted so it
+/// uses new accounts right away (it only reads them when it starts).
 #[tauri::command]
-async fn save_config(app: State<'_, Arc<App>>, config: WorkerConfig) -> Res<()> {
+async fn save_config(
+    app: State<'_, Arc<App>>,
+    config: WorkerConfig,
+    restart: Option<bool>,
+) -> Res<()> {
     config.validate().map_err(err)?;
-    app.reload(config).await
+    app.reload(config).await?;
+    if restart.unwrap_or(false) {
+        app.restart_worker().await?;
+    }
+    Ok(())
 }
 
 /// Stores a secret typed by the user. `kind`: "alldebrid" | "usenet".
@@ -297,162 +342,29 @@ async fn check_alldebrid(app: State<'_, Arc<App>>) -> Res<serde_json::Value> {
     )
 }
 
+/// Checks the Usenet account of `role`: "destination" (default) or "source".
 #[tauri::command]
-async fn check_usenet(app: State<'_, Arc<App>>) -> Res<reborn_nntp::ConnectionCheck> {
-    let ctx = app.ctx.read().await.clone();
-    runner::check_usenet(&ctx).await.map_err(err)
-}
-
-#[tauri::command]
-async fn start_transfer(
+async fn check_usenet(
     app: State<'_, Arc<App>>,
-    link: String,
-) -> Res<String> {
-    // Files are always published under random names (D29): there is no
-    // per-transfer or global option to publish original names.
+    role: Option<String>,
+) -> Res<reborn_nntp::ConnectionCheck> {
     let ctx = app.ctx.read().await.clone();
-    let id = reborn_core::ids::random_name_id();
-    let control = TransferControl::new();
-    let observer = Arc::new(RunObserver::default());
-    app.transfers.lock().await.insert(
-        id.clone(),
-        Transfer {
-            id: id.clone(),
-            link: link.clone(),
-            control: control.clone(),
-            observer: Arc::clone(&observer),
-            state: TState::Running,
-            error: None,
-            nzb_path: None,
-            warnings: vec![],
-            started_at: reborn_core::now_unix(),
-        },
-    );
-    let app2 = Arc::clone(app.inner());
-    let tid = id.clone();
-    tauri::async_runtime::spawn(async move {
-        let r = ctx.run_link(&link, &control, Some(observer), 5).await;
-        let mut map = app2.transfers.lock().await;
-        if let Some(t) = map.get_mut(&tid) {
-            match r {
-                Ok(res) => {
-                    t.state = TState::Completed;
-                    t.nzb_path = Some(res.nzb_path.display().to_string());
-                    t.warnings = res.outcome.warnings.clone();
-                }
-                Err(e) if t.control.is_cancelled() => {
-                    t.state = TState::Cancelled;
-                    t.error = Some(err(e));
-                }
-                Err(e) => {
-                    t.state = TState::Failed;
-                    t.error = Some(err(e));
-                }
-            }
-        }
-    });
-    Ok(id)
-}
-
-#[tauri::command]
-async fn list_transfers(app: State<'_, Arc<App>>) -> Res<Vec<TransferView>> {
-    let map = app.transfers.lock().await;
-    let mut v: Vec<TransferView> = map
-        .values()
-        .map(|t| TransferView {
-            id: t.id.clone(),
-            link: t.link.clone(),
-            files: t.observer.files.lock().unwrap().clone(),
-            state: match t.state {
-                TState::Running if t.observer.queued.load(std::sync::atomic::Ordering::Relaxed) => {
-                    TState::Queued
-                }
-                TState::Running if t.control.is_paused() => TState::Paused,
-                ref s => s.clone(),
-            },
-            error: t.error.clone(),
-            nzb_path: t.nzb_path.clone(),
-            warnings: t.warnings.clone(),
-            progress: t.observer.totals(),
-            started_at: t.started_at,
-        })
-        .collect();
-    v.sort_by_key(|t| -t.started_at);
-    Ok(v)
-}
-
-#[tauri::command]
-async fn control_transfer(app: State<'_, Arc<App>>, id: String, action: String) -> Res<()> {
-    let map = app.transfers.lock().await;
-    let t = map.get(&id).ok_or("unknown transfer")?;
-    match action.as_str() {
-        "pause" => t.control.pause(),
-        "resume" => t.control.resume(),
-        "cancel" => t.control.cancel(),
-        _ => return Err("unknown action".into()),
+    let profile = match role.as_deref() {
+        Some("source") => ctx.source_profile(),
+        _ => ctx.profile(),
     }
-    Ok(())
-}
-
-#[derive(Serialize)]
-struct NzbEntry {
-    name: String,
-    path: String,
-    size: u64,
-    modified: i64,
-    has_manifest: bool,
-}
-
-#[tauri::command]
-async fn list_nzbs(app: State<'_, Arc<App>>) -> Res<Vec<NzbEntry>> {
-    let dir = app.ctx.read().await.output_dir();
-    let mut out = vec![];
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("nzb") {
-                continue;
-            }
-            let md = e.metadata().map_err(err)?;
-            let manifest = p.with_extension("manifest.json");
-            out.push(NzbEntry {
-                name: p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_string(),
-                path: p.display().to_string(),
-                size: md.len(),
-                modified: md
-                    .modified()
-                    .ok()
-                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0),
-                has_manifest: manifest.exists(),
-            });
-        }
-    }
-    out.sort_by_key(|e| -e.modified);
-    Ok(out)
-}
-
-#[tauri::command]
-async fn output_dir(app: State<'_, Arc<App>>) -> Res<String> {
-    Ok(app.ctx.read().await.output_dir().display().to_string())
+    .map_err(err)?;
+    runner::check_usenet_profile(&ctx, profile)
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 async fn set_manual_pause(app: State<'_, Arc<App>>, paused: bool) -> Res<()> {
-    let ctx = app.ctx.read().await.clone();
-    let mut s = ctx.scheduler.lock().await;
-    s.set_manual_pause(paused);
-    if !paused {
-        s.skip_break();
-    }
-    s.save(&ctx.paths.counters_file()).map_err(err)
+    app.set_paused(paused).await
 }
 
+/// Joins the coordinator with an uploader token and starts working.
 #[tauri::command]
 async fn coordinator_join(
     app: State<'_, Arc<App>>,
@@ -471,14 +383,13 @@ async fn coordinator_join(
         .await
         .map_err(err)?;
     app.reload(ctx.config.clone()).await?;
+    app.restart_worker().await?;
     Ok(id)
 }
 
 #[tauri::command]
 async fn coordinator_leave(app: State<'_, Arc<App>>) -> Res<()> {
-    if let Some(t) = app.worker_stop.lock().await.take() {
-        t.cancel();
-    }
+    app.stop_worker().await;
     let mut ctx = WorkerContext::open(
         app.paths.clone(),
         app.ctx.read().await.config.clone(),
@@ -491,34 +402,20 @@ async fn coordinator_leave(app: State<'_, Arc<App>>) -> Res<()> {
 
 #[tauri::command]
 async fn worker_start(app: State<'_, Arc<App>>) -> Res<()> {
-    let mut guard = app.worker_stop.lock().await;
-    if guard.is_some() {
-        return Ok(());
-    }
-    let ctx = app.ctx.read().await.clone();
-    let client = Arc::new(coordinated::client_for(&ctx).map_err(err)?);
-    let stop = CancellationToken::new();
-    *guard = Some(stop.clone());
-    *app.worker_error.lock().await = None;
-    let obs = Arc::clone(&app.worker_observer);
-    let werr = Arc::clone(&app.worker_error);
-    let app2 = Arc::clone(app.inner());
-    tauri::async_runtime::spawn(async move {
-        let r = coordinated::run_loop(ctx, client, stop, Default::default(), Some(obs)).await;
-        if let Err(e) = r {
-            *werr.lock().await = Some(err(e));
-        }
-        *app2.worker_stop.lock().await = None;
-    });
-    Ok(())
+    app.start_worker().await
 }
 
 #[tauri::command]
 async fn worker_stop(app: State<'_, Arc<App>>) -> Res<()> {
-    if let Some(t) = app.worker_stop.lock().await.take() {
-        t.cancel();
-    }
+    app.stop_worker().await;
     Ok(())
+}
+
+fn show_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -530,7 +427,7 @@ pub fn run() {
         )
         .try_init();
     let state = match App::new() {
-        Ok(s) => s,
+        Ok(s) => Arc::new(s),
         Err(e) => {
             eprintln!("cannot start: {e}");
             std::process::exit(1);
@@ -538,26 +435,46 @@ pub fn run() {
     };
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+            show_window(app)
         }))
         .plugin(tauri_plugin_opener::init())
-        .manage(Arc::new(state))
-        .setup(|app| {
-            let show = MenuItem::with_id(app, "show", "Mostrar / Show", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Salir / Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
+        .manage(Arc::clone(&state))
+        .setup(move |app| {
+            let english = tauri::async_runtime::block_on(state.ctx.read())
+                .config
+                .language
+                == "en";
+            let label = |es: &'static str, en: &'static str| if english { en } else { es };
+            let show = MenuItem::with_id(
+                app,
+                "show",
+                label("Abrir reborn", "Open reborn"),
+                true,
+                None::<&str>,
+            )?;
+            let pause =
+                MenuItem::with_id(app, "pause", label("Pausar", "Pause"), true, None::<&str>)?;
+            let resume = MenuItem::with_id(
+                app,
+                "resume",
+                label("Reanudar", "Resume"),
+                true,
+                None::<&str>,
+            )?;
+            let quit = MenuItem::with_id(app, "quit", label("Salir", "Quit"), true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &pause, &resume, &quit])?;
+            let tray_state = Arc::clone(&state);
             let mut tray = TrayIconBuilder::new()
                 .menu(&menu)
                 .tooltip("reborn")
-                .on_menu_event(|app, e| match e.id.as_ref() {
-                    "show" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
+                .on_menu_event(move |app, e| match e.id.as_ref() {
+                    "show" => show_window(app),
+                    "pause" | "resume" => {
+                        let paused = e.id.as_ref() == "pause";
+                        let s = Arc::clone(&tray_state);
+                        tauri::async_runtime::spawn(async move {
+                            let _ = s.set_paused(paused).await;
+                        });
                     }
                     "quit" => app.exit(0),
                     _ => {}
@@ -566,6 +483,16 @@ pub fn run() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            // Everything configured: start working right away.
+            let s = Arc::clone(&state);
+            tauri::async_runtime::spawn(async move {
+                let ctx = s.ctx.read().await.clone();
+                if s.readiness(&ctx).is_ok_and(|r| r.complete())
+                    && let Err(e) = s.start_worker().await
+                {
+                    tracing::warn!(error = %e, "worker did not start");
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -583,11 +510,6 @@ pub fn run() {
             set_secret,
             check_alldebrid,
             check_usenet,
-            start_transfer,
-            list_transfers,
-            control_transfer,
-            list_nzbs,
-            output_dir,
             set_manual_pause,
             coordinator_join,
             coordinator_leave,

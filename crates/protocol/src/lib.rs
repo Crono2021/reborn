@@ -90,6 +90,14 @@ pub struct ClaimRequest {
     /// Missing fields from older workers default to false.
     #[serde(default)]
     pub supports_nzb_source: bool,
+    /// Worker can resolve hoster links (it has an AllDebrid account).
+    /// Missing in older workers, which always could: defaults to true.
+    #[serde(default = "yes")]
+    pub supports_hoster_source: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

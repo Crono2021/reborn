@@ -245,6 +245,14 @@ impl Ctx {
             _ = self.stop.cancelled() => {}
         }
     }
+
+    /// Cancel-aware sleep, never longer than `backoff_max`.
+    async fn pause(&self, d: Duration) {
+        tokio::select! {
+            _ = tokio::time::sleep(d.min(self.cfg.backoff_max)) => {}
+            _ = self.stop.cancelled() => {}
+        }
+    }
 }
 
 /// Aborts the spawned tasks when dropped (cancellation safety).
@@ -409,11 +417,18 @@ impl Engine {
             })
         };
         let posters: Vec<_> = (0..self.cfg.nntp_connections)
-            .map(|_| {
+            .map(|i| {
                 let ctx = Arc::clone(&ctx);
                 let rx = Arc::clone(&job_rx);
                 let ev_tx = ev_tx.clone();
+                // Staggered start: dozens of simultaneous TLS handshakes and
+                // logins look like a flood to some providers.
+                let stagger = POSTER_STAGGER * i as u32;
                 tokio::spawn(async move {
+                    tokio::select! {
+                        _ = tokio::time::sleep(stagger) => {}
+                        _ = ctx.stop.cancelled() => return,
+                    }
                     if let Err(e) = post_loop(&ctx, rx, ev_tx.clone()).await {
                         let _ = ev_tx.send(Event::Fatal(e));
                         ctx.stop.cancel();
@@ -704,8 +719,14 @@ async fn read_loop(
                         leftover = b;
                     }
                     other => {
-                        // Stream error or premature end: reopen at `pos`.
-                        if let Some(Err(e)) = &other {
+                        // Stream error or premature end: reopen at `pos`,
+                        // unless reopening cannot help (content gone, e.g. an
+                        // NZB article missing mid-file, or an account
+                        // problem): re-reading would fail at the same place.
+                        if let Some(Err(e)) = other {
+                            if e.is_permanent() || e.is_account_problem() {
+                                return Err(TransferError::Source(e));
+                            }
                             tracing::warn!(file = %ctx.file_id, error = %e, "download interrupted");
                         }
                         reopens += 1;
@@ -912,6 +933,13 @@ impl Drop for OpenConn {
     }
 }
 
+/// Delay between the start of consecutive posters (30 connections ≈ 3 s).
+const POSTER_STAGGER: Duration = Duration::from_millis(100);
+
+/// Extra wait after the server says the account has too many connections:
+/// the sessions it still counts take a while to expire on its side.
+const CONNECTION_LIMIT_PAUSE: Duration = Duration::from_secs(10);
+
 async fn post_loop(
     ctx: &Ctx,
     jobs: Arc<AsyncMutex<mpsc::Receiver<SegJob>>>,
@@ -971,9 +999,26 @@ async fn post_loop(
                     match NntpConnection::connect(&ctx.nntp).await {
                         Ok(c) => conn = Some((c, OpenConn::new(&ctx.progress, token))),
                         Err(e) if e.is_account_problem() => return Err(e.into()),
+                        Err(e)
+                            if e.is_connection_limit()
+                                && ctx.progress.connections_open.load(Ordering::Relaxed) > 0 =>
+                        {
+                            // The account has no room for one more connection
+                            // (often sessions the server has not expired yet)
+                            // but others are posting: wait without using up
+                            // attempts. Once the others finish and close their
+                            // connections, this one gets in.
+                            tracing::debug!(error = %e, "account connection limit reached; waiting");
+                            ctx.pause(CONNECTION_LIMIT_PAUSE).await;
+                            ctx.backoff(attempt.max(1)).await;
+                            continue;
+                        }
                         Err(e) if e.is_transient() && attempt + 1 < ctx.cfg.max_post_attempts => {
                             tracing::warn!(error = %e, "NNTP connect failed, retrying");
                             attempt += 1;
+                            if e.is_connection_limit() {
+                                ctx.pause(CONNECTION_LIMIT_PAUSE).await;
+                            }
                             ctx.backoff(attempt).await;
                             continue;
                         }
@@ -1014,6 +1059,9 @@ async fn post_loop(
                         if attempt >= ctx.cfg.max_post_attempts {
                             return Err(e.into());
                         }
+                        // The article may not be visible to STAT yet right
+                        // after the server accepted it: give it time.
+                        ctx.backoff(attempt).await;
                     }
                     Err(NntpError::AmbiguousPost) => {
                         tracing::warn!(
@@ -1037,6 +1085,9 @@ async fn post_loop(
                         ctx.progress.post_retries.fetch_add(1, Ordering::Relaxed);
                         if attempt >= ctx.cfg.max_post_attempts {
                             return Err(e.into());
+                        }
+                        if e.is_connection_limit() {
+                            ctx.pause(CONNECTION_LIMIT_PAUSE).await;
                         }
                         ctx.backoff(attempt).await;
                     }

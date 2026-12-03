@@ -89,6 +89,8 @@ pub struct State {
     pub connections_active: AtomicUsize,
     pub max_concurrent_connections: AtomicUsize,
     pub bytes_received: AtomicU64,
+    /// `BODY` commands answered with an article.
+    pub bodies_served: AtomicU64,
 }
 
 pub struct MockNntp {
@@ -281,6 +283,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
             let art = st.articles.lock().unwrap().get(&id).cloned();
             match art.and_then(|a| a.body) {
                 Some(body) => {
+                    st.bodies_served.fetch_add(1, Ordering::SeqCst);
                     s.write_all(format!("222 0 <{id}>\r\n").as_bytes()).await?;
                     for l in body.split_inclusive(|&b| b == b'\n') {
                         if l.first() == Some(&b'.') {

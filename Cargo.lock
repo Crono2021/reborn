@@ -1859,6 +1859,7 @@ dependencies = [
 name = "reborn-nntp"
 version = "0.1.7"
 dependencies = [
+ "jiff",
  "reborn-core",
  "reborn-testkit",
  "reborn-yenc",

@@ -76,6 +76,9 @@ pub struct NzbByteSource {
     size: u64,
     name: String,
     yenc_name: String,
+    /// Decoded size of the first part: every part but the last has this size
+    /// in practice, which lets `open(offset)` start at the right segment.
+    part_len: u64,
     fetch: NzbFetch,
 }
 
@@ -116,6 +119,7 @@ impl NzbByteSource {
             size,
             name: name.clone(),
             yenc_name: part.name,
+            part_len: part.data.len() as u64,
             fetch: NzbFetch::default(),
         };
         Ok((source, size, name))
@@ -146,7 +150,30 @@ impl ByteSource for NzbByteSource {
             idle: Mutex::new(Vec::new()),
             split: self.fetch.split.clone(),
         });
-        let first = pool.take().await.map_err(map_nntp_error)?;
+        let mut first = pool.take().await.map_err(map_nntp_error)?;
+        // Resume at the segment that holds `offset` instead of downloading
+        // (and discarding) everything before it. Checked against the real
+        // yEnc offset of that segment; unusual NZBs with uneven parts fall
+        // back to reading from the start.
+        let mut start = 0usize;
+        let guess = offset
+            .checked_div(self.part_len)
+            .map_or(0, |i| usize::try_from(i).unwrap_or(usize::MAX))
+            .min(self.segments.len());
+        if guess > 0 && guess < self.segments.len() {
+            let segment = &self.segments[guess];
+            let body = first
+                .conn
+                .body(&segment.message_id)
+                .await
+                .map_err(map_nntp_error)?;
+            let part = decode_segment(segment, &body)?;
+            if part.offset == guess as u64 * self.part_len {
+                start = guess;
+            }
+        } else if guess == self.segments.len() && offset == self.size {
+            start = guess;
+        }
         pool.put(first).await;
         // Hands idle connections back as soon as the download share shrinks:
         // the posters may be waiting for those tokens.
@@ -163,8 +190,7 @@ impl ByteSource for NzbByteSource {
 
         // Batches of consecutive segments, fetched by up to `connections`
         // tasks at once; `buffered` hands them out in NZB order.
-        let batches: Vec<Vec<Segment>> = self
-            .segments
+        let batches: Vec<Vec<Segment>> = self.segments[start..]
             .chunks(self.fetch.pipeline)
             .map(<[Segment]>::to_vec)
             .collect();
@@ -185,8 +211,11 @@ impl ByteSource for NzbByteSource {
             pool,
             _trimmer: trimmer,
             total: self.segments.len(),
-            index: 0,
-            expected_offset: 0,
+            index: start,
+            expected_offset: start as u64 * self.part_len,
+            // The whole-file CRC can only be checked when reading from 0
+            // (each part is still checked against its own CRC).
+            check_file_crc: start == 0,
             requested_offset: offset,
             size: self.size,
             yenc_name: self.yenc_name.clone(),
@@ -235,6 +264,7 @@ impl ByteSource for NzbByteSource {
                     state.expected_crc = Some(crc);
                 }
                 if is_last
+                    && state.check_file_crc
                     && state
                         .expected_crc
                         .is_some_and(|crc| state.crc.clone().finalize() != crc)
@@ -277,6 +307,7 @@ struct State {
     total: usize,
     index: usize,
     expected_offset: u64,
+    check_file_crc: bool,
     requested_offset: u64,
     size: u64,
     yenc_name: String,
@@ -339,9 +370,8 @@ impl ConnPool {
     /// Replaces the connection of `pooled` keeping its token (the old socket
     /// is closed first, so the count never goes over the limit).
     async fn reconnect(&self, pooled: &mut Pooled) -> Result<(), NntpError> {
-        let fresh = NntpConnection::connect(&self.config);
-        let old = std::mem::replace(&mut pooled.conn, fresh.await?);
-        drop(old);
+        pooled.conn.close().await;
+        pooled.conn = NntpConnection::connect(&self.config).await?;
         Ok(())
     }
 
@@ -450,7 +480,10 @@ fn map_nntp_error(e: NntpError) -> SourceError {
         NntpError::NotFound => SourceError::Gone("NZB article missing".into()),
         NntpError::Timeout => SourceError::Temporary("NNTP request timed out".into()),
         NntpError::Io(e) => SourceError::Network(reborn_core::redact(&e.to_string())),
-        _ => SourceError::Temporary("NNTP request failed".into()),
+        e if e.is_transient() => SourceError::Temporary(reborn_core::redact(&e.to_string())),
+        // Unexpected replies or protocol violations do not fix themselves by
+        // asking again.
+        e => SourceError::Unexpected(reborn_core::redact(&e.to_string())),
     }
 }
 
@@ -637,6 +670,108 @@ mod tests {
         let mut sha = reborn_core::ResumableSha256::new();
         sha.update(&data);
         assert_eq!(reposted.sha256, sha.finalize_hex());
+    }
+
+    /// Regression (0.1.7 against usenet.farm): an article missing in the
+    /// middle of a file was treated as a dropped stream, so the engine
+    /// re-read the file from the start again and again (26 times in 8
+    /// minutes) instead of failing the job for good.
+    #[tokio::test]
+    async fn an_article_missing_mid_file_fails_the_job_without_reopening() {
+        let server = MockNntp::start(MockNntpConfig::default()).await;
+        let config = NntpConfig::new("127.0.0.1", server.addr.port(), false)
+            .with_credentials("user", Secret::new("pass"));
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i * 13 % 251) as u8).collect();
+        let file = seed(&config, &data, 10_000, "gap").await;
+        let (source, size, name) = NzbByteSource::inspect(config.clone(), file.clone())
+            .await
+            .unwrap();
+        server.remove_article(&file.segments[12].message_id);
+        let engine = Engine::new(
+            EngineConfig {
+                newsgroups: vec!["alt.binaries.test".into()],
+                segment_size: 16 * 1024,
+                max_source_reopens: 5,
+                backoff_base: std::time::Duration::from_millis(10),
+                ..EngineConfig::default()
+            },
+            config.clone(),
+            CheckpointStore::open_in_memory().unwrap(),
+            Arc::new(Limits::unlimited()),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let connections_before = server
+            .state
+            .connections_total
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let Err(e) = transfer_job(
+            &engine,
+            "gap-test",
+            vec![FileInput {
+                file_id: "gap-file".into(),
+                job_id: "gap-test".into(),
+                original_name: name,
+                path: Vec::new(),
+                file_index: 0,
+                file_count: 1,
+                size,
+                source: Arc::new(source),
+            }],
+            &TransferControl::new(),
+            &[Arc::new(Progress::default())],
+        )
+        .await
+        else {
+            panic!("a file with a missing article cannot be republished");
+        };
+        assert!(e.is_permanent(), "{e:?}");
+        assert!(!e.is_retryable(), "{e:?}");
+        // One pass (with the 1+2+4 s re-asks for the missing article), not
+        // one per reopen.
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        let opened = server
+            .state
+            .connections_total
+            .load(std::sync::atomic::Ordering::SeqCst)
+            - connections_before;
+        assert!(opened <= 8, "the source was reopened: {opened} connections");
+    }
+
+    /// Resuming at an offset starts at the segment that holds it: before,
+    /// every reopen downloaded (and threw away) the whole file up to there.
+    #[tokio::test]
+    async fn opening_at_an_offset_skips_the_segments_before_it() {
+        let server = MockNntp::start(MockNntpConfig::default()).await;
+        let config = NntpConfig::new("127.0.0.1", server.addr.port(), false)
+            .with_credentials("user", Secret::new("pass"));
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let file = seed(&config, &data, 10_000, "resume").await;
+        let (source, size, _) = NzbByteSource::inspect(config, file).await.unwrap();
+        assert_eq!(size, data.len() as u64);
+        for offset in [0u64, 9_999, 10_000, 73_456, 99_999, 100_000] {
+            let before = server
+                .state
+                .bodies_served
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let mut stream = source.open(offset).await.unwrap().stream;
+            let mut got = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, data[offset as usize..], "offset {offset}");
+            let served = server
+                .state
+                .bodies_served
+                .load(std::sync::atomic::Ordering::SeqCst)
+                - before;
+            let needed = 10 - offset / 10_000;
+            // The segments from `offset` on, plus the one that checks it.
+            assert!(
+                served <= needed + 1,
+                "offset {offset}: {served} bodies for {needed}"
+            );
+        }
     }
 
     #[tokio::test]

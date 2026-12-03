@@ -40,6 +40,8 @@ const READ_BUF: usize = 64 * 1024;
 /// ~700 KiB article into ~90 small writes/TLS records; a larger buffer keeps
 /// the socket fed between them.
 const WRITE_BUF: usize = 256 * 1024;
+/// An article is written in pieces of this size, each under `io_timeout`.
+const WRITE_PIECE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NntpConfig {
@@ -139,17 +141,46 @@ impl NntpError {
                 | NntpError::ServiceUnavailable { code: 400, .. }
                 | NntpError::AmbiguousPost
         ) || matches!(self, NntpError::PostRejected { code: 441, msg } if is_rate_limit_msg(msg))
+            || self.is_connection_limit()
+    }
+
+    /// The server refused because the account has too many connections open
+    /// (some providers say so with 400, others with 481/482/502). Transient:
+    /// the sessions it still counts expire, so back off and retry instead of
+    /// stopping the worker as if the credentials were wrong.
+    pub fn is_connection_limit(&self) -> bool {
+        match self {
+            NntpError::ServiceUnavailable { msg, .. } | NntpError::AuthFailed { msg, .. } => {
+                is_connection_limit_msg(msg)
+            }
+            _ => false,
+        }
     }
 
     /// Requires stopping the worker and informing the user.
     pub fn is_account_problem(&self) -> bool {
-        matches!(
-            self,
-            NntpError::AuthFailed { .. }
-                | NntpError::PostingNotPermitted
-                | NntpError::ServiceUnavailable { code: 502, .. }
-        )
+        !self.is_connection_limit()
+            && matches!(
+                self,
+                NntpError::AuthFailed { .. }
+                    | NntpError::PostingNotPermitted
+                    | NntpError::ServiceUnavailable { code: 502, .. }
+            )
     }
+}
+
+/// "Too many connections", "connection limit reached", "max sessions
+/// exceeded"… Deliberately narrow: a generic "limit" (e.g. a download quota)
+/// must stay an account problem.
+fn is_connection_limit_msg(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    let about_connections = ["connection", "session", "login", "logged in"]
+        .iter()
+        .any(|k| m.contains(k));
+    let over_limit = ["too many", "limit", "maximum", "max ", "exceed", "already"]
+        .iter()
+        .any(|k| m.contains(k));
+    about_connections && over_limit
 }
 
 /// Some providers signal throttling via 441/400 with a textual reason.
@@ -372,12 +403,20 @@ impl NntpConnection {
             // (~5,600 per 700 KiB article).
             let mut buf = Vec::with_capacity(article.size() as usize + 1024);
             article.write_dot_stuffed(&mut buf).await?;
-            self.stream.write_all(&buf).await?;
-            self.stream.flush().await
+            // The timeout applies to each piece, not to the whole article: a
+            // slow but moving upload (many connections sharing a thin link)
+            // must not be mistaken for a dead connection.
+            for piece in buf.chunks(WRITE_PIECE) {
+                tokio::time::timeout(self.io_timeout, self.stream.write_all(piece))
+                    .await
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+            }
+            tokio::time::timeout(self.io_timeout, self.stream.flush())
+                .await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
         };
-        match tokio::time::timeout(self.io_timeout, send).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) | Err(_) => return Err(NntpError::AmbiguousPost),
+        if send.await.is_err() {
+            return Err(NntpError::AmbiguousPost);
         }
         let r = match self.read_response().await {
             Ok(r) => r,
@@ -511,6 +550,9 @@ impl NntpConnection {
                 break;
             }
             tokio::time::sleep(Duration::from_secs(delay)).await;
+            // Close this session before opening the next one, so a retry never
+            // holds two of the account's connections at once.
+            self.close().await;
             *self = Self::connect(config).await?;
             result = self.body(message_id).await;
         }
@@ -518,6 +560,13 @@ impl NntpConnection {
     }
 
     pub async fn quit(mut self) {
+        self.close().await;
+    }
+
+    /// Ends the session (QUIT + shutdown) without consuming the connection;
+    /// it is unusable afterwards. Use it before replacing a connection so the
+    /// account never has the old and the new one open at the same time.
+    pub async fn close(&mut self) {
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
             let _ = self.command("QUIT").await;
             let _ = self.stream.shutdown().await;
@@ -642,4 +691,51 @@ pub async fn check_connection(cfg: &NntpConfig) -> Result<ConnectionCheck, NntpE
     };
     conn.quit().await;
     Ok(check)
+}
+
+#[cfg(test)]
+mod classification_tests {
+    use super::NntpError;
+
+    fn unavailable(code: u16, msg: &str) -> NntpError {
+        NntpError::ServiceUnavailable {
+            code,
+            msg: msg.into(),
+        }
+    }
+    fn auth(code: u16, msg: &str) -> NntpError {
+        NntpError::AuthFailed {
+            code,
+            msg: msg.into(),
+        }
+    }
+
+    #[test]
+    fn too_many_connections_is_transient_not_an_account_problem() {
+        for e in [
+            unavailable(502, "Too many connections from your account"),
+            unavailable(400, "connection limit reached"),
+            auth(481, "Maximum number of connections exceeded"),
+            auth(482, "Too many sessions, try again later"),
+            auth(502, "You are already logged in from too many connections"),
+        ] {
+            assert!(e.is_connection_limit(), "{e}");
+            assert!(e.is_transient(), "{e}");
+            assert!(!e.is_account_problem(), "{e}");
+        }
+    }
+
+    #[test]
+    fn real_account_problems_still_stop_the_worker() {
+        for e in [
+            auth(481, "Authentication failed"),
+            auth(482, "Account expired"),
+            unavailable(502, "Download limit reached"),
+            NntpError::PostingNotPermitted,
+        ] {
+            assert!(!e.is_connection_limit(), "{e}");
+            assert!(e.is_account_problem(), "{e}");
+            assert!(!e.is_transient(), "{e}");
+        }
+    }
 }

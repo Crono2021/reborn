@@ -1,3 +1,74 @@
 @import "tailwindcss";
-@source "../../../packages/ui/src";
 @custom-variant dark (@media (prefers-color-scheme: dark));
+
+/* Design tokens: surfaces and text switch with the system theme; the accent
+   is Tailwind's violet. Components only use these names (bg-card,
+   text-muted, border-line…), never raw slate shades. */
+:root {
+  --bg: #f5f6fa;
+  --card: #ffffff;
+  --ink: #111427;
+  --muted: #646b80;
+  --line: #e5e7ef;
+  --field: #f8f9fc;
+  --shadow: 0 1px 2px rgb(17 20 39 / 0.04), 0 8px 24px -12px rgb(17 20 39 / 0.12);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b0c13;
+    --card: #141621;
+    --ink: #eef0f7;
+    --muted: #8d93a8;
+    --line: #242838;
+    --field: #0f111a;
+    --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px -12px rgb(0 0 0 / 0.6);
+  }
+}
+
+@theme inline {
+  --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --color-bg: var(--bg);
+  --color-card: var(--card);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-field: var(--field);
+  --shadow-card: var(--shadow);
+}
+
+html,
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+input[type="range"] {
+  accent-color: var(--color-violet-600);
+}
+
+@keyframes reborn-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+.pulse-dot {
+  animation: reborn-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes reborn-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+.fade-in {
+  animation: reborn-in 0.25s ease-out both;
+}
+
+@keyframes reborn-slide {
+  from { transform: translateX(24px); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+.slide-in {
+  animation: reborn-slide 0.22s ease-out both;
+}

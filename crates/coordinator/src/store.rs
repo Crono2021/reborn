@@ -1623,11 +1623,13 @@ impl Store {
     fn next_job(
         tx: &Connection,
         supports_nzb_source: bool,
+        supports_hoster_source: bool,
     ) -> Result<Option<(String, String, i64)>, StoreError> {
-        let compatible_source = if supports_nzb_source {
-            ""
-        } else {
-            "AND normalized_link NOT LIKE 'https://nzbindex.com/download/%'"
+        let compatible_source = match (supports_nzb_source, supports_hoster_source) {
+            (true, true) => "",
+            (false, true) => "AND normalized_link NOT LIKE 'https://nzbindex.com/download/%'",
+            (true, false) => "AND normalized_link LIKE 'https://nzbindex.com/download/%'",
+            (false, false) => return Ok(None),
         };
         for only_new in [true, false] {
             let new_filter = if only_new {
@@ -1675,13 +1677,25 @@ impl Store {
         self.claim_with_nzb_source(worker_id, now, false)
     }
 
-    /// Claims a job while respecting worker support for direct NZB source URLs.
-    /// `claim` remains the conservative behavior for existing callers.
+    /// Claims a job the worker can fetch: NZBs (needs a Usenet source
+    /// account) and/or hoster links (needs AllDebrid).
     pub fn claim_with_nzb_source(
         &self,
         worker_id: &str,
         now: i64,
         supports_nzb_source: bool,
+    ) -> Result<Option<ClaimedAssignment>, StoreError> {
+        self.claim_with_sources(worker_id, now, supports_nzb_source, true)
+    }
+
+    /// Claims a job while respecting which sources the worker supports.
+    /// `claim` remains the conservative behavior for existing callers.
+    pub fn claim_with_sources(
+        &self,
+        worker_id: &str,
+        now: i64,
+        supports_nzb_source: bool,
+        supports_hoster_source: bool,
     ) -> Result<Option<ClaimedAssignment>, StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1705,7 +1719,7 @@ impl Store {
         if busy > 0 {
             return Ok(None);
         }
-        let job = Self::next_job(&tx, supports_nzb_source)?;
+        let job = Self::next_job(&tx, supports_nzb_source, supports_hoster_source)?;
         let Some((job_id, link, attempts)) = job else {
             return Ok(None);
         };
@@ -2373,5 +2387,50 @@ mod claim_capability_tests {
             .unwrap()
             .assignment;
         assert_eq!(capable.link, nzb_link);
+    }
+
+    /// A worker with only a Usenet source (no AllDebrid) must never get a
+    /// hoster link, and one with nothing usable gets nothing.
+    #[test]
+    fn usenet_only_workers_never_get_hoster_links() {
+        let store = Store::open_in_memory(QueueSettings::default()).unwrap();
+        let nzb_link = "https://nzbindex.com/download/123e4567-e89b-12d3-a456-426614174000.nzb";
+        store
+            .import_links(&format!("https://example.com/first\n{nzb_link}"), 0, 100)
+            .unwrap();
+        let worker = |name: &str| {
+            store
+                .register_worker(
+                    &store.create_enrollment_token(name, 3600, 100).unwrap(),
+                    name,
+                    "test",
+                    "0.1",
+                    100,
+                )
+                .unwrap()
+                .0
+        };
+        let nothing = worker("nothing");
+        assert!(
+            store
+                .claim_with_sources(&nothing, 100, false, false)
+                .unwrap()
+                .is_none()
+        );
+        let usenet = worker("usenet");
+        let got = store
+            .claim_with_sources(&usenet, 100, true, false)
+            .unwrap()
+            .unwrap()
+            .assignment;
+        assert_eq!(got.link, nzb_link);
+        let another = worker("another");
+        assert!(
+            store
+                .claim_with_sources(&another, 100, true, false)
+                .unwrap()
+                .is_none(),
+            "only the hoster link is left"
+        );
     }
 }

@@ -138,8 +138,12 @@ enum Setup {
         /// Newsgroup you are authorized to post to.
         #[arg(long, default_value = "alt.binaries.flowed")]
         group: String,
+        /// Connections your account allows.
         #[arg(long, default_value_t = 8)]
         connections: usize,
+        /// Share of those connections reborn may use, in percent.
+        #[arg(long, default_value_t = reborn_worker::config::DEFAULT_USAGE_PERCENT)]
+        usage_percent: u8,
         #[arg(long, default_value = "700 KiB")]
         segment_size: ByteSize,
     },
@@ -206,6 +210,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     user,
                     group,
                     connections,
+                    usage_percent,
                     segment_size,
                 },
         } => {
@@ -216,6 +221,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 tls: !no_tls,
                 username: user.clone(),
                 max_connections: connections,
+                usage_percent,
                 newsgroups: vec![group],
                 segment_size,
                 ca_pem: None,
@@ -224,7 +230,15 @@ async fn run(cli: Cli) -> Result<(), String> {
             config.usenet_profiles.push(profile);
             config.active_usenet_profile = Some(name.clone());
             config.validate().map_err(|e| e.to_string())?;
-            let pass = if user.is_some() {
+            // A password already given through the environment
+            // (`REBORN_USENET_<NAME>_PASSWORD[_FILE]`) is used as is: not
+            // asked for and not copied to the keyring.
+            let from_env = secrets
+                .env
+                .get(&names::usenet_password(&name))
+                .map_err(|e| e.to_string())?
+                .is_some();
+            let pass = if user.is_some() && !from_env {
                 Some(prompt_secret("Usenet password")?)
             } else {
                 None

@@ -67,8 +67,13 @@ impl Article {
         if !id_ok {
             return Err(ArticleError::InvalidMessageId);
         }
+        // RFC 5536 makes Date mandatory; most servers add it, strict ones
+        // reject the article (441) without it. Always UTC, never local time.
+        let date = jiff::fmt::rfc2822::DateTimePrinter::new()
+            .timestamp_to_rfc9110_string(&jiff::Timestamp::now())
+            .unwrap_or_default();
         let header_block = format!(
-            "From: {from}\r\nNewsgroups: {}\r\nSubject: {subject}\r\nMessage-ID: <{message_id}>\r\n\r\n",
+            "From: {from}\r\nNewsgroups: {}\r\nSubject: {subject}\r\nMessage-ID: <{message_id}>\r\nDate: {date}\r\n\r\n",
             newsgroups.join(",")
         )
         .into_bytes();
