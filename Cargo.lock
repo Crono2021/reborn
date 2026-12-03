@@ -1779,6 +1779,7 @@ dependencies = [
  "memory-stats",
  "reborn-core",
  "reborn-nzb",
+ "reborn-obfuscate",
  "reborn-protocol",
  "reborn-transfer",
  "reborn-worker",
@@ -1881,6 +1882,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "reborn-obfuscate"
+version = "0.1.8"
+dependencies = [
+ "crc32fast",
+ "data-encoding",
+ "reborn-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "reborn-protocol"
 version = "0.1.8"
 dependencies = [
@@ -1947,6 +1961,7 @@ dependencies = [
 name = "reborn-transfer"
 version = "0.1.8"
 dependencies = [
+ "async-trait",
  "bytes",
  "crc32fast",
  "futures",
@@ -1954,6 +1969,7 @@ dependencies = [
  "reborn-core",
  "reborn-nntp",
  "reborn-nzb",
+ "reborn-obfuscate",
  "reborn-providers",
  "reborn-testkit",
  "reborn-yenc",

@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 reborn-core = { workspace = true }
+reborn-obfuscate = { workspace = true }
 reborn-yenc = { workspace = true }
 reborn-nzb = { workspace = true }
 reborn-nntp = { workspace = true }
@@ -25,6 +26,7 @@ rusqlite = { workspace = true }
 rusqlite_migration = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 reborn-testkit = { workspace = true }
 memory-stats = { workspace = true }
 tempfile = { workspace = true }

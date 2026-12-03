@@ -44,6 +44,12 @@ fn engine(m: &MockNntp, store: CheckpointStore) -> Engine {
     .unwrap()
 }
 
+fn engine_standard(m: &MockNntp, store: CheckpointStore) -> Engine {
+    let mut cfg = engine_cfg();
+    cfg.obfuscation = ObfuscationConfig::standard();
+    Engine::new(cfg, nntp_cfg(m), store, Arc::new(Limits::unlimited())).unwrap()
+}
+
 fn input(origin: &HttpOrigin, name: &str, size: u64, file_id: &str) -> FileInput {
     let src = HttpByteSource::new(
         Secret::new(origin.url(name)),
@@ -143,12 +149,17 @@ async fn transfers_and_reconstructs_identical_bytes() {
     let snap = p.snapshot();
     assert_eq!(snap.bytes_confirmed, size);
     assert_eq!(snap.segments_confirmed, total);
-    // The default engine never publishes the original name (D29): only the
-    // random identifier plus the extension.
+    // The default engine never publishes the original name (D29) and in strong
+    // mode (D36) randomizes per-article NNTP headers so even `publish_name`
+    // only appears in the private NZB, not in NNTP article headers.
     let first = &out.nzb.files[0].segments[0].message_id;
     let headers = &m.article(first).unwrap().headers;
     assert!(!headers.contains("movie"), "headers leak the original name");
-    assert!(headers.contains(&out.files[0].record.publish_name));
+    assert!(
+        !headers.contains(&out.files[0].record.publish_name),
+        "strong mode hides publish_name from NNTP article headers"
+    );
+    assert!(xml.contains(&out.files[0].record.publish_name));
     assert!(out.files[0].record.publish_name.ends_with(".mkv"));
     assert!(!xml.contains("movie"), "NZB leaks the original name");
     assert!(m.state.max_concurrent_connections.load(Ordering::SeqCst) <= 4);
@@ -207,7 +218,7 @@ async fn each_job_posts_under_its_own_random_identity() {
     origin.add("a.part1.rar", FileSpec::new(250_000, 1));
     origin.add("a.part2.rar", FileSpec::new(150_000, 2));
     origin.add("b.mkv", FileSpec::new(120_000, 3));
-    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
+    let e = engine_standard(&m, CheckpointStore::open_in_memory().unwrap());
     let ctl = TransferControl::new();
     let mut files = vec![
         input(&origin, "a.part1.rar", 250_000, "a1"),
@@ -361,8 +372,9 @@ async fn resume_case(range_support: bool) {
         out.files[0].record.publish_name, publish_name_first,
         "random name persists across resume"
     );
-    // Articles posted before and after the interruption share one From.
-    job_poster(&m, &out.nzb);
+    // In strong mode (default), every article has its own random From/Subject,
+    // while the NZB keeps one random poster per job.
+    assert!(!out.nzb.files[0].poster.contains("reborn"));
     assert_eq!(out.files[0].posted + out.files[0].skipped, total);
     assert!(
         out.files[0].skipped >= 8,
@@ -763,4 +775,189 @@ fn articles_carry_a_date_header() {
         .find_map(|l| l.strip_prefix("Date: "))
         .expect("Date header");
     assert!(date.ends_with(" GMT"), "{date}");
+}
+
+#[tokio::test]
+async fn strong_obfuscation_randomizes_every_article_while_keeping_nzb_streamable() {
+    use std::collections::HashSet;
+
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 450_000;
+    origin.add("Pelicula.Secreta.2026.mkv", FileSpec::new(size, 42));
+
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
+    let out = transfer_job(
+        &e,
+        "job-strong",
+        vec![input(&origin, "Pelicula.Secreta.2026.mkv", size, "f1")],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+
+    let nzb_file = &out.nzb.files[0];
+    assert!(nzb_file.segments.len() >= 5);
+    // The NZB keeps the random name + .mkv extension so Stremio/Nuvio/NZBDav
+    // can stream directly.
+    assert!(nzb_file.subject.contains(".mkv"));
+    assert!(!nzb_file.subject.contains("Pelicula"));
+
+    // On Usenet, every segment must have its own unlinkable From, Subject,
+    // Message-ID domain and yEnc name (without extension or yEnc markers).
+    let mut froms = HashSet::new();
+    let mut subjects = HashSet::new();
+    let mut domains = HashSet::new();
+    let mut yenc_names = HashSet::new();
+    for seg in &nzb_file.segments {
+        let from = header(&m, &seg.message_id, "From");
+        let subj = header(&m, &seg.message_id, "Subject");
+        let domain = seg.message_id.rsplit_once('@').unwrap().1.to_string();
+        assert!(!subj.contains(".mkv"), "article subject leaked ext: {subj}");
+        assert!(
+            !subj.contains("yEnc"),
+            "article subject leaked yEnc: {subj}"
+        );
+        assert!(
+            !subj.contains(&out.files[0].record.publish_name),
+            "article subject leaked publish_name: {subj}"
+        );
+        let art = m.article(&seg.message_id).unwrap();
+        let part = reborn_yenc::decode_part(art.body.as_deref().unwrap()).unwrap();
+        assert!(
+            !part.name.contains(".mkv"),
+            "yEnc name leaked ext: {}",
+            part.name
+        );
+        assert!(froms.insert(from));
+        assert!(subjects.insert(subj));
+        assert!(domains.insert(domain));
+        assert!(yenc_names.insert(part.name));
+    }
+
+    // Rebuilding from the NZB yields exact original bytes and SHA-256.
+    let d = download_file(&nntp_cfg(&m), nzb_file, None).await.unwrap();
+    assert_eq!(d.name, out.files[0].record.publish_name);
+    assert_eq!(d.sha256, synthetic::sha256_hex(42, size));
+    assert_eq!(d.sha256, out.manifest.files[0].sha256);
+}
+
+#[tokio::test]
+async fn strong_obfuscation_sanitizes_mkv_headers_preserving_tracks_and_clusters() {
+    use reborn_providers::{ByteSource, OpenedStream, SourceError, Validators};
+
+    fn enc_id(id: u32) -> Vec<u8> {
+        let b = id.to_be_bytes();
+        let i = b.iter().position(|&x| x != 0).unwrap_or(3);
+        b[i..].to_vec()
+    }
+    fn enc_sz(len: usize) -> Vec<u8> {
+        for w in 1usize..=8 {
+            if (len as u64) <= (1u64 << (7 * w)) - 2 {
+                let v = (1u64 << (7 * w)) | (len as u64);
+                return (0..w)
+                    .map(|i| ((v >> (8 * (w - 1 - i))) & 0xFF) as u8)
+                    .collect();
+            }
+        }
+        unreachable!()
+    }
+    fn elem(id: u32, payload: &[u8]) -> Vec<u8> {
+        [enc_id(id), enc_sz(payload.len()), payload.to_vec()].concat()
+    }
+
+    struct MemSource(Vec<u8>);
+    #[async_trait::async_trait]
+    impl ByteSource for MemSource {
+        async fn open(&self, offset: u64) -> Result<OpenedStream, SourceError> {
+            let start = (offset as usize).min(self.0.len());
+            let chunks: Vec<Result<bytes::Bytes, SourceError>> = self.0[start..]
+                .chunks(16_384)
+                .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+                .collect();
+            Ok(OpenedStream {
+                start_offset: start as u64,
+                range_supported: true,
+                validators: Validators {
+                    size: Some(self.0.len() as u64),
+                    ..Default::default()
+                },
+                name_hints: Default::default(),
+                stream: Box::pin(futures::stream::iter(chunks)),
+            })
+        }
+    }
+
+    let ebml = elem(0x1A45_DFA3, &elem(0x4282, b"matroska"));
+    let info_body = [
+        elem(0x7BA9, b"Mi.Pelicula.Privada.2026.2160p-GROUP"),
+        elem(0x4D80, b"libebml v1.4.5"),
+        elem(0x5741, b"mkvmerge v86.0"),
+        elem(0x73A4, &[0xCC; 16]),
+    ]
+    .concat();
+    let crc = crc32fast::hash(&info_body);
+    let info = elem(
+        0x1549_A966,
+        &[elem(0xBF, &crc.to_le_bytes()), info_body].concat(),
+    );
+    let tracks = elem(0x1654_AE6B, b"VIDEO_HEVC_AUDIO_CASTELLANO_SUBS_FORZADOS");
+    let attachments = elem(0x1941_A469, b"SUBTITLE_FONT_TTF");
+    let cluster = elem(0x1F43_B675, &vec![0x7Au8; 250_000]);
+    let seg_body = [info, tracks.clone(), attachments.clone(), cluster.clone()].concat();
+    let mkv = [ebml, elem(0x1853_8067, &seg_body)].concat();
+
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
+    let out = transfer_job(
+        &e,
+        "job-mkv",
+        vec![FileInput {
+            file_id: "mkv-1".into(),
+            job_id: "job-mkv".into(),
+            file_index: 0,
+            file_count: 1,
+            original_name: "Mi.Pelicula.Privada.2026.mkv".into(),
+            path: vec![],
+            size: mkv.len() as u64,
+            source: Arc::new(MemSource(mkv.clone())),
+        }],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+
+    let mut rebuilt = Vec::new();
+    let d = download_file(&nntp_cfg(&m), &out.nzb.files[0], Some(&mut rebuilt))
+        .await
+        .unwrap();
+    assert_eq!(
+        rebuilt.len(),
+        mkv.len(),
+        "exact same byte length for seeking"
+    );
+    assert_eq!(d.sha256, out.manifest.files[0].sha256);
+
+    let text = String::from_utf8_lossy(&rebuilt);
+    assert!(!text.contains("Mi.Pelicula.Privada"));
+    assert!(!text.contains("mkvmerge"));
+    assert!(!text.contains("libebml"));
+    // Tracks, attachments and cluster must be untouched bit-for-bit.
+    assert!(
+        rebuilt
+            .windows(tracks.len())
+            .any(|w| w == tracks.as_slice())
+    );
+    assert!(
+        rebuilt
+            .windows(attachments.len())
+            .any(|w| w == attachments.as_slice())
+    );
+    assert!(
+        rebuilt
+            .windows(cluster.len())
+            .any(|w| w == cluster.as_slice())
+    );
 }

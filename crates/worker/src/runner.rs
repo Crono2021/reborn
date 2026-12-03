@@ -258,6 +258,7 @@ impl WorkerContext {
             nntp_connections: self.job_connections(p),
             newsgroups: p.newsgroups.clone(),
             split,
+            obfuscation: self.config.obfuscation,
             ..Default::default()
         };
         Ok(Engine::new(

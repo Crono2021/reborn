@@ -31,6 +31,7 @@ use futures::StreamExt;
 use reborn_core::{ResumableSha256, Sha256State};
 use reborn_nntp::{Article, NntpConfig, NntpConnection, NntpError};
 use reborn_nzb::{NzbFile, Segment};
+use reborn_obfuscate::{MkvSanitizer, ObfuscationConfig};
 use reborn_providers::{ByteSource, SourceError};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -59,6 +60,8 @@ pub struct EngineConfig {
     /// Shares `nntp_connections` with a download that also uses the Usenet
     /// account (NZB sources): only `split.upload` posters run at a time.
     pub split: Option<Arc<ConnectionSplit>>,
+    /// Per-article header obfuscation and streaming container sanitization.
+    pub obfuscation: ObfuscationConfig,
 }
 
 impl Default for EngineConfig {
@@ -74,6 +77,7 @@ impl Default for EngineConfig {
             backoff_base: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
             split: None,
+            obfuscation: ObfuscationConfig::default(),
         }
     }
 }
@@ -220,8 +224,10 @@ struct Ctx {
     progress: Arc<Progress>,
     file_id: String,
     publish_name: String,
-    /// Random `From:` and Message-ID domain of this job.
+    /// Random `From:`, Message-ID domain and private obfuscation seed of this job.
     identity: PosterIdentity,
+    /// Newsgroups used for this file (single picked group when rotating in strong mode).
+    groups: Vec<String>,
     file_index: usize,
     file_count: usize,
     size: u64,
@@ -349,6 +355,16 @@ impl Engine {
         progress.total_bytes.store(rec.size, Ordering::Relaxed);
         progress.total_segments.store(total, Ordering::Relaxed);
 
+        let groups = if self.cfg.obfuscation.is_per_article() && self.cfg.newsgroups.len() > 1 {
+            identity
+                .obfuscation_seed
+                .pick_group(&rec.file_id, &self.cfg.newsgroups)
+                .map(|g| vec![g.to_string()])
+                .unwrap_or_else(|| self.cfg.newsgroups.clone())
+        } else {
+            self.cfg.newsgroups.clone()
+        };
+
         let ctx = Arc::new(Ctx {
             cfg: self.cfg.clone(),
             nntp: self.nntp.clone(),
@@ -360,6 +376,7 @@ impl Engine {
             file_id: rec.file_id.clone(),
             publish_name: rec.publish_name.clone(),
             identity,
+            groups,
             file_index: input.file_index,
             file_count: input.file_count,
             size: rec.size,
@@ -575,7 +592,7 @@ fn build_nzb_file(ctx: &Ctx, segs: &[SegmentRecord]) -> NzbFile {
             1,
             ctx.total as u32,
         ),
-        groups: ctx.cfg.newsgroups.clone(),
+        groups: ctx.groups.clone(),
         segments: segs
             .iter()
             .map(|s| Segment {
@@ -686,8 +703,11 @@ async fn read_loop(
 
     let cost = ctx.cfg.segment_cost_kib();
     let mut pos = opened.start_offset;
+    let mut raw_pos = opened.start_offset;
     let mut leftover = Bytes::new();
     let mut reopens = 0u32;
+    let mut sanitizer = (ctx.cfg.obfuscation.should_sanitize_media() && opened.start_offset == 0)
+        .then(|| MkvSanitizer::new(ctx.identity.obfuscation_seed.media_uid(&ctx.file_id)));
 
     for idx in start_idx..ctx.total {
         wait_unpaused(ctx).await;
@@ -716,10 +736,33 @@ async fn read_loop(
                         ctx.progress
                             .bytes_downloaded
                             .fetch_add(b.len() as u64, Ordering::Relaxed);
-                        leftover = b;
+                        raw_pos += b.len() as u64;
+                        if let Some(san) = &mut sanitizer {
+                            if san.try_advance_passthrough(b.len()) {
+                                leftover = b;
+                            } else {
+                                let mut out = Vec::with_capacity(b.len());
+                                san.push(&b, &mut out);
+                                leftover = Bytes::from(out);
+                            }
+                        } else {
+                            leftover = b;
+                        }
                     }
                     other => {
-                        // Stream error or premature end: reopen at `pos`,
+                        // On clean EOF, flush any trailing bytes buffered by the
+                        // container sanitizer before checking for truncation.
+                        if other.is_none()
+                            && let Some(san) = &mut sanitizer
+                        {
+                            let mut tail = Vec::new();
+                            san.finish(&mut tail);
+                            if !tail.is_empty() {
+                                leftover = Bytes::from(tail);
+                                continue;
+                            }
+                        }
+                        // Stream error or premature end: reopen at `raw_pos`,
                         // unless reopening cannot help (content gone, e.g. an
                         // NZB article missing mid-file, or an account
                         // problem): re-reading would fail at the same place.
@@ -737,8 +780,8 @@ async fn read_loop(
                             });
                         }
                         ctx.backoff(reopens - 1).await;
-                        let o = open_source(ctx, &source, pos).await?;
-                        if o.start_offset != pos {
+                        let o = open_source(ctx, &source, raw_pos).await?;
+                        if o.start_offset != raw_pos {
                             // Cannot continue mid-file without ranges; the
                             // file-level retry resumes from the checkpoint.
                             return Err(TransferError::Truncated {
@@ -803,7 +846,15 @@ async fn read_loop(
             }
             Some(s) => (s.message_id, true),
             None => {
-                let mid = reborn_core::ids::new_message_id(&ctx.identity.message_id_domain)
+                let domain = if ctx.cfg.obfuscation.is_per_article() {
+                    ctx.identity
+                        .obfuscation_seed
+                        .article_metadata(&ctx.file_id, idx)
+                        .message_id_domain
+                } else {
+                    ctx.identity.message_id_domain.clone()
+                };
+                let mid = reborn_core::ids::new_message_id(&domain)
                     .map_err(|e| TransferError::Config(e.to_string()))?;
                 let seg = SegmentRecord {
                     idx,
@@ -874,11 +925,19 @@ async fn wait_unpaused(ctx: &Ctx) {
 }
 
 fn build_article(ctx: &Ctx, job: &SegJob) -> Result<Article, TransferError> {
+    let per_article = ctx.cfg.obfuscation.is_per_article().then(|| {
+        ctx.identity
+            .obfuscation_seed
+            .article_metadata(&ctx.file_id, job.idx)
+    });
+    let yenc_name = per_article
+        .as_ref()
+        .map_or(ctx.publish_name.as_str(), |m| m.yenc_name.as_str());
     let mut body = Vec::new();
     reborn_yenc::encode_part(
         &job.data,
         &reborn_yenc::PartHeader {
-            name: &ctx.publish_name,
+            name: yenc_name,
             part: job.idx as u32 + 1,
             total: ctx.total as u32,
             file_size: ctx.size,
@@ -889,21 +948,21 @@ fn build_article(ctx: &Ctx, job: &SegJob) -> Result<Article, TransferError> {
         &mut body,
     )
     .map_err(|e| TransferError::Config(format!("yEnc: {e}")))?;
-    let subject = naming::subject(
-        &ctx.publish_name,
-        ctx.file_index,
-        ctx.file_count,
-        job.idx as u32 + 1,
-        ctx.total as u32,
-    );
-    Article::new(
-        &ctx.identity.poster,
-        &ctx.cfg.newsgroups,
-        &subject,
-        &job.message_id,
-        body,
-    )
-    .map_err(|e| TransferError::Config(e.to_string()))
+    let (poster, subject) = match &per_article {
+        Some(m) => (m.poster.as_str(), m.subject.clone()),
+        None => (
+            ctx.identity.poster.as_str(),
+            naming::subject(
+                &ctx.publish_name,
+                ctx.file_index,
+                ctx.file_count,
+                job.idx as u32 + 1,
+                ctx.total as u32,
+            ),
+        ),
+    };
+    Article::new(poster, &ctx.groups, &subject, &job.message_id, body)
+        .map_err(|e| TransferError::Config(e.to_string()))
 }
 
 fn is_duplicate_rejection(e: &NntpError) -> bool {

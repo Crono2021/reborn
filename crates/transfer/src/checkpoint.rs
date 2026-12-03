@@ -13,6 +13,7 @@
 //!   `orphan_segments` (they may still exist on Usenet).
 
 use reborn_core::Sha256State;
+use reborn_obfuscate::ObfuscationSeed;
 use reborn_providers::Validators;
 use rusqlite::{Connection, OptionalExtension, params};
 use rusqlite_migration::{M, Migrations};
@@ -71,6 +72,11 @@ CREATE TABLE job_identity (
     message_id_domain TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+"#,
+    // D36: private per-job seed for deterministic per-article obfuscation and
+    // container metadata sanitization across retries and resumes.
+    r#"
+ALTER TABLE job_identity ADD COLUMN obfuscation_seed TEXT;
 "#,
 ];
 
@@ -144,6 +150,7 @@ pub struct SegmentRecord {
 pub struct PosterIdentity {
     pub poster: String,
     pub message_id_domain: String,
+    pub obfuscation_seed: ObfuscationSeed,
 }
 
 impl PosterIdentity {
@@ -152,6 +159,7 @@ impl PosterIdentity {
         Self {
             poster: reborn_core::ids::random_poster(&message_id_domain),
             message_id_domain,
+            obfuscation_seed: ObfuscationSeed::random(),
         }
     }
 }
@@ -243,22 +251,43 @@ impl CheckpointStore {
         candidate: &PosterIdentity,
     ) -> Result<PosterIdentity, StoreError> {
         let conn = self.conn.lock().unwrap();
+        let seed_hex = candidate.obfuscation_seed.to_hex();
         conn.execute(
-            "INSERT INTO job_identity (job_id, poster, message_id_domain, created_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO job_identity (job_id, poster, message_id_domain, obfuscation_seed, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(job_id) DO NOTHING",
-            params![job_id, candidate.poster, candidate.message_id_domain, now()],
+            params![
+                job_id,
+                candidate.poster,
+                candidate.message_id_domain,
+                seed_hex,
+                now()
+            ],
         )?;
-        Ok(conn.query_row(
-            "SELECT poster, message_id_domain FROM job_identity WHERE job_id = ?1",
-            [job_id],
-            |r| {
-                Ok(PosterIdentity {
-                    poster: r.get(0)?,
-                    message_id_domain: r.get(1)?,
-                })
-            },
-        )?)
+        // Backfill rows created before migration 3.
+        conn.execute(
+            "UPDATE job_identity SET obfuscation_seed = ?1
+             WHERE job_id = ?2 AND obfuscation_seed IS NULL",
+            params![seed_hex, job_id],
+        )?;
+        let (poster, message_id_domain, stored_seed): (String, String, Option<String>) =
+            conn.query_row(
+                "SELECT poster, message_id_domain, obfuscation_seed FROM job_identity WHERE job_id = ?1",
+                [job_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+        let obfuscation_seed = stored_seed
+            .as_deref()
+            .ok_or_else(|| StoreError::Corrupt("missing obfuscation_seed".into()))
+            .and_then(|h| {
+                ObfuscationSeed::from_hex(h)
+                    .map_err(|e| StoreError::Corrupt(format!("obfuscation_seed: {e}")))
+            })?;
+        Ok(PosterIdentity {
+            poster,
+            message_id_domain,
+            obfuscation_seed,
+        })
     }
 
     pub fn file(&self, file_id: &str) -> Result<Option<FileRecord>, StoreError> {
@@ -647,5 +676,35 @@ mod tests {
         assert_eq!(s.segment("f1", 0).unwrap().unwrap().message_id, "m0@x");
         let id = PosterIdentity::random();
         assert_eq!(s.job_identity("j1", &id).unwrap(), id);
+    }
+
+    #[test]
+    fn database_from_d32_backfills_obfuscation_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cp.db");
+        {
+            // Schema as created by D32 (migrations 0 and 1, no obfuscation_seed column).
+            let mut conn = Connection::open(&p).unwrap();
+            Migrations::new(vec![M::up(MIGRATIONS[0]), M::up(MIGRATIONS[1])])
+                .to_latest(&mut conn)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO job_identity (job_id, poster, message_id_domain, created_at)
+                 VALUES ('j1', 'abc@xyz.net', 'xyz.net', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let s = CheckpointStore::open(&p).unwrap();
+        let candidate = PosterIdentity::random();
+        let loaded = s.job_identity("j1", &candidate).unwrap();
+        assert_eq!(loaded.poster, "abc@xyz.net");
+        assert_eq!(loaded.message_id_domain, "xyz.net");
+        assert_eq!(loaded.obfuscation_seed, candidate.obfuscation_seed);
+        // Subsequent calls keep the backfilled seed.
+        assert_eq!(
+            s.job_identity("j1", &PosterIdentity::random()).unwrap(),
+            loaded
+        );
     }
 }
