@@ -133,6 +133,30 @@ export interface RuntimeStatus {
   premium_checked_at: number | null;
 }
 export type SourceKind = "alldebrid" | "usenet";
+/** Why the worker may or may not work now (timestamps are RFC 3339). */
+export type Availability =
+  | { state: "available" }
+  | { state: "paused" }
+  | { state: "resting"; until: string }
+  | { state: "outside_schedule"; next_start: string | null }
+  | { state: "quota_reached"; resets_at: string }
+  | { state: "upload_cap_reached"; limit: number };
+export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+export const DAYS: Day[] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+/** Mirrors `SchedulePolicy` (crates/worker/src/schedule.rs). Sizes are bytes, times "HH:MM:SS". */
+export interface SchedulePolicy {
+  break_after_job_minutes?: number | null;
+  break_after_bytes?: number | null;
+  break_after_active_minutes?: number | null;
+  break_minutes?: number | null;
+  max_active_minutes_per_day?: number | null;
+  daily_download_limit?: number | null;
+  daily_upload_limit?: number | null;
+  stop_after_upload?: number | null;
+  allowed_windows?: { start: string; end: string }[];
+  allowed_days?: Day[];
+  timezone?: string | null;
+}
 export interface Overview {
   alldebrid_configured: boolean;
   source: SourceKind | null;
@@ -146,8 +170,8 @@ export interface Overview {
   worker_error: string | null;
   worker_job: Progress | null;
   current_file: string | null;
-  availability: { state: string; until?: string; next_start?: string; resets_at?: string };
-  usage: { downloaded_today: number; uploaded_today: number; active_secs_today: number; break_until: string | null; manual_pause: boolean };
+  availability: Availability;
+  usage: { downloaded_today: number; uploaded_today: number; active_secs_today: number; break_until: string | null; manual_pause: boolean; uploaded_since_reset?: number };
   language: string;
   setup_complete: boolean;
   bytes_down_total: number;
@@ -194,7 +218,7 @@ export interface WorkerConfig {
   usenet_profiles: UsenetProfile[];
   active_usenet_profile: string | null;
   limits: { download: number; upload: number; buffer_budget: number; max_concurrent_jobs: number };
-  schedule: unknown;
+  schedule: SchedulePolicy;
   coordinator: { enabled: boolean; url: string | null; worker_id: string | null; consent_at: number | null };
   output_dir: string | null;
   nick?: string | null;
@@ -216,6 +240,7 @@ export const ipc = {
   checkAlldebrid: () => call<{ username: string; premium: boolean; premium_until: number | null }>("check_alldebrid"),
   checkUsenet: (role: "source" | "destination", profile?: string) => call<UsenetCheck>("check_usenet", { role, profile }),
   setManualPause: (paused: boolean) => call<void>("set_manual_pause", { paused }),
+  resetUploadCap: () => call<void>("reset_upload_cap"),
   join: (url: string, token: string, name: string, consent: boolean) => call<string>("coordinator_join", { url, token, name, consent }),
   leave: () => call<void>("coordinator_leave"),
   workerStart: () => call<void>("worker_start"),

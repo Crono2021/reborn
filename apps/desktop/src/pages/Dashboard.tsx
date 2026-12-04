@@ -1,12 +1,12 @@
 // The one screen: what the app is doing, one main button, and the network.
-import { AlertTriangle, ArrowDown, ArrowDownUp, ArrowUp, Moon, Pause, Play, Plug, Radio, RotateCw, Search, Server, Settings2, Trophy, Users } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowDownUp, ArrowUp, ChevronLeft, ChevronRight, Flag, Moon, Pause, Play, Plug, Radio, RotateCw, Search, Server, Settings2, Trophy, Users } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card, Logo, Notice, ProgressBar } from "../components/ui";
 import { explainStatus, type FixTarget } from "../lib/errors";
 import { formatBytes, formatSpeed, ipc, isWeb, openExternal, type CommunityOverview, type Overview } from "../lib/ipc";
 
-type State = "uploading" | "waiting" | "paused" | "resting" | "stopped" | "problem";
+type State = "uploading" | "waiting" | "paused" | "resting" | "capped" | "stopped" | "problem";
 
 /** Upload/download speed from the totals of consecutive polls (smoothed). */
 function useSpeeds(ov: Overview) {
@@ -30,6 +30,7 @@ function stateOf(ov: Overview, up: number): State {
   if (ov.worker_error && !ov.worker_running) return "problem";
   if (ov.usage.manual_pause) return "paused";
   if (!ov.worker_running) return "stopped";
+  if (ov.availability.state === "upload_cap_reached") return "capped";
   if (ov.availability.state !== "available") return "resting";
   if (ov.worker_job && (ov.connections_open > 0 || up > 0)) return "uploading";
   return "waiting";
@@ -40,9 +41,36 @@ const stateStyle: Record<State, { icon: typeof Radio; ring: string; dot: string 
   waiting: { icon: Search, ring: "from-sky-400 to-violet-500", dot: "bg-sky-500" },
   paused: { icon: Pause, ring: "from-slate-400 to-slate-500", dot: "bg-slate-400" },
   resting: { icon: Moon, ring: "from-indigo-400 to-slate-500", dot: "bg-indigo-400" },
+  capped: { icon: Flag, ring: "from-emerald-400 to-teal-500", dot: "bg-emerald-500" },
   stopped: { icon: Plug, ring: "from-slate-400 to-slate-500", dot: "bg-slate-400" },
   problem: { icon: AlertTriangle, ring: "from-amber-400 to-red-500", dot: "bg-red-500" },
 };
+
+/** "at 09:00" today, "on Monday at 09:00" another day. */
+function useWhen() {
+  const { t, i18n } = useTranslation();
+  return (iso: string | null | undefined) => {
+    if (!iso) return "";
+    const d = new Date(iso);
+    const time = d.toLocaleTimeString(i18n.language, { hour: "2-digit", minute: "2-digit" });
+    if (d.toDateString() === new Date().toDateString()) return t("dash.at", { time });
+    return t("dash.onAt", { day: d.toLocaleDateString(i18n.language, { weekday: "long" }), time });
+  };
+}
+
+/** Why the worker is not working now, when the schedule or a limit stops it. */
+function useWhy(ov: Overview) {
+  const { t } = useTranslation();
+  const when = useWhen();
+  const a = ov.availability;
+  switch (a.state) {
+    case "resting": return t("dash.why.resting", { t: when(a.until) });
+    case "outside_schedule": return a.next_start ? t("dash.why.outside_schedule", { t: when(a.next_start) }) : t("dash.why.outside_never");
+    case "quota_reached": return t("dash.why.quota_reached", { t: when(a.resets_at) });
+    case "upload_cap_reached": return t("dash.why.upload_cap_reached", { size: formatBytes(a.limit) });
+    default: return null;
+  }
+}
 
 export default function Dashboard({ ov, onSettings }: { ov: Overview; onSettings: (focus?: FixTarget) => void }) {
   const { t } = useTranslation();
@@ -51,11 +79,14 @@ export default function Dashboard({ ov, onSettings }: { ov: Overview; onSettings
   const [busy, setBusy] = useState(false);
   const style = stateStyle[state];
   const Icon = style.icon;
+  const why = useWhy(ov);
 
   async function primary() {
     setBusy(true);
     try {
-      if (state === "paused") {
+      if (state === "capped") {
+        await ipc.resetUploadCap();
+      } else if (state === "paused") {
         await ipc.setManualPause(false);
         if (!ov.worker_running) await ipc.workerStart();
       } else if (state === "stopped" || state === "problem") {
@@ -67,8 +98,8 @@ export default function Dashboard({ ov, onSettings }: { ov: Overview; onSettings
       setBusy(false);
     }
   }
-  const primaryLabel = state === "paused" ? t("dash.resume") : state === "stopped" ? t("dash.start") : state === "problem" ? t("dash.retry") : t("dash.pause");
-  const primaryIcon = state === "paused" || state === "stopped" ? <Play size={16} /> : state === "problem" ? <RotateCw size={16} /> : <Pause size={16} />;
+  const primaryLabel = state === "capped" ? t("dash.resetCap") : state === "paused" ? t("dash.resume") : state === "stopped" ? t("dash.start") : state === "problem" ? t("dash.retry") : t("dash.pause");
+  const primaryIcon = state === "paused" || state === "stopped" || state === "capped" ? <Play size={16} /> : state === "problem" ? <RotateCw size={16} /> : <Pause size={16} />;
 
   const job = ov.worker_job;
   const jobFraction = job && job.total_bytes > 0 ? job.bytes_confirmed / job.total_bytes : 0;
@@ -100,8 +131,10 @@ export default function Dashboard({ ov, onSettings }: { ov: Overview; onSettings
             <span className={`absolute -right-1 -top-1 h-3.5 w-3.5 rounded-full border-2 border-card ${style.dot} ${state === "uploading" || state === "waiting" ? "pulse-dot" : ""}`} />
           </div>
           <div className="min-w-0 flex-1">
-            <h1 className="text-2xl font-semibold tracking-tight">{t(`dash.states.${state}`)}</h1>
-            <p className="mt-0.5 text-sm text-muted">{t(`dash.stateText.${state}`)}</p>
+            <h1 className="text-2xl font-semibold tracking-tight">
+              {state === "resting" && (ov.availability.state === "outside_schedule" || ov.availability.state === "quota_reached") ? t(`dash.title.${ov.availability.state}`) : t(`dash.states.${state}`)}
+            </h1>
+            <p className="mt-0.5 text-sm text-muted">{(state === "resting" || state === "capped") && why ? why : t(`dash.stateText.${state}`)}</p>
           </div>
           <Button onClick={primary} loading={busy} icon={primaryIcon} variant={state === "uploading" || state === "waiting" || state === "resting" ? "secondary" : "primary"} className="h-11 min-w-32 px-5">
             {primaryLabel}
@@ -208,6 +241,7 @@ function Community() {
   const { t } = useTranslation();
   const [c, setC] = useState<CommunityOverview | null>(null);
   const [open, setOpen] = useState(false);
+  const [page, setPage] = useState(0);
   useEffect(() => {
     let alive = true;
     const load = () => ipc.community().then((v) => alive && setC(v)).catch(() => {});
@@ -221,6 +255,14 @@ function Community() {
   if (!c?.enabled) return null;
   const me = c.ranking.find((r) => r.you);
   const online = c.online_count ?? c.online.length;
+  // The coordinator sends the top positions in order and, when you are lower
+  // down, your own row last: page through the former and pin the latter.
+  const top = c.ranking.filter((r, i) => r.position === i + 1);
+  const pinned = me && !top.includes(me) ? me : null;
+  const pages = Math.max(1, Math.ceil(top.length / RANK_PAGE));
+  const current = Math.min(page, pages - 1);
+  const rows = top.slice(current * RANK_PAGE, (current + 1) * RANK_PAGE);
+  const myPage = me && !pinned ? Math.floor((me.position - 1) / RANK_PAGE) : null;
   return (
     <Card className="p-0">
       <div className="flex flex-wrap items-center gap-x-6 gap-y-3 p-5">
@@ -251,21 +293,54 @@ function Community() {
         )}
       </div>
       {open && (
-        <ol className="fade-in divide-y divide-line border-t border-line">
-          {c.ranking.slice(0, 10).map((r) => (
-            <li key={r.position} className={`flex items-center gap-3 px-5 py-2.5 text-sm ${r.you ? "bg-violet-50/70 dark:bg-violet-500/10" : ""}`}>
-              <span className="w-6 text-center font-semibold tabular-nums text-muted">{r.position <= 3 ? ["🥇", "🥈", "🥉"][r.position - 1] : r.position}</span>
-              <span className="min-w-0 flex-1 truncate font-medium">
-                {r.nick ? `@${r.nick}` : t("dash.anon")}
-                {r.you && <span className="ml-1.5 text-xs font-normal text-violet-600 dark:text-violet-400">({t("dash.you")})</span>}
-              </span>
-              <span className="text-xs text-muted">{t("dash.jobs", { n: r.jobs_completed })}</span>
-              <span className="w-20 text-right font-medium tabular-nums">{formatBytes(r.bytes_uploaded)}</span>
-            </li>
-          ))}
-        </ol>
+        <div className="fade-in border-t border-line">
+          <ol className="divide-y divide-line">
+            {rows.map((r) => (
+              <RankRow key={r.position} r={r} />
+            ))}
+            {pinned && (
+              <>
+                <li className="px-5 py-1 text-center text-xs text-muted" aria-hidden>…</li>
+                <RankRow r={pinned} />
+              </>
+            )}
+          </ol>
+          {pages > 1 && (
+            <div className="flex items-center justify-between gap-2 border-t border-line px-3 py-2 text-xs text-muted">
+              <Button variant="ghost" className="h-8 w-8 px-0" aria-label={t("dash.prev")} disabled={current === 0} onClick={() => setPage(current - 1)}>
+                <ChevronLeft size={16} />
+              </Button>
+              <span className="tabular-nums">{t("dash.page", { n: current + 1, total: pages })}</span>
+              {myPage !== null && myPage !== current && (
+                <Button variant="ghost" className="h-8 px-2.5 text-xs" onClick={() => setPage(myPage)}>
+                  {t("dash.goToMe")}
+                </Button>
+              )}
+              <Button variant="ghost" className="h-8 w-8 px-0" aria-label={t("dash.next")} disabled={current >= pages - 1} onClick={() => setPage(current + 1)}>
+                <ChevronRight size={16} />
+              </Button>
+            </div>
+          )}
+        </div>
       )}
     </Card>
+  );
+}
+
+const RANK_PAGE = 10;
+
+function RankRow({ r }: { r: CommunityOverview["ranking"][number] }) {
+  const { t } = useTranslation();
+  return (
+    <li className={`flex items-center gap-3 px-5 py-2.5 text-sm ${r.you ? "bg-violet-50/70 dark:bg-violet-500/10" : ""}`}>
+      <span className="w-6 text-center font-semibold tabular-nums text-muted">{r.position <= 3 ? ["🥇", "🥈", "🥉"][r.position - 1] : r.position}</span>
+      <span className="min-w-0 flex-1 truncate font-medium">
+        {r.nick ? `@${r.nick}` : t("dash.anon")}
+        {r.you && <span className="ml-1.5 text-xs font-normal text-violet-600 dark:text-violet-400">({t("dash.you")})</span>}
+      </span>
+      <span className="text-xs text-muted">{t("dash.jobs", { n: r.jobs_completed })}</span>
+      <span className="w-20 text-right font-medium tabular-nums">{formatBytes(r.bytes_uploaded)}</span>
+    </li>
   );
 }
 

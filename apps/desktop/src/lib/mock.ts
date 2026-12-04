@@ -2,8 +2,9 @@
 // normal browser. Never included in production builds.
 //
 // URL flags: `?setup` starts in the setup; `?state=paused|problem|waiting|
-// resting|stopped` forces a dashboard state; `?fail=destination` makes the
-// destination check fail with a login error.
+// resting|stopped|outside|quota|cap` forces a dashboard state; `?fail=destination`
+// makes the destination check fail with a login error; `?rank=low` puts you
+// below the top 50 of the ranking.
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 
 export function installMocks() {
@@ -17,6 +18,20 @@ export function installMocks() {
   let running = forced !== "stopped" && forced !== "problem";
   let up = 0;
   let down = 0;
+  let sinceReset = forced === "cap" ? 500e9 : 120e9;
+  const nicks = ["marta_ul", "kiko88", null, "n0va", "lince", "pixel", "otto", null, "rayo", "bea_up"];
+  const ranking = Array.from({ length: 50 }, (_, i) => ({
+    position: i + 1, nick: i === 1 && q.get("rank") !== "low" ? "zeta" : (nicks[i % nicks.length] && `${nicks[i % nicks.length]}${i >= 10 ? i : ""}`),
+    you: i === 1 && q.get("rank") !== "low", bytes_uploaded: Math.round(42e12 / (i + 1)), jobs_completed: Math.max(1, 270 - i * 5),
+  }));
+  if (q.get("rank") === "low") ranking.push({ position: 63, nick: "zeta", you: true, bytes_uploaded: 0.4e12, jobs_completed: 4 });
+  const inHours = (h: number) => new Date(Date.now() + h * 3600e3).toISOString();
+  const availability = () =>
+    forced === "resting" ? { state: "resting", until: inHours(0.5) }
+      : forced === "outside" ? { state: "outside_schedule", next_start: inHours(5) }
+      : forced === "quota" ? { state: "quota_reached", resets_at: inHours(7) }
+      : forced === "cap" && sinceReset > 0 ? { state: "upload_cap_reached", limit: 500e9 }
+      : { state: "available" };
   const cfg: Record<string, unknown> = {
     version: 1, language: "es",
     usenet_profiles: joined
@@ -25,7 +40,7 @@ export function installMocks() {
       : [],
     active_usenet_profile: joined ? "destino" : null,
     limits: { download: 0, upload: 0, buffer_budget: 67108864, max_concurrent_jobs: 1 },
-    schedule: {}, coordinator: { enabled: joined, url: joined ? "https://coord.example" : null, worker_id: joined ? "w1" : null, consent_at: null },
+    schedule: forced === "cap" ? { stop_after_upload: 500e9 } : {}, coordinator: { enabled: joined, url: joined ? "https://coord.example" : null, worker_id: joined ? "w1" : null, consent_at: null },
     output_dir: null, nick: "zeta", source: joined ? "alldebrid" : null, source_usenet_profile: null,
   };
   // «Renombrador multimedia»: a small in-memory session with sample items.
@@ -37,7 +52,7 @@ export function installMocks() {
     const now = Math.floor(Date.now() / 1000);
     switch (cmd) {
       case "overview": {
-        const active = running && !paused && !forced;
+        const active = running && !paused && (!forced || (forced === "cap" && sinceReset === 0));
         if (active) {
           up += 38e6 * 2 + Math.sin(el) * 3e6;
           down += 40e6 * 2;
@@ -49,8 +64,8 @@ export function installMocks() {
           worker_running: running, worker_error: forced === "problem" ? "worker: usenet: authentication failed (481): Authentication failed" : null,
           worker_job: active ? { total_bytes: total, total_segments: 6556, bytes_downloaded: 0, bytes_uploaded: 0, bytes_confirmed: Math.min(total, 1.9e9 + el * 76e6), segments_confirmed: 0, segments_skipped: 0, post_retries: 0, connections_open: 30 } : null,
           current_file: active ? "Sintel.2010.2160p.mkv" : null,
-          availability: { state: forced === "resting" ? "resting" : "available" },
-          usage: { downloaded_today: 31.2e9, uploaded_today: 32.9e9 + up, active_secs_today: 3600, break_until: null, manual_pause: paused },
+          availability: availability(),
+          usage: { downloaded_today: 31.2e9, uploaded_today: 32.9e9 + up, active_secs_today: 3600, break_until: null, manual_pause: paused, uploaded_since_reset: sinceReset + up },
           language: cfg.language, setup_complete: joined && sourceOk && destOk,
           bytes_down_total: down, bytes_up_total: up,
           connections_open: active ? 30 : 0, connections_max: 30,
@@ -69,13 +84,7 @@ export function installMocks() {
           ? {
               enabled: true, generated_at: now, upload_bytes_per_sec: 155e6 + Math.round(Math.sin(el / 5) * 4e6),
               total_bytes_uploaded: 151.5e12, total_jobs_completed: 1284, catalog: { done: 1284, active: 10, pending: 402 }, online_count: 6, online: [],
-              ranking: [
-                { position: 1, nick: "marta_ul", you: false, bytes_uploaded: 41.7e12, jobs_completed: 268 },
-                { position: 2, nick: "zeta", you: true, bytes_uploaded: 38.2e12, jobs_completed: 245 },
-                { position: 3, nick: "kiko88", you: false, bytes_uploaded: 22.9e12, jobs_completed: 147 },
-                { position: 4, nick: null, you: false, bytes_uploaded: 14.1e12, jobs_completed: 91 },
-                { position: 5, nick: "n0va", you: false, bytes_uploaded: 4.1e12, jobs_completed: 39 },
-              ],
+              ranking,
               recent: [],
             }
           : null;
@@ -91,6 +100,7 @@ export function installMocks() {
         return { connected: true, authenticated: true, posting_allowed: true };
       }
       case "set_manual_pause": paused = (args as { paused: boolean }).paused; return null;
+      case "reset_upload_cap": sinceReset = 0; up = 0; return null;
       case "coordinator_join": joined = true; running = true; return "w1";
       case "coordinator_leave": joined = false; running = false; return null;
       case "worker_start": running = true; return null;

@@ -251,8 +251,10 @@ reborn limits --download "20 MB/s" --upload "100 Mbps" --buffer "64 MiB"
 `MB/s` son bytes (1 MB = 1 000 000 B); `Mbps` son bits (100 Mbps = 12,5 MB/s).
 `unlimited` = sin límite.
 
-Descansos, cuotas diarias y horarios aún no tienen comando: se editan en el
-bloque `schedule` de `worker.json` (ruta en `reborn status`). Los tamaños van
+Horario, días, máximo de subida al día y tope total se configuran desde la
+interfaz (`reborn web` → Ajustes → «Horario y límites»). Los descansos y el resto
+de campos no tienen comando ni interfaz: se editan en el bloque `schedule` de
+`worker.json` (ruta en `reborn status`). Los tamaños van
 en bytes. Ejemplo: sólo de 01:00 a 08:00 entre semana, máximo 200 GB de subida
 al día y 15 min de descanso cada 50 GB:
 
@@ -268,7 +270,10 @@ al día y 15 min de descanso cada 50 GB:
 ```
 
 Otros campos: `break_after_job_minutes`, `break_after_active_minutes`,
-`max_active_minutes_per_day`, `daily_download_limit`. Reinicia el worker
+`max_active_minutes_per_day`, `daily_download_limit` y `stop_after_upload`
+(tope total de subida que no se reinicia a medianoche: al alcanzarlo el worker
+se para hasta que reinicies el contador desde la interfaz o subas el tope;
+`reborn status` lo muestra como `upload_cap_reached`). Reinicia el worker
 después de editar. Son preferencias tuyas: no garantizan que un proveedor no
 restrinja tu cuenta.
 

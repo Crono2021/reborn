@@ -15,7 +15,7 @@ const es = {
       ok: "Conectado como {{user}}",
     },
     destination: {
-      title: "¿Dónde subes?", text: "Tu cuenta de Usenet con permiso para publicar.",
+      title: "¿Dónde subes?", text: "Tu cuenta de Usenet con permiso para publicar.", usenetText: "Siempre se sube a Usenet.",
       same: "Usar la misma cuenta que el origen", sameHint: "Descarga y subida comparten sus conexiones.",
       ok: "Cuenta lista para publicar", postingNo: "El servidor dice que esta cuenta no puede publicar. Revisa con tu proveedor.", postingUnknown: "El servidor no confirma si se puede publicar; lo sabremos con la primera subida.",
     },
@@ -36,7 +36,7 @@ const es = {
   dash: {
     settings: "Ajustes",
     states: {
-      uploading: "Subiendo", waiting: "Buscando trabajo", paused: "En pausa", resting: "Descansando", stopped: "Detenido", problem: "Hay un problema",
+      uploading: "Subiendo", waiting: "Buscando trabajo", paused: "En pausa", resting: "Descansando", stopped: "Detenido", problem: "Hay un problema", capped: "Tope de subida alcanzado",
     },
     stateText: {
       uploading: "Todo va bien. Puedes cerrar la ventana: seguirá funcionando en segundo plano.",
@@ -45,7 +45,17 @@ const es = {
       resting: "Fuera de tu horario o en un descanso. Seguirá solo.",
       stopped: "Pulsa empezar para volver a colaborar.",
       problem: "Revisa el aviso de abajo.",
+      capped: "Ya has subido lo que marcaste en Ajustes. Reinicia el contador para seguir.",
     },
+    why: {
+      resting: "Descansando. Sigue solo {{t}}.",
+      outside_schedule: "Fuera de tu horario. Vuelve a funcionar {{t}}.",
+      outside_never: "Fuera de tu horario. Revisa las horas y días en Ajustes.",
+      quota_reached: "Has llegado al límite diario. Sigue solo {{t}}.",
+      upload_cap_reached: "Has subido {{size}}, el tope que marcaste. Reinicia el contador o súbelo en Ajustes.",
+    },
+    title: { outside_schedule: "Fuera de horario", quota_reached: "Límite diario alcanzado" },
+    resetCap: "Reiniciar y seguir", at: "a las {{time}}", onAt: "el {{day}} a las {{time}}",
     pause: "Pausar", resume: "Reanudar", start: "Empezar", retry: "Reintentar",
     up: "Subida", down: "Descarga", today: "Subido hoy", conns: "Conexiones", connsOf: "de {{max}}",
     current: "Subiendo ahora", of: "{{done}} de {{total}}",
@@ -54,6 +64,7 @@ const es = {
     update: "Hay una versión nueva ({{v}}).", download: "Descargar",
     community: "La red", networkSpeed: "subiendo entre todos", online: "{{n}} conectados", position: "Vas el {{n}}º", ranking: "Ranking", showRanking: "Ver ranking", hideRanking: "Ocultar ranking", anon: "Anónimo", you: "tú", jobs: "{{n}} subidas",
     queue: "{{n}} en cola",
+    page: "{{n}} de {{total}}", prev: "Anterior", next: "Siguiente", goToMe: "Ir a mi posición",
   },
   settings: {
     title: "Ajustes", save: "Guardar cambios", saved: "Cambios guardados", test: "Probar conexión", testOk: "Conexión correcta",
@@ -62,6 +73,17 @@ const es = {
     same: "Misma cuenta que el origen",
     nick: "Apodo", coordinator: "Coordinador", leave: "Dejar de colaborar", leaveConfirm: "¿Seguro? Dejarás de recibir trabajo hasta que pongas otro token.", leaveYes: "Sí, dejar de colaborar",
     uploadLimit: "Velocidad máxima de subida", uploadLimitHint: "En MB/s. 0 = sin límite.",
+    sourceHelp: "Elige de dónde se descarga. Solo se usa la opción marcada.",
+    alldebridText: "Enlaces directos con tu cuenta premium.", usenetText: "NZB con tu proveedor de Usenet.",
+    alldebridUnused: "Tienes una clave de AllDebrid guardada, pero el origen está en Usenet: no se usará AllDebrid.", useAlldebrid: "Usar AllDebrid",
+    schedule: "Horario y límites",
+    onlyHours: "Funcionar solo en un horario", onlyHoursHint: "Fuera de estas horas no se descarga ni se sube nada.",
+    from: "Desde", to: "Hasta", addWindow: "Añadir franja", removeWindow: "Quitar franja", crossMidnight: "Termina al día siguiente",
+    dayShort: { mon: "L", tue: "M", wed: "X", thu: "J", fri: "V", sat: "S", sun: "D" },
+    days: "Días", daysHint: "Ninguno marcado = todos los días.", timezone: "Zona horaria: {{tz}}",
+    daily: "Máximo al día (GB)", dailyHint: "Al llegar se para y sigue sola a medianoche. Vacío = sin límite.",
+    total: "Parar al subir en total (GB)", totalHint: "Al llegar se para hasta que reinicies el contador. Vacío = sin tope.",
+    sinceReset: "Subido desde el último reinicio: {{size}}", resetCap: "Reiniciar contador", resetDone: "Contador reiniciado",
     language: "Idioma", advanced: "Avanzado", version: "Versión {{v}}",
   },
   accounts: {
@@ -177,7 +199,7 @@ const en: typeof es = {
       ok: "Connected as {{user}}",
     },
     destination: {
-      title: "Where do you upload to?", text: "Your Usenet account with posting rights.",
+      title: "Where do you upload to?", text: "Your Usenet account with posting rights.", usenetText: "Uploads always go to Usenet.",
       same: "Use the same account as the source", sameHint: "Download and upload share its connections.",
       ok: "Account ready to post", postingNo: "The server says this account cannot post. Check with your provider.", postingUnknown: "The server does not confirm posting; the first upload will tell.",
     },
@@ -198,7 +220,7 @@ const en: typeof es = {
   dash: {
     settings: "Settings",
     states: {
-      uploading: "Uploading", waiting: "Looking for work", paused: "Paused", resting: "Resting", stopped: "Stopped", problem: "Something needs attention",
+      uploading: "Uploading", waiting: "Looking for work", paused: "Paused", resting: "Resting", stopped: "Stopped", problem: "Something needs attention", capped: "Upload cap reached",
     },
     stateText: {
       uploading: "All good. You can close the window: it keeps working in the background.",
@@ -207,7 +229,17 @@ const en: typeof es = {
       resting: "Outside your schedule or on a break. It will carry on by itself.",
       stopped: "Press start to collaborate again.",
       problem: "Check the notice below.",
+      capped: "You have uploaded the amount set in Settings. Reset the counter to carry on.",
     },
+    why: {
+      resting: "Resting. It carries on {{t}}.",
+      outside_schedule: "Outside your schedule. Back {{t}}.",
+      outside_never: "Outside your schedule. Check the hours and days in Settings.",
+      quota_reached: "Daily limit reached. It carries on {{t}}.",
+      upload_cap_reached: "You have uploaded {{size}}, the cap you set. Reset the counter or raise it in Settings.",
+    },
+    title: { outside_schedule: "Outside your schedule", quota_reached: "Daily limit reached" },
+    resetCap: "Reset and carry on", at: "at {{time}}", onAt: "on {{day}} at {{time}}",
     pause: "Pause", resume: "Resume", start: "Start", retry: "Retry",
     up: "Upload", down: "Download", today: "Uploaded today", conns: "Connections", connsOf: "of {{max}}",
     current: "Uploading now", of: "{{done}} of {{total}}",
@@ -216,6 +248,7 @@ const en: typeof es = {
     update: "A new version is available ({{v}}).", download: "Download",
     community: "The network", networkSpeed: "uploading together", online: "{{n}} online", position: "You are #{{n}}", ranking: "Ranking", showRanking: "Show ranking", hideRanking: "Hide ranking", anon: "Anonymous", you: "you", jobs: "{{n}} uploads",
     queue: "{{n}} queued",
+    page: "{{n}} of {{total}}", prev: "Previous", next: "Next", goToMe: "Go to my position",
   },
   settings: {
     title: "Settings", save: "Save changes", saved: "Changes saved", test: "Test connection", testOk: "Connection OK",
@@ -224,6 +257,17 @@ const en: typeof es = {
     same: "Same account as the source",
     nick: "Nickname", coordinator: "Coordinator", leave: "Stop collaborating", leaveConfirm: "Sure? You will get no work until you enter another token.", leaveYes: "Yes, stop collaborating",
     uploadLimit: "Maximum upload speed", uploadLimitHint: "In MB/s. 0 = unlimited.",
+    sourceHelp: "Choose where content is downloaded from. Only the selected option is used.",
+    alldebridText: "Direct links with your premium account.", usenetText: "NZBs with your Usenet provider.",
+    alldebridUnused: "You have an AllDebrid key saved, but the source is set to Usenet: AllDebrid will not be used.", useAlldebrid: "Use AllDebrid",
+    schedule: "Schedule and limits",
+    onlyHours: "Only work during set hours", onlyHoursHint: "Nothing is downloaded or uploaded outside these hours.",
+    from: "From", to: "To", addWindow: "Add time range", removeWindow: "Remove time range", crossMidnight: "Ends the next day",
+    dayShort: { mon: "Mo", tue: "Tu", wed: "We", thu: "Th", fri: "Fr", sat: "Sa", sun: "Su" },
+    days: "Days", daysHint: "None selected = every day.", timezone: "Time zone: {{tz}}",
+    daily: "Daily maximum (GB)", dailyHint: "Stops when reached and carries on at midnight. Empty = no limit.",
+    total: "Stop after uploading in total (GB)", totalHint: "Stops when reached until you reset the counter. Empty = no cap.",
+    sinceReset: "Uploaded since last reset: {{size}}", resetCap: "Reset counter", resetDone: "Counter reset",
     language: "Language", advanced: "Advanced", version: "Version {{v}}",
   },
   accounts: {

@@ -150,9 +150,26 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 >   uploader), pantalla única con estado + Pausar/Reanudar + velocidades + red, ajustes en
 >   panel lateral, errores en lenguaje claro con botón para corregirlos, arranque automático
 >   del worker y Pausar/Reanudar en la bandeja. Eliminados el modo independiente y las
->   pestañas Transferencias/NZB/Colaborar; cuotas, descansos y horario siguen en el backend
->   pero no en la UI. Revisada en navegador con IPC simulado (claro/oscuro/estrecho);
+>   pestañas Transferencias/NZB/Colaborar. Revisada en navegador con IPC simulado (claro/oscuro/estrecho);
 >   **sin probar en la `.app` compilada**.
+
+> **Ajustes, horario, topes y ranking (app del colaborador, 2026-12-04)** — **Simulado**
+> (revisado en navegador con IPC simulado; sin probar con servicios reales):
+> - Ajustes: Origen explica que solo cuenta la opción marcada; Destino muestra su tarjeta
+>   Usenet fija; aviso con botón «Usar AllDebrid» si hay clave de AllDebrid guardada pero el
+>   origen es Usenet; la clave de AllDebrid solo se guarda con AllDebrid marcado.
+> - Sección «Horario y límites»: franjas horarias (pueden cruzar medianoche), días, máximo de
+>   subida al día (`daily_upload_limit`) y tope total `stop_after_upload` (nuevo en el motor:
+>   contador `uploaded_since_reset` en `usage.json` que no se reinicia a medianoche; estado
+>   `upload_cap_reached`, que se anuncia al coordinador como `quota_reached`; se reanuda con
+>   `reset_upload_cap` o subiendo el tope). Zona horaria del navegador si no hay otra
+>   (en Docker el sistema suele ir en UTC). Los descansos siguen sin UI (solo `worker.json`).
+>   El control va en el tick de 15 s del supervisor: un tope puede pasarse unos MB.
+> - Inicio: motivo y hora de vuelta (fuera de horario, límite diario, descanso, tope total
+>   con «Reiniciar y seguir»).
+> - Ranking paginado en el cliente (10 por página sobre el top 50 que manda el coordinador,
+>   «Ir a mi posición» y tu fila fija al final si estás por debajo del 50).
+> - Todo aplica igual en `reborn web` (mismo frontend embebido y mismos comandos).
 
 > **Renombrador multimedia (pestaña de la app de escritorio, 2026-12-03)** — **Simulado**:
 > renombrado local de películas y series que reproduce tinyMediaManager 3.1.18 con los

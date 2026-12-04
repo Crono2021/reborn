@@ -490,7 +490,9 @@ fn status_of(a: &Availability) -> proto::WorkerStatus {
         Availability::Resting { .. } => proto::WorkerStatus::Resting,
         Availability::Paused => proto::WorkerStatus::Paused,
         Availability::OutsideSchedule { .. } => proto::WorkerStatus::OutsideSchedule,
-        Availability::QuotaReached { .. } => proto::WorkerStatus::QuotaReached,
+        Availability::QuotaReached { .. } | Availability::UploadCapReached { .. } => {
+            proto::WorkerStatus::QuotaReached
+        }
     }
 }
 

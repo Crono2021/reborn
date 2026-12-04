@@ -54,6 +54,11 @@ actividad; cuotas diarias de descarga/subida/actividad; horario y días
 permitidos (en tu zona horaria, con cambios de hora incluidos). Cuando se
 alcanza un límite, la transferencia se pausa y continúa sola después.
 
+En la app (y en `reborn web`), Ajustes → «Horario y límites» permite elegir
+franjas horarias y días, un máximo de subida al día (sigue sola a medianoche) y
+un tope total («Parar al subir en total»): al llegar se para hasta que pulses
+«Reiniciar contador» o «Reiniciar y seguir» en el Inicio.
+
 Son preferencias tuyas: **no garantizan** que un proveedor no restrinja tu cuenta.
 
 ## Colaborar con un coordinador

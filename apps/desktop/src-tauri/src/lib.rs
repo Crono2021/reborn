@@ -83,6 +83,11 @@ async fn set_manual_pause(app: State<'_, Arc<LocalService>>, paused: bool) -> Re
     app.set_manual_pause(paused).await
 }
 
+#[tauri::command]
+async fn reset_upload_cap(app: State<'_, Arc<LocalService>>) -> Res<()> {
+    app.reset_upload_cap().await
+}
+
 /// Joins the coordinator with an uploader token and starts working.
 #[tauri::command]
 async fn coordinator_join(
@@ -213,6 +218,7 @@ pub fn run() {
             check_alldebrid,
             check_usenet,
             set_manual_pause,
+            reset_upload_cap,
             coordinator_join,
             coordinator_leave,
             worker_start,

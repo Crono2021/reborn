@@ -1,5 +1,5 @@
 // First run: source account → destination account → uploader token.
-import { Check, CloudDownload, Server } from "lucide-react";
+import { Check, CloudDownload, Server, UploadCloud } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import EnvSecretHelp from "../components/EnvSecretHelp";
@@ -216,6 +216,9 @@ export default function Setup({ ov, onDone, onRecheck }: { ov: Overview; onDone:
           {step === 1 && (
             <div className="space-y-5">
               <Header title={t("setup.destination.title")} text={t("setup.destination.text")} />
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Choice selected icon={<UploadCloud size={18} />} title={t("setup.source.usenet")} text={t("setup.destination.usenetText")} />
+              </div>
               {source === "usenet" && (
                 <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line p-3.5">
                   <input type="checkbox" checked={same} onChange={(e) => setSame(e.target.checked)} className="mt-0.5 h-4 w-4 accent-violet-600" />

@@ -55,7 +55,7 @@ cuentas. Los equipos con el mismo apodo (sin distinguir mayúsculas) cuentan
 como una persona; los que no tienen apodo salen como anónimos y, en el
 ranking, agrupados en una sola fila. Las entradas del que pregunta van
 marcadas (`you`) y, si no está entre las 50 primeras del ranking, se añade la
-suya al final. El coordinador lo calcula como mucho cada 15 s para todos (con
+suya al final. La app pagina esa lista en el cliente (10 por página). El coordinador lo calcula como mucho cada 15 s para todos (con
 300 000 trabajos: ~60 ms y unos MB de RAM). El administrador puede apagarlo en
 Ajustes (`enabled: false`, listas vacías); viene encendido. Un coordinador
 antiguo responde 404 y la app simplemente no lo muestra. Consultar

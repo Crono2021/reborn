@@ -114,15 +114,18 @@ export function Switch({ checked, onChange, label, hint }: { checked: boolean; o
   );
 }
 
-export function Choice({ selected, onClick, icon, title, text }: { selected: boolean; onClick: () => void; icon: ReactNode; title: string; text: string }) {
+/** A selectable card. Without `onClick` it is a fixed, already-made choice. */
+export function Choice({ selected, onClick, icon, title, text }: { selected: boolean; onClick?: () => void; icon: ReactNode; title: string; text: string }) {
   return (
     <button
       type="button"
       onClick={onClick}
       aria-pressed={selected}
+      aria-disabled={!onClick || undefined}
       className={cx(
         "flex w-full items-start gap-3 rounded-2xl border p-4 text-left transition-all",
         selected ? "border-violet-500 bg-violet-50 ring-4 ring-violet-500/10 dark:bg-violet-500/10" : "border-line bg-card hover:border-violet-300",
+        !onClick && "cursor-default",
       )}
     >
       <span className={cx("mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl", selected ? "bg-violet-600 text-white" : "bg-field text-muted")}>{icon}</span>

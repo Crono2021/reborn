@@ -1,8 +1,9 @@
 // Settings in a side panel: source, Usenet accounts, collaboration, general.
-import { CloudDownload, Server, SlidersHorizontal, Users } from "lucide-react";
+import { CalendarClock, CloudDownload, Server, SlidersHorizontal, Users } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import EnvSecretHelp from "../components/EnvSecretHelp";
+import { ScheduleForm, browserZone, scheduleDraft, schedulePolicy, type ScheduleDraft } from "../components/ScheduleForm";
 import { accountsFrom, accountsProblem, profilesFrom, UsenetAccounts, type AccountDraft } from "../components/UsenetAccounts";
 import { Button, Choice, Field, Input, More, Notice, PasswordInput, Section, Sheet } from "../components/ui";
 import { explain, type FixTarget } from "../lib/errors";
@@ -16,6 +17,8 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
   const [accounts, setAccounts] = useState<AccountDraft[]>([]);
   const [nick, setNick] = useState("");
   const [upMBs, setUpMBs] = useState(0);
+  const [schedule, setSchedule] = useState<ScheduleDraft>(scheduleDraft(null));
+  const [sinceReset, setSinceReset] = useState(0);
   const [language, setLanguage] = useState("es");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ tone: "good" | "bad" | "warn"; text: string } | null>(null);
@@ -34,9 +37,14 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
       setAccounts(accountsFrom(c));
       setNick(c.nick ?? "");
       setUpMBs(c.limits.upload ? Math.round((c.limits.upload / 1e6) * 10) / 10 : 0);
+      setSchedule(scheduleDraft(c.schedule));
       setLanguage(c.language);
     });
   }, [open, ov.alldebrid_configured]);
+
+  useEffect(() => {
+    if (open) setSinceReset(ov.usage.uploaded_since_reset ?? 0);
+  }, [open, ov.usage.uploaded_since_reset]);
 
   useEffect(() => {
     if (open && focus && cfg) refs[focus].current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -56,6 +64,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
       active_usenet_profile: active,
       source_usenet_profile: src,
       limits: { ...cfg!.limits, upload: Math.max(0, Math.round(upMBs * 1e6)) },
+      schedule: schedulePolicy(cfg!.schedule, schedule),
     };
   }
 
@@ -69,7 +78,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
         setMsg({ tone: "warn", text: t("err.noKeyring") });
       }
     };
-    if (apiKey.trim()) await put("alldebrid", apiKey);
+    if (source === "alldebrid" && apiKey.trim()) await put("alldebrid", apiKey);
     for (const a of accounts) if (a.draft.pass) await put("usenet", a.draft.pass, a.name);
   }
 
@@ -123,6 +132,20 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
     }
   }
 
+  async function resetCap() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      await ipc.resetUploadCap();
+      setSinceReset(0);
+      setMsg({ tone: "good", text: t("settings.resetDone") });
+    } catch (e) {
+      setMsg({ tone: "bad", text: t(`err.${explain(e).key}`) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function leave() {
     setBusy(true);
     try {
@@ -149,10 +172,23 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
     >
       <div ref={refs.source}>
         <Section title={t("settings.source")} icon={<CloudDownload size={16} />} aside={source === "alldebrid" ? <TestButton onClick={() => test("alldebrid")} disabled={busy} /> : undefined}>
+          <p className="text-xs text-muted">{t("settings.sourceHelp")}</p>
           <div className="grid grid-cols-2 gap-2">
-            <Choice selected={source === "alldebrid"} onClick={() => setSource("alldebrid")} icon={<CloudDownload size={16} />} title="AllDebrid" text="" />
-            <Choice selected={source === "usenet"} onClick={() => setSource("usenet")} icon={<Server size={16} />} title="Usenet" text="" />
+            <Choice selected={source === "alldebrid"} onClick={() => setSource("alldebrid")} icon={<CloudDownload size={16} />} title="AllDebrid" text={t("settings.alldebridText")} />
+            <Choice selected={source === "usenet"} onClick={() => setSource("usenet")} icon={<Server size={16} />} title="Usenet" text={t("settings.usenetText")} />
           </div>
+          {source === "usenet" && ov.alldebrid_configured && (
+            <Notice
+              tone="warn"
+              action={
+                <Button variant="secondary" className="h-8 shrink-0 px-3 text-xs" onClick={() => setSource("alldebrid")}>
+                  {t("settings.useAlldebrid")}
+                </Button>
+              }
+            >
+              {t("settings.alldebridUnused")}
+            </Notice>
+          )}
           {source === "alldebrid" ? (
             headless ? <EnvSecretHelp name="REBORN_ALLDEBRID_API_KEY_FILE" onRecheck={onRecheck} /> :
               <Field label={t("settings.apikey")}><PasswordInput value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={ov.alldebrid_configured ? t("settings.apikeyKept") : ""} /></Field>
@@ -205,6 +241,10 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
           )}
         </Section>
       </div>
+
+      <Section title={t("settings.schedule")} icon={<CalendarClock size={16} />}>
+        <ScheduleForm value={schedule} onChange={setSchedule} timezone={cfg.schedule?.timezone ?? browserZone()} uploadedSinceReset={sinceReset} onResetCap={resetCap} busy={busy} />
+      </Section>
 
       <Section title={t("settings.general")} icon={<SlidersHorizontal size={16} />}>
         <Field label={t("settings.uploadLimit")} hint={t("settings.uploadLimitHint")}>

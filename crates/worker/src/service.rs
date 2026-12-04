@@ -422,6 +422,14 @@ impl LocalService {
         s.save(&ctx.paths.counters_file()).map_err(err)
     }
 
+    /// Restarts the total upload cap (`stop_after_upload`) from zero.
+    pub async fn reset_upload_cap(&self) -> Res<()> {
+        let ctx = self.ctx.read().await.clone();
+        let mut s = ctx.scheduler.lock().await;
+        s.reset_upload_cap();
+        s.save(&ctx.paths.counters_file()).map_err(err)
+    }
+
     /// Joins the coordinator and starts working when the accounts are ready.
     pub async fn coordinator_join(
         &self,

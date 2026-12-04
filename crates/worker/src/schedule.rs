@@ -73,6 +73,10 @@ pub struct SchedulePolicy {
     pub max_active_minutes_per_day: Option<u32>,
     pub daily_download_limit: Option<ByteSize>,
     pub daily_upload_limit: Option<ByteSize>,
+    /// Stop for good after uploading this much since the last manual reset
+    /// (unlike the daily limit, it does not reset at midnight).
+    #[serde(default)]
+    pub stop_after_upload: Option<ByteSize>,
     /// Empty = any time.
     #[serde(default)]
     pub allowed_windows: Vec<TimeWindow>,
@@ -106,6 +110,7 @@ impl SchedulePolicy {
 
 /// Persisted usage counters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct UsageCounters {
     /// Local date the daily counters belong to.
     pub day: Option<Date>,
@@ -116,16 +121,28 @@ pub struct UsageCounters {
     pub active_secs_since_break: u64,
     pub break_until: Option<Timestamp>,
     pub manual_pause: bool,
+    /// Uploaded since the total cap was last reset (never reset at midnight).
+    pub uploaded_since_reset: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Availability {
     Available,
-    Resting { until: Timestamp },
+    Resting {
+        until: Timestamp,
+    },
     Paused,
-    OutsideSchedule { next_start: Option<Timestamp> },
-    QuotaReached { resets_at: Timestamp },
+    OutsideSchedule {
+        next_start: Option<Timestamp>,
+    },
+    QuotaReached {
+        resets_at: Timestamp,
+    },
+    /// `stop_after_upload` reached: waits for a manual reset or a higher cap.
+    UploadCapReached {
+        limit: u64,
+    },
 }
 
 impl Availability {
@@ -214,6 +231,13 @@ impl Scheduler {
         if self.counters.manual_pause {
             return Availability::Paused;
         }
+        if let Some(limit) = self
+            .policy
+            .stop_after_upload
+            .filter(|l| l.0 > 0 && self.counters.uploaded_since_reset >= l.0)
+        {
+            return Availability::UploadCapReached { limit: limit.0 };
+        }
         if let Some(until) = self.counters.break_until {
             if now < until {
                 return Availability::Resting { until };
@@ -254,6 +278,7 @@ impl Scheduler {
         let c = &mut self.counters;
         c.downloaded_today += downloaded;
         c.uploaded_today += uploaded;
+        c.uploaded_since_reset += uploaded;
         c.active_secs_today += active_secs;
         c.bytes_since_break += downloaded + uploaded;
         c.active_secs_since_break += active_secs;
@@ -286,6 +311,11 @@ impl Scheduler {
 
     pub fn set_manual_pause(&mut self, paused: bool) {
         self.counters.manual_pause = paused;
+    }
+
+    /// Starts counting the total upload cap again from zero.
+    pub fn reset_upload_cap(&mut self) {
+        self.counters.uploaded_since_reset = 0;
     }
 
     /// Ends a break early (manual resume).
@@ -425,6 +455,64 @@ mod tests {
             s2.availability(at("2026-11-29T12:01:00Z")),
             Availability::Paused
         );
+    }
+
+    #[test]
+    fn total_upload_cap_survives_midnight_and_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("usage.json");
+        let p = madrid(SchedulePolicy {
+            stop_after_upload: Some(ByteSize(100)),
+            ..Default::default()
+        });
+        let mut s = Scheduler::new(p.clone(), UsageCounters::default());
+        let t = at("2026-11-29T22:30:00Z");
+        s.record_activity(t, 0, 60, 1);
+        assert!(s.availability(t).is_available());
+        s.record_activity(t, 0, 50, 1);
+        assert_eq!(
+            s.availability(t),
+            Availability::UploadCapReached { limit: 100 }
+        );
+        // Next local day: the daily counters reset, the cap does not.
+        let next_day = at("2026-11-30T09:00:00Z");
+        assert_eq!(
+            s.availability(next_day),
+            Availability::UploadCapReached { limit: 100 }
+        );
+        assert_eq!(s.counters.uploaded_today, 0);
+        s.save(&f).unwrap();
+        let mut s2 = Scheduler::load(p, &f);
+        assert_eq!(
+            s2.availability(next_day),
+            Availability::UploadCapReached { limit: 100 }
+        );
+        s2.reset_upload_cap();
+        assert!(s2.availability(next_day).is_available());
+        // Raising the cap also lets it work again.
+        s2.record_activity(next_day, 0, 150, 1);
+        s2.policy.stop_after_upload = Some(ByteSize(200));
+        assert!(s2.availability(next_day).is_available());
+    }
+
+    #[test]
+    fn accepts_the_policy_the_app_sends() {
+        let p: SchedulePolicy = serde_json::from_str(
+            r#"{"allowed_windows":[{"start":"23:00:00","end":"07:00:00"}],"allowed_days":["mon","sat"],"timezone":"Europe/Madrid","daily_upload_limit":50000000000,"stop_after_upload":500000000000,"break_minutes":null}"#,
+        )
+        .unwrap();
+        p.validate().unwrap();
+        assert_eq!(p.stop_after_upload, Some(ByteSize(500_000_000_000)));
+        assert_eq!(p.allowed_days, vec![Day::Mon, Day::Sat]);
+    }
+
+    #[test]
+    fn old_counters_without_new_fields_load() {
+        let c: UsageCounters =
+            serde_json::from_str(r#"{"day":null,"downloaded_today":1,"uploaded_today":2,"active_secs_today":3,"bytes_since_break":0,"active_secs_since_break":0,"break_until":null,"manual_pause":false}"#)
+                .unwrap();
+        assert_eq!(c.uploaded_today, 2);
+        assert_eq!(c.uploaded_since_reset, 0);
     }
 
     #[test]

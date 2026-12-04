@@ -187,6 +187,7 @@ async fn command(
         "set_manual_pause" => {
             call::<Pause, _, _, _>(args, |a| service.set_manual_pause(a.paused)).await
         }
+        "reset_upload_cap" => call::<Empty, _, _, _>(args, |_| service.reset_upload_cap()).await,
         "coordinator_join" => {
             call::<Join, _, _, _>(args, |a| {
                 service.coordinator_join(a.url, a.token, a.name, a.consent)
