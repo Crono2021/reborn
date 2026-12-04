@@ -666,4 +666,78 @@ mod tests {
             "02x04 - Los viajeros 4k HDR10 [spa, eng] [EAC3, DTSHD-MA] [6ch, 8ch] (h265) (3,12 G).mkv"
         );
     }
+
+    #[test]
+    fn palantir_decimal_gb_and_omitted_audio_langs() {
+        // Multi-audio with decimal SI GB rounding (10^9) matching Palantir/tmm.
+        let multi = MediaProbeInfo {
+            source: ProbeSource::Native,
+            width: 1920,
+            height: 1080,
+            video_codec: "h264".into(),
+            hdr_format: String::new(),
+            audio: vec![
+                AudioTrack {
+                    codec: "TrueHD".into(),
+                    channels: 1,
+                    language: "ita".into(),
+                },
+                AudioTrack {
+                    codec: "AC3".into(),
+                    channels: 2,
+                    language: "spa".into(),
+                },
+            ],
+            subtitles: vec![],
+            duration_secs: None,
+            container_title: String::new(),
+            container_ext: "mkv".into(),
+        };
+        assert_eq!(
+            format_palantir_movie(
+                "Matrimonio a la italiana",
+                Some(1964),
+                "",
+                49687,
+                Some(&multi),
+                "",
+                &[],
+                12_109_902_131,
+                "mkv",
+            ),
+            "Matrimonio a la italiana (1964) [tmdbid=49687] 1080p [ita, spa] [TrueHD, AC3] [1ch, 2ch] (h264) (12,11 G).mkv"
+        );
+
+        // Missing audio language metadata omits empty [] brackets cleanly.
+        let no_lang = MediaProbeInfo {
+            source: ProbeSource::Native,
+            width: 1920,
+            height: 1080,
+            video_codec: "h264".into(),
+            hdr_format: String::new(),
+            audio: vec![AudioTrack {
+                codec: "AC3".into(),
+                channels: 6,
+                language: String::new(),
+            }],
+            subtitles: vec![],
+            duration_secs: None,
+            container_title: String::new(),
+            container_ext: "mkv".into(),
+        };
+        assert_eq!(
+            format_palantir_movie(
+                "Viaje al centro de la Tierra",
+                Some(2008),
+                "",
+                88751,
+                Some(&no_lang),
+                "",
+                &[],
+                4_320_479_957,
+                "mkv",
+            ),
+            "Viaje al centro de la Tierra (2008) [tmdbid=88751] 1080p [AC3] [6ch] (h264) (4,32 G).mkv"
+        );
+    }
 }

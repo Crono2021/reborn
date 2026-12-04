@@ -782,6 +782,7 @@ const GENERIC_FOLDERS: &[&str] = &[
     "otros",
     "misc",
     "4k",
+    "3d",
     "uhd",
     "hd",
     "sd",
@@ -821,13 +822,20 @@ const GENERIC_FOLDERS: &[&str] = &[
     "series 1080p",
     "peliculas hd",
     "peliculas 4k",
+    "peliculas 3d",
     "peliculas 1080p",
     "peliculas 720p",
     "pelis hd",
     "pelis 4k",
+    "pelis 3d",
+    "pelis 1080p",
+    "pelis 720p",
+    "pelis sd",
     "movies hd",
     "movies 4k",
+    "movies 3d",
     "films hd",
+    "cine 3d",
     "estrenos",
     "novedades",
     "pendientes",
@@ -901,7 +909,7 @@ fn fold_ascii_words(s: &str) -> String {
 static GENERIC_FOLDERS_SET: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| GENERIC_FOLDERS.iter().copied().collect());
 static GENERIC_FOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([a-z]|volume ?\d+|vol ?\d+|disco? ?\d+|disk ?\d+|dvd ?\d+|cd ?\d+|\d+)$")
+    Regex::new(r"^([a-z]|volume ?\d+|vol ?\d+|disco? ?\d+|disk ?\d+|dvd ?\d+|cd ?\d+|\d+|(?:pelis|peliculas|movies|films|cine|series|anime|documentales) (?:19\d\d|20\d\d|\d0s|3d|4k|uhd|hd|sd|2160p|1080p|720p|576p|480p|remux|microhd|bdremux|bluray|hdr))$")
         .expect("generic folder")
 });
 static COLLECTION_FOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1878,5 +1886,25 @@ mod tests {
             resolve_episode_against_catalog(2, &[], None, "Materia oscura", &catalog),
             Some((2, vec![2]))
         );
+    }
+
+    #[test]
+    fn skips_library_decade_and_3d_folders() {
+        for f in [
+            "Pelis - 1960",
+            "Pelis - 1980",
+            "Pelis - 2020",
+            "Pelis - 3D",
+            "3D",
+            "Peliculas 3D",
+            "Cine 80s",
+        ] {
+            assert!(is_generic_folder(f), "expected generic folder: {f}");
+            let ctx = analyze_parent_folders(&[f], false);
+            assert!(ctx.folders.is_empty(), "folder should be skipped: {f}");
+        }
+        // Real titles containing numbers/years must NOT be treated as generic.
+        assert!(!is_generic_folder("Blade Runner 2049 (2017)"));
+        assert!(!is_generic_folder("1997 - Rescate en Nueva York (1981)"));
     }
 }
