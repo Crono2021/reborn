@@ -19,6 +19,9 @@ pub struct JobOutcome {
     pub par2_files: Vec<NzbFile>,
     /// Machine-readable warnings (e.g. [`crate::naming::COLLISION_WARNING`]).
     pub warnings: Vec<String>,
+    /// Post-upload check on the download account (`None`: no download
+    /// account, or the check could not run).
+    pub verification: Option<crate::verify::VerificationReport>,
 }
 
 /// Transfers the files of a job sequentially. `progress[i]` tracks file `i`.
@@ -46,6 +49,12 @@ pub async fn transfer_job(
     }
     let mut outcomes = Vec::with_capacity(files.len());
     let mut par2_files = Vec::new();
+    // Articles are checked file by file as soon as they are posted (in the
+    // background when the download account is separate).
+    let verifier = engine
+        .verifier
+        .clone()
+        .map(crate::verify::JobVerifier::new);
     let mut push_warning = |w: &str| {
         if !warnings.iter().any(|existing| existing == w) {
             warnings.push(w.to_string());
@@ -58,7 +67,12 @@ pub async fn transfer_job(
         let source = Arc::clone(&f.source);
         let file_count = f.file_count;
         let mut outcome = engine
-            .transfer_file(f, control, Arc::clone(&progress[i]))
+            .transfer_file_checked(
+                f,
+                control,
+                Arc::clone(&progress[i]),
+                verifier.as_ref().map(|v| v.sender()),
+            )
             .await?;
         if outcome.par2_skipped {
             push_warning(crate::naming::PAR2_SKIPPED_WARNING);
@@ -80,7 +94,14 @@ pub async fn transfer_job(
                 }
                 let vid = format!("{parent_id}:r{resets}:par2:{}", vol.file_name);
                 let nzb_file = engine
-                    .transfer_par2_volume(vid, job_id, vol, control, Arc::clone(&progress[i]))
+                    .transfer_par2_volume(
+                        vid,
+                        job_id,
+                        vol,
+                        control,
+                        Arc::clone(&progress[i]),
+                        verifier.as_ref().map(|v| v.sender()),
+                    )
                     .await?;
                 par2_files.push(nzb_file);
             }
@@ -103,6 +124,11 @@ pub async fn transfer_job(
                         let rebuilt = engine
                             .rebuild_par2_nzb_files(job_id, &set.volume_file_ids)
                             .await?;
+                        if let Some(v) = verifier.as_ref() {
+                            for (vid, f) in set.volume_file_ids.iter().zip(&rebuilt) {
+                                v.submit(vid, f);
+                            }
+                        }
                         par2_files.extend(rebuilt);
                     }
                     Par2SetState::Skipped => {
@@ -128,6 +154,11 @@ pub async fn transfer_job(
                             let rebuilt = engine
                                 .rebuild_par2_nzb_files(job_id, &set.volume_file_ids)
                                 .await?;
+                            if let Some(v) = verifier.as_ref() {
+                                for (vid, f) in set.volume_file_ids.iter().zip(&rebuilt) {
+                                    v.submit(vid, f);
+                                }
+                            }
                             par2_files.extend(rebuilt);
                         } else {
                             // Posting was interrupted partway through the PAR2
@@ -168,6 +199,7 @@ pub async fn transfer_job(
                                         vol,
                                         control,
                                         Arc::clone(&progress[i]),
+                                        verifier.as_ref().map(|v| v.sender()),
                                     )
                                     .await?;
                                 par2_files.push(nzb_file);
@@ -184,6 +216,40 @@ pub async fn transfer_job(
         }
         outcomes.push(outcome);
     }
+    let verification = match verifier {
+        None => None,
+        Some(v) => {
+            let upload: Vec<_> = engine.accounts.iter().map(|a| a.nntp.clone()).collect();
+            match v.finish(&upload, control.token()).await {
+                None => None,
+                Some((report, lost)) => {
+                    if control.is_cancelled() {
+                        return Err(TransferError::Cancelled);
+                    }
+                    if !lost.is_empty() {
+                        tracing::warn!(
+                            lost = lost.len(),
+                            checked = report.checked,
+                            "articles accepted but missing after upload; reopening them"
+                        );
+                        engine
+                            .store
+                            .run(move |s| s.reopen_lost_segments(&lost))
+                            .await?;
+                        return Err(TransferError::LostArticles { lost: report.lost });
+                    }
+                    tracing::info!(
+                        checked = report.checked,
+                        not_propagated = report.not_propagated,
+                        waited_ms = report.waited_ms,
+                        cross_server = report.cross_server,
+                        "upload check passed"
+                    );
+                    Some(report)
+                }
+            }
+        }
+    };
     // No `title` meta: the NZB must not reveal the original name.
     let mut nzb_files: Vec<NzbFile> = outcomes.iter().map(|o| o.nzb_file.clone()).collect();
     nzb_files.extend(par2_files.iter().cloned());
@@ -215,5 +281,6 @@ pub async fn transfer_job(
         files: outcomes,
         par2_files,
         warnings,
+        verification,
     })
 }

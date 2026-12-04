@@ -656,6 +656,56 @@ impl CheckpointStore {
         Ok((n + n_par2) as u64)
     }
 
+    /// Reopens articles the server accepted but lost (post-upload check).
+    /// They go back to `planned` with their Message-IDs, and each affected
+    /// file restarts from the beginning: a resume re-reads the source, skips
+    /// every confirmed segment and checks the reopened ones with `STAT`
+    /// before reposting only those (same Message-ID, same bytes). A lost
+    /// PAR2 volume reopens its set so the volumes are regenerated and only
+    /// the missing ones posted. Returns the number of files reopened.
+    pub fn reopen_lost_segments(&self, lost: &[(String, u64)]) -> Result<u64, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let t = now();
+        let mut files: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for (file_id, idx) in lost {
+            tx.execute(
+                "UPDATE segments SET status = 'planned', updated_at = ?3 WHERE file_id = ?1 AND idx = ?2",
+                params![file_id, *idx as i64, t],
+            )?;
+            files.insert(file_id);
+        }
+        let mut sets: Vec<(String, i64, String)> = Vec::new();
+        {
+            let mut st = tx.prepare(
+                "SELECT parent_file_id, parent_resets, volume_file_ids FROM par2_sets WHERE state = 'complete'",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            for row in rows {
+                sets.push(row?);
+            }
+        }
+        for file_id in &files {
+            tx.execute(
+                "UPDATE files SET status = 'in_progress', confirmed_contiguous = 0, sha_state = NULL,
+                    crc_state = NULL, sha256 = NULL, updated_at = ?2 WHERE file_id = ?1",
+                params![file_id, t],
+            )?;
+            for (parent, resets, json) in &sets {
+                let ids: Vec<String> = serde_json::from_str(json)
+                    .map_err(|e| StoreError::Corrupt(format!("par2_sets: {e}")))?;
+                if ids.iter().any(|v| v == file_id) {
+                    tx.execute(
+                        "UPDATE par2_sets SET state = 'in_progress' WHERE parent_file_id = ?1 AND parent_resets = ?2",
+                        params![parent, resets],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(files.len() as u64)
+    }
+
     /// Persists the PAR 2.0 volume set state for `(parent_file_id, parent_resets)`.
     pub fn record_par2_set(
         &self,

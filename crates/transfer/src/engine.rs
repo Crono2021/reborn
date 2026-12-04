@@ -142,6 +142,10 @@ pub enum TransferError {
     Config(String),
     #[error("internal error: {0}")]
     Internal(String),
+    /// The post-upload check found articles the server accepted but does not
+    /// have. They were reopened in the checkpoint: a retry reposts only them.
+    #[error("{lost} articles missing after upload; they will be reposted")]
+    LostArticles { lost: u64 },
 }
 
 impl TransferError {
@@ -164,7 +168,7 @@ impl TransferError {
         match self {
             TransferError::Source(e) => e.is_transient() || matches!(e, SourceError::Expired),
             TransferError::Nntp(e) => e.is_transient(),
-            TransferError::Truncated { .. } => true,
+            TransferError::Truncated { .. } | TransferError::LostArticles { .. } => true,
             _ => false,
         }
     }
@@ -207,9 +211,39 @@ pub struct FileOutcome {
 
 pub struct Engine {
     pub cfg: EngineConfig,
+    /// First upload account (kept for callers that need one server).
     pub nntp: NntpConfig,
+    /// Every upload account with the posters it gets (sums to
+    /// `cfg.nntp_connections`).
+    pub accounts: Vec<PostAccount>,
+    /// Post-upload availability check (`None`: no download account).
+    pub verifier: Option<crate::verify::VerifyTarget>,
     pub store: CheckpointStore,
     pub limits: Arc<Limits>,
+}
+
+/// One Usenet account used for posting and how many posters it gets.
+#[derive(Debug, Clone)]
+pub struct PostAccount {
+    pub nntp: NntpConfig,
+    pub connections: usize,
+}
+
+/// Interleaves posters between accounts in proportion to their connections
+/// (`[A:3, B:2]` → `A B A B A`), so a small file that needs few posters
+/// still spreads over every account.
+fn poster_accounts(accounts: &[PostAccount]) -> Vec<usize> {
+    let mut left: Vec<usize> = accounts.iter().map(|a| a.connections).collect();
+    let mut out = Vec::with_capacity(left.iter().sum());
+    while left.iter().any(|&n| n > 0) {
+        for (i, n) in left.iter_mut().enumerate() {
+            if *n > 0 {
+                *n -= 1;
+                out.push(i);
+            }
+        }
+    }
+    out
 }
 
 struct SegJob {
@@ -229,13 +263,16 @@ enum Event {
         len: u64,
         snapshot: (Sha256State, u32),
         posted: bool,
+        message_id: String,
     },
     Fatal(TransferError),
 }
 
 struct Ctx {
     cfg: EngineConfig,
-    nntp: NntpConfig,
+    /// Upload accounts; poster `i` uses `accounts[poster_accounts[i]]`.
+    accounts: Vec<NntpConfig>,
+    poster_accounts: Vec<usize>,
     store: CheckpointStore,
     limits: Arc<Limits>,
     control: TransferControl,
@@ -307,13 +344,51 @@ impl Engine {
         store: CheckpointStore,
         limits: Arc<Limits>,
     ) -> Result<Self, TransferError> {
+        let connections = cfg.nntp_connections;
+        Self::with_accounts(
+            cfg,
+            vec![PostAccount { nntp, connections }],
+            store,
+            limits,
+        )
+    }
+
+    /// Posts through several accounts at once: `cfg.nntp_connections` becomes
+    /// the sum of their connections. A [`ConnectionSplit`] (download and
+    /// upload sharing one account) needs exactly one account.
+    pub fn with_accounts(
+        mut cfg: EngineConfig,
+        accounts: Vec<PostAccount>,
+        store: CheckpointStore,
+        limits: Arc<Limits>,
+    ) -> Result<Self, TransferError> {
+        let Some(first) = accounts.first() else {
+            return Err(TransferError::Config("at least one upload account is required".into()));
+        };
+        if accounts.iter().any(|a| a.connections == 0) {
+            return Err(TransferError::Config("every upload account needs a connection".into()));
+        }
+        if cfg.split.is_some() && accounts.len() != 1 {
+            return Err(TransferError::Config(
+                "a connection split needs exactly one upload account".into(),
+            ));
+        }
+        cfg.nntp_connections = accounts.iter().map(|a| a.connections).sum();
         cfg.validate()?;
         Ok(Self {
             cfg,
-            nntp,
+            nntp: first.nntp.clone(),
+            accounts,
+            verifier: None,
             store,
             limits,
         })
+    }
+
+    /// Enables the post-upload check (see [`crate::verify::VerifyTarget`]).
+    pub fn with_verifier(mut self, target: Option<crate::verify::VerifyTarget>) -> Self {
+        self.verifier = target;
+        self
     }
 
     /// Transfers (or resumes) one file. Idempotent: a completed file returns
@@ -324,7 +399,20 @@ impl Engine {
         control: &TransferControl,
         progress: Arc<Progress>,
     ) -> Result<FileOutcome, TransferError> {
-        self.transfer_file_inner(input, None, true, None, control, progress)
+        self.transfer_file_inner(input, None, true, None, control, progress, None)
+            .await
+    }
+
+    /// Like [`Engine::transfer_file`], sending every confirmed article to a
+    /// post-upload check while the file is transferred.
+    pub async fn transfer_file_checked(
+        &self,
+        input: FileInput,
+        control: &TransferControl,
+        progress: Arc<Progress>,
+        verify: Option<crate::verify::ArticleSender>,
+    ) -> Result<FileOutcome, TransferError> {
+        self.transfer_file_inner(input, None, true, None, control, progress, verify)
             .await
     }
 
@@ -339,6 +427,7 @@ impl Engine {
         vol: Par2Volume,
         control: &TransferControl,
         upload_sink: Arc<Progress>,
+        verify: Option<crate::verify::ArticleSender>,
     ) -> Result<NzbFile, TransferError> {
         let size = vol.len();
         let name = vol.file_name;
@@ -361,6 +450,7 @@ impl Engine {
                 Some(upload_sink),
                 control,
                 par2_progress,
+                verify,
             )
             .await?;
         Ok(outcome.nzb_file)
@@ -677,6 +767,7 @@ impl Engine {
         upload_sink: Option<Arc<Progress>>,
         control: &TransferControl,
         progress: Arc<Progress>,
+        verify: Option<crate::verify::ArticleSender>,
     ) -> Result<FileOutcome, TransferError> {
         let total = total_segments(input.size, self.cfg.segment_size);
         let candidate = FileRecord {
@@ -765,7 +856,8 @@ impl Engine {
 
         let ctx = Arc::new(Ctx {
             cfg,
-            nntp: self.nntp.clone(),
+            accounts: self.accounts.iter().map(|a| a.nntp.clone()).collect(),
+            poster_accounts: poster_accounts(&self.accounts),
             store: self.store.clone(),
             limits: Arc::clone(&self.limits),
             control: control.clone(),
@@ -797,6 +889,11 @@ impl Engine {
                 .segments_confirmed
                 .store(segs.len() as u64, Ordering::Relaxed);
             progress.bytes_confirmed.store(rec.size, Ordering::Relaxed);
+            if let Some(tx) = &verify {
+                for s in &segs {
+                    let _ = tx.send((rec.file_id.clone(), s.idx, s.message_id.clone()));
+                }
+            }
             let nzb_file = build_nzb_file(&ctx, &segs);
             let media_info = rec
                 .media_info
@@ -856,7 +953,8 @@ impl Engine {
                         _ = tokio::time::sleep(stagger) => {}
                         _ = ctx.stop.cancelled() => return,
                     }
-                    if let Err(e) = post_loop(&ctx, rx, ev_tx.clone()).await {
+                    let account = ctx.poster_accounts.get(i).copied().unwrap_or(0);
+                    if let Err(e) = post_loop(&ctx, account, rx, ev_tx.clone()).await {
                         let _ = ev_tx.send(Event::Fatal(e));
                         ctx.stop.cancel();
                     }
@@ -903,7 +1001,11 @@ impl Engine {
                     len,
                     snapshot,
                     posted: p,
+                    message_id,
                 } => {
+                    if let Some(tx) = &verify {
+                        let _ = tx.send((ctx.file_id.clone(), idx, message_id));
+                    }
                     if p {
                         posted += 1;
                     } else {
@@ -1410,6 +1512,7 @@ async fn read_loop(
                     len: len as u64,
                     snapshot,
                     posted: false,
+                    message_id: s.message_id,
                 });
                 continue;
             }
@@ -1634,6 +1737,7 @@ const CONNECTION_LIMIT_PAUSE: Duration = Duration::from_secs(10);
 
 async fn post_loop(
     ctx: &Ctx,
+    account: usize,
     jobs: Arc<AsyncMutex<mpsc::Receiver<SegJob>>>,
     ev_tx: mpsc::UnboundedSender<Event>,
 ) -> Result<(), TransferError> {
@@ -1688,7 +1792,7 @@ async fn post_loop(
                             _ = ctx.stop.cancelled() => return Ok(()),
                         }),
                     };
-                    match NntpConnection::connect(&ctx.nntp).await {
+                    match NntpConnection::connect(&ctx.accounts[account]).await {
                         Ok(c) => conn = Some((c, OpenConn::new(&ctx.progress, token))),
                         Err(e) if e.is_account_problem() => return Err(e.into()),
                         Err(e)
@@ -1802,6 +1906,7 @@ async fn post_loop(
                 len: job.data.len() as u64,
                 snapshot: job.snapshot.clone(),
                 posted: true,
+                message_id: job.message_id.clone(),
             });
             drop(job); // releases the memory budget
         }
