@@ -13,6 +13,18 @@ const REFERENCE_MAX_AGE: i64 = 7 * FINGERPRINT_MAX_AGE;
 type Watermarks = [Option<u64>; 3];
 type Rates = [Option<f64>; 3];
 
+/// Articles per second each fingerprint group grows by when no rate has been
+/// measured yet. Measured on the Highwinds spool on 2026-12-04 over 90 s:
+/// boneless ~2 350/s, misc ~880/s, test ~320/s (same on three accounts).
+/// With [`RATE_SLACK`] a first fingerprint still matches when the real
+/// growth is 50 % off.
+const DEFAULT_RATES: [f64; 3] = [2_350.0, 880.0, 320.0];
+/// Measured rates above this are treated as bogus.
+const MAX_RATE: f64 = 50_000.0;
+/// Relative error allowed on the growth between two fingerprints (rates vary
+/// over the day).
+const RATE_SLACK: f64 = 0.5;
+
 #[derive(Debug)]
 struct Observation {
     worker: String,
@@ -42,7 +54,7 @@ fn growth(current: &SpoolFingerprint, measured: i64, high: Watermarks, rates: Ra
             .zip(high[i])
             .filter(|_| dt >= 60)
             .and_then(|(new, prev)| new.checked_sub(prev))
-            .map(|delta| (delta as f64 / dt as f64).min(100.0));
+            .map(|delta| (delta as f64 / dt as f64).min(MAX_RATE));
         match (instant, rates[i]) {
             (Some(current), Some(older)) => Some(0.5 * (current + older)),
             (Some(rate), None) | (None, Some(rate)) => Some(rate),
@@ -51,19 +63,22 @@ fn growth(current: &SpoolFingerprint, measured: i64, high: Watermarks, rates: Ra
     })
 }
 
+/// Same spool when the watermarks agree on at least two groups once `b` is
+/// projected to `a`'s measurement time with the group's growth rate.
 fn same_spool(a: &Observation, b: &Observation) -> bool {
-    let dt = a.measured.abs_diff(b.measured) as f64;
+    let dt = (a.measured - b.measured) as f64;
     let mut matched = 0;
     for i in 0..3 {
         if let (Some(ah), Some(bh)) = (a.high[i], b.high[i]) {
             let rate = match (a.rates[i], b.rates[i]) {
-                (Some(a), Some(b)) => a.max(b),
+                (Some(a), Some(b)) => 0.5 * (a + b),
                 (Some(r), None) | (None, Some(r)) => r,
-                // On the first observation there is no measured rate yet.
-                (None, None) => 5.0,
+                // No measured rate yet (first fingerprints).
+                (None, None) => DEFAULT_RATES[i],
             };
-            let tolerance = 1000_f64.max(rate * dt * 1.5);
-            if ah.abs_diff(bh) as f64 > tolerance {
+            let expected = bh as f64 + rate * dt;
+            let tolerance = 2_000_f64.max(rate * dt.abs() * RATE_SLACK);
+            if (ah as f64 - expected).abs() > tolerance {
                 return false;
             }
             matched += 1;
@@ -322,4 +337,77 @@ pub(super) fn has_online_other(
     )
     .optional()?
     .is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obs(measured: i64, high: Watermarks, rates: Rates) -> Observation {
+        Observation {
+            worker: "w".into(),
+            id: "a".into(),
+            measured,
+            high,
+            rates,
+            known: false,
+            spool: String::new(),
+        }
+    }
+
+    /// Real watermarks of the Highwinds spool (2026-12-04) and their growth.
+    const HW: Watermarks = [
+        Some(169_936_851_580),
+        Some(62_518_494_377),
+        Some(28_467_488_505),
+    ];
+    const RATE: [f64; 3] = [2_353.0, 883.0, 320.0];
+
+    fn later(secs: i64, drift: f64) -> Watermarks {
+        std::array::from_fn(|i| HW[i].map(|h| h + (RATE[i] * drift * secs as f64) as u64))
+    }
+
+    #[test]
+    fn a_reseller_measured_hours_later_joins_without_measured_rates() {
+        let anchor = obs(0, HW, [None; 3]);
+        for hours in [0, 1, 6, 12, 24] {
+            let secs = hours * 3600;
+            // Growth up to 30 % above or below the average.
+            for drift in [0.7, 1.0, 1.3] {
+                let r = obs(secs, later(secs, drift), [None; 3]);
+                assert!(same_spool(&r, &anchor), "{hours} h, drift {drift}");
+                assert!(
+                    same_spool(&anchor, &r),
+                    "{hours} h, drift {drift} (reverse)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn measured_rates_tighten_the_match() {
+        let rates = RATE.map(Some);
+        let anchor = obs(0, HW, rates);
+        let r = obs(6 * 3600, later(6 * 3600, 1.1), rates);
+        assert!(same_spool(&r, &anchor));
+    }
+
+    #[test]
+    fn another_backbone_does_not_match() {
+        let anchor = obs(0, HW, [None; 3]);
+        // Unrelated numbering, even if one group happens to be close.
+        let other = obs(
+            3600,
+            [
+                Some(4_123_456_789),
+                Some(62_521_675_177),
+                Some(9_876_543_210),
+            ],
+            [None; 3],
+        );
+        assert!(!same_spool(&other, &anchor));
+        // A whole day of growth too much on every group.
+        let ahead = obs(0, later(86_400, 1.0), [None; 3]);
+        assert!(!same_spool(&ahead, &anchor));
+    }
 }
