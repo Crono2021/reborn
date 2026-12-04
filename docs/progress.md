@@ -1,6 +1,6 @@
 # Estado del proyecto
 
-Última actualización: 2026-12-03.
+Última actualización: 2026-12-04.
 
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
@@ -337,6 +337,34 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   *slices* destruidos), pruebas E2E/coordinadas contra NNTP simulado y
   compilación cruzada `x86_64-pc-windows-msvc`. Pendiente: validación con
   publicación real en Usenet y ejecución nativa en Windows/x86_64.
+
+- **Verificación opcional de réplicas en el coordinador** (D38, 2026-12-04) — **Simulado**:
+  - Migración SQLite 9 (`nzb_replicas` con índice en `next_check_at`, más
+    `worker_checked`, `worker_not_propagated`, `worker_cross_server`,
+    `worker_check_ms` en `nzbs`).
+  - Hasta 5 cuentas Usenet de comprobación en *Ajustes* (contraseñas en
+    `reborn_core::Secret`, solo escritura, nunca devueltas por la API; endpoints
+    con CSRF para listar, guardar, borrar y probar conexión con login + `STAT`).
+  - Verificador en segundo plano (`crates/coordinator/src/replica.rs`): sin
+    bloquear el store durante E/S o red, un NZB a la vez por cuenta, `STAT`
+    pipelined en lotes de 200 (`stat_all`) + muestra pequeña `BODY`
+    (primer/último segmento de cada archivo + hasta 6 al azar, máx. 16)
+    validada con `reborn_yenc::decode_part` (CRC32 + tamaño + offset). Reintento
+    incremental de segmentos ausentes a 10 min, 30 min, 2 h, 6 h y paso a
+    `unavailable` + auditoría + reencolado a las 24 h; mantenimiento semanal
+    (32 `STAT` al azar con tope horario) para detectar retiradas DMCA; adelanto
+    a 30 s cuando el worker reporta `cross_server=true` y `not_propagated=0`.
+  - Puerta en Newznab (`store/public_catalog.rs` y `GET /api?t=get`): con 0
+    cuentas comportamiento idéntico al previo; con ≥ 1 cuenta solo expone
+    `verified`. Panel admin actualizado en *Ajustes*, *Catálogo* (estado de
+    réplica, detalle por cuenta y «Comprobar ahora», en consultas SQL por lotes
+    sin N+1) e *Inicio* (contadores y tiempo medio de comprobación).
+  - **Rendimiento medido contra `MockNntp`** (`cargo test --release -p reborn-coordinator --test replica benchmark_50k -- --nocapture`,
+    50 000 segmentos, 10 conexiones): **1 110 ms (~45 037 STAT/s)** en *release*
+    (1 229 ms / ~40 695 STAT/s en *debug*), descargando solo **8 segmentos
+    `BODY`** (sin descarga completa). Referencia en proveedores reales:
+    ~1 000–5 000 STAT/s con 10 conexiones (~480 STAT/s con 1 conexión).
+  - **Pendiente de validación real** contra cuentas Usenet reales (Omicron/Easynews/Newshosting).
 
 ## Pendiente (sin bloqueo)
 

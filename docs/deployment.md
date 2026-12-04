@@ -58,6 +58,28 @@ finalización del trabajo; los fallos quedan como eventos `telegram_failed`.
 NZB de más de 50 MB (límite de Telegram) se anuncian con un mensaje de texto.
 Requiere salida HTTPS hacia `api.telegram.org`.
 
+## Verificación de réplicas Usenet (opcional)
+
+En el panel → *Ajustes → Verificación de réplicas*: hasta 5 cuentas Usenet de
+solo lectura/comprobación (etiqueta, host, puerto, TLS, usuario, contraseña de
+solo escritura y conexiones de 1 a 20, por defecto 4). Sin cuentas configuradas
+no se realizan comprobaciones y la API Newznab pública sigue exponiendo los NZB
+en estado `complete` y `verified`. Al añadir la primera cuenta, los NZB ya
+completados se encolan repartidos en el tiempo y la API Newznab pasa a exponer
+únicamente los NZB en estado `verified` (confirmados en todas las cuentas).
+
+Variables de entorno de ajuste (todas opcionales):
+
+| Variable | Por defecto | Descripción |
+|---|---|---|
+| `REBORN_REPLICA_FIRST_DELAY_SECS` | `120` | Espera tras `complete` antes de la primera comprobación (s). |
+| `REBORN_REPLICA_FAST_DELAY_SECS` | `30` | Espera reducida cuando el worker informó `cross_server=true` y `not_propagated=0` (s). |
+| `REBORN_REPLICA_MAINT_PER_HOUR` | `60` | Tope de NZB verificados comprobados por hora en el mantenimiento semanal (32 `STAT` al azar). |
+| `REBORN_REPLICA_POLL_SECS` | `15` | Periodo de espera del verificador cuando no hay filas vencidas (s). |
+
+Requiere salida NNTP/NNTPS (puerto 563 con TLS recomendado) hacia los
+proveedores configurados.
+
 ## Copias de seguridad
 
 Datos en el volumen `coordinator-data` (`/data`): `coordinator.db` (SQLite WAL)

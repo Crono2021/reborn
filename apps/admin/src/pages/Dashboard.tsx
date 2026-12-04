@@ -8,6 +8,12 @@ import { Button, Card, EmptyState, Kpi, LinkButton, Poster, Progress, SectionTit
 import { api, type Home } from "../lib/api";
 import { ago, catalogTitle, jobTitle } from "../lib/format";
 
+function formatCheckMs(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return "—";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(ms >= 10_000 ? 0 : 1)} s`;
+}
+
 export default function Dashboard({ go }: { go: (t: Tab) => void }) {
   const { t, i18n } = useTranslation();
   const [h, setH] = useState<Home | null>(null);
@@ -105,6 +111,44 @@ export default function Dashboard({ go }: { go: (t: Tab) => void }) {
               <QueueToggle paused={s.queue_paused} onChange={(paused) => setH({ ...h, stats: { ...s, queue_paused: paused } })} />
             </div>
           </Card>
+          {h.replica && (
+            <Card>
+              <SectionTitle
+                action={
+                  h.replica.accounts_configured === 0 ? (
+                    <Button variant="ghost" size="sm" onClick={() => go("settings")}>
+                      {t("home.replicaConfigure")}
+                    </Button>
+                  ) : (
+                    <Status tone="good">{h.replica.accounts_configured}</Status>
+                  )
+                }
+              >
+                {t("home.replicaTitle")}
+              </SectionTitle>
+              {h.replica.accounts_configured === 0 ? (
+                <p className="text-sm text-muted">{t("home.replicaOff")}</p>
+              ) : (
+                <dl className="space-y-2 text-sm">
+                  {[
+                    [t("home.replicaVerified"), h.replica.verified.toLocaleString(i18n.language), "text-good"],
+                    [t("home.replicaPending"), h.replica.pending.toLocaleString(i18n.language), "text-info"],
+                    [t("home.replicaIncomplete"), h.replica.incomplete.toLocaleString(i18n.language), "text-warn"],
+                    ...(h.replica.corrupt > 0
+                      ? [[t("home.replicaCorrupt"), h.replica.corrupt.toLocaleString(i18n.language), "text-bad"]]
+                      : []),
+                    [t("home.replicaUnavailable"), h.replica.unavailable.toLocaleString(i18n.language), "text-bad"],
+                    [t("home.replicaAvgTime"), formatCheckMs(h.replica.avg_check_ms), ""],
+                  ].map(([k, v, cls]) => (
+                    <div key={k} className="flex justify-between gap-2">
+                      <dt className="text-muted">{k}</dt>
+                      <dd className={`font-medium tabular-nums ${cls}`}>{v}</dd>
+                    </div>
+                  ))}
+                </dl>
+              )}
+            </Card>
+          )}
           <Card>
             <SectionTitle>{t("home.totals")}</SectionTitle>
             <dl className="space-y-2 text-sm">
