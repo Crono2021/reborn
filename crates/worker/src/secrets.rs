@@ -1,13 +1,10 @@
 //! Credential storage for the worker.
 //!
-//! Secrets (AllDebrid API key, Usenet passwords, coordinator token) are kept
-//! in the operating system's credential store:
-//! macOS Keychain, Windows Credential Manager, Secret Service on Linux.
-//!
-//! There is **no plain-text fallback**. When no keyring is available (e.g. a
-//! headless Linux server or a container), secrets come from environment
-//! variables or mounted secret files ([`EnvSecretStore`]), or the CLI asks
-//! for them interactively; they are never written to the config file.
+//! Secrets come from the system keyring, environment variables, or files
+//! explicitly selected through `*_FILE` variables ([`EnvSecretStore`]).
+//! Without a keyring, CLI coordinator enrollment saves the worker token in
+//! an owner-only file on Unix next to `worker.json`. To read that file, set
+//! `REBORN_COORDINATOR_TOKEN_FILE` to its path. Secrets never go in `worker.json`.
 
 use reborn_core::Secret;
 use std::collections::HashMap;
@@ -112,6 +109,12 @@ impl EnvSecretStore {
             name.replace(['.', '-'], "_").to_ascii_uppercase()
         )
     }
+
+    /// Checks whether either override is set, even if its value is empty.
+    pub fn is_configured(name: &str) -> bool {
+        let var = Self::var_name(name);
+        std::env::var_os(&var).is_some() || std::env::var_os(format!("{var}_FILE")).is_some()
+    }
 }
 
 impl SecretStore for EnvSecretStore {
@@ -123,7 +126,7 @@ impl SecretStore for EnvSecretStore {
         {
             return Ok(Some(Secret::new(v)));
         }
-        if let Ok(path) = std::env::var(format!("{var}_FILE")) {
+        if let Some(path) = std::env::var_os(format!("{var}_FILE")) {
             let v = std::fs::read_to_string(&path)
                 .map_err(|e| SecretError::Backend(format!("{var}_FILE: {e}")))?;
             let v = v.trim_end_matches(['\r', '\n']).to_string();

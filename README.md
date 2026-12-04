@@ -78,6 +78,7 @@ pnpm --filter @reborn/desktop tauri dev
 [Arquitectura](docs/architecture.md) · [Seguridad](docs/security.md) ·
 [Protocolo](docs/protocol.md) · [Proveedores](docs/providers.md) ·
 [Despliegue](docs/deployment.md) · [Guía de usuario](docs/user-guide.md) ·
+[Guía de consola](docs/cli-guide.md) ·
 [Pruebas](docs/testing.md) · [Decisiones](docs/decisions.md) ·
 [Progreso](docs/progress.md) · [Investigación](docs/research.md)
 

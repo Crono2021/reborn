@@ -5,6 +5,12 @@
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
 
+> **Alta del worker sin llavero (2026-12-04)** — **Implementado**:
+> `coordinator join` guarda la credencial emitida en `coordinator.token` y la
+> configuración en `worker.json`. También verifica credenciales de worker
+> existentes con `REBORN_COORDINATOR_TOKEN[_FILE]`. Probado con servicios
+> locales y mocks. La guía de despliegue incluye ambos flujos para Docker.
+
 > **Validado real (AllDebrid, 2026-11-29)** — sin publicar nada en Usenet:
 > - Autenticación con la API (`reborn check`): cuenta premium reconocida; error
 >   `AUTH_BAD_APIKEY` con clave ficticia procesado correctamente.

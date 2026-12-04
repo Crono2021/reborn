@@ -204,8 +204,9 @@ impl LocalService {
             None => alldebrid || source_usenet,
         };
         let joined = ctx.config.coordinator.enabled
+            && ctx.config.coordinator.url.is_some()
             && (ctx.config.coordinator.worker_id.is_some()
-                || self.web && ctx.config.coordinator.consent_at.is_some())
+                || ctx.config.coordinator.consent_at.is_some())
             && has(names::COORDINATOR_TOKEN)?;
         Ok(Readiness {
             alldebrid,
@@ -370,7 +371,7 @@ impl LocalService {
         s.save(&ctx.paths.counters_file()).map_err(err)
     }
 
-    /// Joins the coordinator with an uploader token and starts working.
+    /// Joins the coordinator and starts working when the accounts are ready.
     pub async fn coordinator_join(
         &self,
         url: String,
@@ -379,6 +380,9 @@ impl LocalService {
         consent: bool,
     ) -> Res<String> {
         let mut lifecycle = self.operations.lock().await;
+        if !consent {
+            return Err(err(coordinated::CoordError::NoConsent));
+        }
         if self.web {
             coordinator_url(&url)?;
         }
@@ -389,28 +393,24 @@ impl LocalService {
         )
         .map_err(err)?;
         let id = if self.web && token.is_empty() {
-            // Headless installs provision an existing worker credential. The
-            // coordinator identifies the worker by this credential on each request.
-            if !consent {
-                return Err(err(coordinated::CoordError::NoConsent));
-            }
             let token = self
                 .secrets
                 .get(names::COORDINATOR_TOKEN)
                 .map_err(err)?
-                .ok_or("configure REBORN_COORDINATOR_TOKEN_FILE")?;
-            let client = coordinated::CoordinatorClient::new(&url, token).map_err(err)?;
-            client.overview().await.map_err(err)?;
-            ctx.config.coordinator = crate::config::CoordinatorSettings {
-                enabled: true,
-                url: Some(url.trim().to_owned()),
-                worker_id: None,
-                consent_at: Some(reborn_core::now_unix()),
-            };
+                .ok_or(
+                    "set REBORN_COORDINATOR_TOKEN_FILE to a file containing your worker token",
+                )?;
+            coordinated::join_with_worker_token(&mut ctx, &url, token, consent)
+                .await
+                .map_err(err)?;
             String::new()
         } else {
-            if self.web && !self.secrets.keyring_available() {
-                return Err("configure REBORN_COORDINATOR_TOKEN_FILE".into());
+            if !self.secrets.keyring_available() {
+                return Err(
+                    "no system keyring; enroll with `reborn coordinator join` and set \
+                    REBORN_COORDINATOR_TOKEN_FILE to the generated worker token file"
+                        .into(),
+                );
             }
             coordinated::join(&mut ctx, &url, &Secret::new(token), &name, consent)
                 .await

@@ -176,6 +176,104 @@ impl Drop for Coordinator {
     }
 }
 
+#[tokio::test]
+async fn cli_enrollment_without_keyring_persists_private_token_and_config() {
+    let coord = coordinator().await;
+    let temp = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(LayeredStore {
+        env: EnvSecretStore,
+        keyring: None,
+        session: Default::default(),
+    });
+    let mut ctx = WorkerContext::open(
+        Paths::under(temp.path()),
+        WorkerConfig::default(),
+        secrets.clone(),
+    )
+    .unwrap();
+    let first_enrollment = Secret::new(
+        coord
+            .store
+            .create_enrollment_token("headless", 3600, api::now())
+            .unwrap(),
+    );
+    crate::enroll_coordinator(
+        &mut ctx,
+        &secrets,
+        &coord.url,
+        "headless",
+        &first_enrollment,
+        false,
+    )
+    .await
+    .unwrap();
+    let token_path = temp.path().join(names::COORDINATOR_TOKEN);
+    let first_token = Secret::new(std::fs::read_to_string(&token_path).unwrap());
+    let first_config = std::fs::read(&ctx.paths.config_file).unwrap();
+    let enrollment = Secret::new(
+        coord
+            .store
+            .create_enrollment_token("headless", 3600, api::now())
+            .unwrap(),
+    );
+
+    let error = crate::enroll_coordinator(
+        &mut ctx,
+        &secrets,
+        &coord.url,
+        "headless",
+        &enrollment,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("already exists"));
+    assert!(error.contains("--force"));
+    assert!(!error.contains(first_token.expose()));
+    assert!(!error.contains(enrollment.expose()));
+    assert!(std::fs::read_to_string(&token_path).unwrap() == first_token.expose());
+    assert_eq!(std::fs::read(&ctx.paths.config_file).unwrap(), first_config);
+    assert_eq!(coord.store.list_workers(api::now(), 300).unwrap().len(), 1);
+
+    // The failed attempt left the same enrollment token usable.
+    crate::enroll_coordinator(
+        &mut ctx,
+        &secrets,
+        &coord.url,
+        "headless",
+        &enrollment,
+        true,
+    )
+    .await
+    .unwrap();
+    let token = Secret::new(std::fs::read_to_string(&token_path).unwrap());
+    assert_ne!(token, first_token);
+    assert!(token.expose().starts_with("wkr_"));
+    assert_eq!(token.expose(), token.expose().trim());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let config = WorkerConfig::load(&ctx.paths.config_file).unwrap();
+    assert!(config.coordinator.enabled);
+    assert_eq!(config.coordinator.url.as_deref(), Some(coord.url.as_str()));
+    assert!(config.coordinator.consent_at.is_some());
+    let id = coord
+        .store
+        .authenticate_worker(token.expose(), api::now())
+        .unwrap();
+    assert_eq!(config.coordinator.worker_id, Some(id));
+    assert!(
+        !std::fs::read_to_string(&ctx.paths.config_file)
+            .unwrap()
+            .contains(token.expose())
+    );
+}
+
 #[allow(clippy::field_reassign_with_default)]
 async fn service(
     temp: &TempDir,
@@ -360,6 +458,10 @@ async fn session_protects_routes_and_api_commands_use_simulated_services() {
         .await;
     assert_eq!(status, StatusCode::OK, "{joined}");
     assert!(joined.as_str().is_some());
+    let saved = WorkerConfig::load(&Paths::under(temp.path()).config_file).unwrap();
+    assert!(saved.coordinator.enabled);
+    assert!(saved.coordinator.consent_at.is_some());
+    assert_eq!(saved.coordinator.worker_id, None);
     let (status, started) = client.command("worker_start", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{started}");
 

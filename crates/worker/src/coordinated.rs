@@ -14,6 +14,9 @@ use crate::secrets::names;
 use reborn_core::{ByteRate, Secret};
 use reborn_protocol as proto;
 use reborn_transfer::TransferControl;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -102,16 +105,10 @@ impl CoordinatorClient {
                 .json()
                 .await
                 .map(Some)
-                .map_err(|e| CoordError::Http(e.to_string())),
+                .map_err(|_| CoordError::Http("invalid coordinator response".into())),
             204 => Ok(None),
             401 | 403 => Err(CoordError::Unauthorized),
-            s => {
-                let body = r.text().await.unwrap_or_default();
-                Err(CoordError::Http(format!(
-                    "HTTP {s}: {}",
-                    reborn_core::redact(&body.chars().take(200).collect::<String>())
-                )))
-            }
+            s => Err(CoordError::Http(format!("HTTP {s}"))),
         }
     }
 
@@ -136,7 +133,10 @@ impl CoordinatorClient {
             .await
             .map_err(|e| CoordError::Http(reborn_core::redact(&e.without_url().to_string())))?;
         match r.status().as_u16() {
-            200 => r.json().await.map_err(|e| CoordError::Http(e.to_string())),
+            200 => r
+                .json()
+                .await
+                .map_err(|_| CoordError::Http("invalid coordinator response".into())),
             401 | 403 => Err(CoordError::Unauthorized),
             // Older coordinators do not have this endpoint.
             s => Err(CoordError::Http(format!("HTTP {s}"))),
@@ -172,7 +172,7 @@ impl CoordinatorClient {
                 .json()
                 .await
                 .map(Some)
-                .map_err(|e| CoordError::Http(e.to_string())),
+                .map_err(|_| CoordError::Http("invalid coordinator response".into())),
             404 => Ok(None),
             401 | 403 => Err(CoordError::Unauthorized),
             s => Err(CoordError::Http(format!("HTTP {s}"))),
@@ -236,12 +236,50 @@ pub async fn join(
     worker_name: &str,
     consent: bool,
 ) -> Result<String, WorkerError> {
+    let resp = register(url, enrollment, worker_name, consent).await?;
+    let token = Secret::new(resp.worker_token);
+    ctx.secrets
+        .set(names::COORDINATOR_TOKEN, &token)
+        .map_err(|e| recovery_error(&resp.worker_id, &token, e))?;
+    set_joined_config(ctx, url, Some(resp.worker_id.clone()));
+    Ok(resp.worker_id)
+}
+
+/// Registers and writes the worker token to a private file for headless use.
+pub async fn join_to_token_file(
+    ctx: &mut WorkerContext,
+    url: &str,
+    enrollment: &Secret,
+    worker_name: &str,
+    consent: bool,
+    path: &Path,
+    force: bool,
+) -> Result<String, WorkerError> {
+    if !consent {
+        return Err(WorkerError::Other(CoordError::NoConsent.to_string()));
+    }
+    let reservation = TokenReservation::open(path, force)?;
+    let resp = register(url, enrollment, worker_name, consent).await?;
+    let token = Secret::new(resp.worker_token);
+    reservation
+        .persist(path, &token)
+        .map_err(|e| recovery_error(&resp.worker_id, &token, e))?;
+    set_joined_config(ctx, url, Some(resp.worker_id.clone()));
+    Ok(resp.worker_id)
+}
+
+async fn register(
+    url: &str,
+    enrollment: &Secret,
+    worker_name: &str,
+    consent: bool,
+) -> Result<proto::RegisterResponse, WorkerError> {
     if !consent {
         return Err(WorkerError::Other(CoordError::NoConsent.to_string()));
     }
     let client = CoordinatorClient::new(url, Secret::new(""))
         .map_err(|e| WorkerError::Other(e.to_string()))?;
-    let resp: proto::RegisterResponse = client
+    client
         .post(
             "register",
             &proto::RegisterRequest {
@@ -255,14 +293,133 @@ pub async fn join(
         )
         .await
         .map_err(|e| WorkerError::Other(e.to_string()))?
-        .ok_or_else(|| WorkerError::Other("empty registration response".into()))?;
-    ctx.secrets
-        .set(names::COORDINATOR_TOKEN, &Secret::new(resp.worker_token))?;
+        .ok_or_else(|| WorkerError::Other("empty registration response".into()))
+}
+
+/// Activates a provisioned worker token after verifying it with the coordinator.
+pub async fn join_with_worker_token(
+    ctx: &mut WorkerContext,
+    url: &str,
+    token: Secret,
+    consent: bool,
+) -> Result<(), WorkerError> {
+    if !consent {
+        return Err(WorkerError::Other(CoordError::NoConsent.to_string()));
+    }
+    let client =
+        CoordinatorClient::new(url, token).map_err(|e| WorkerError::Other(e.to_string()))?;
+    client
+        .overview()
+        .await
+        .map_err(|e| WorkerError::Other(e.to_string()))?;
+    set_joined_config(ctx, url, None);
+    Ok(())
+}
+
+fn set_joined_config(ctx: &mut WorkerContext, url: &str, worker_id: Option<String>) {
     ctx.config.coordinator.enabled = true;
     ctx.config.coordinator.url = Some(url.trim().to_string());
-    ctx.config.coordinator.worker_id = Some(resp.worker_id.clone());
+    ctx.config.coordinator.worker_id = worker_id;
     ctx.config.coordinator.consent_at = Some(reborn_core::now_unix());
-    Ok(resp.worker_id)
+}
+
+fn recovery_error(worker_id: &str, token: &Secret, error: impl std::fmt::Display) -> WorkerError {
+    let redact = |value: &str| {
+        let value = if token.is_empty() {
+            value.to_owned()
+        } else {
+            value.replace(token.expose(), "[REDACTED]")
+        };
+        reborn_core::redact(&value)
+    };
+    let worker_id = redact(worker_id);
+    let error = redact(&error.to_string());
+    WorkerError::Other(format!(
+        "could not save the credential for registered worker {worker_id}: {error}. The enrollment token was spent; request a new enrollment token and revoke this worker in the coordinator panel."
+    ))
+}
+
+struct TokenReservation {
+    path: PathBuf,
+    file: Option<fs::File>,
+    committed: bool,
+}
+
+impl TokenReservation {
+    fn open(path: &Path, force: bool) -> Result<Self, WorkerError> {
+        if force {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if !meta.is_file() => {
+                    return Err(WorkerError::Other(format!(
+                        "coordinator token destination {} must be a regular file",
+                        path.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Reserve storage before spending the enrollment token. When replacing
+        // a credential, keep it in place until the new token is fully written.
+        let write_path = if force {
+            path.with_extension("token.pending")
+        } else {
+            path.to_path_buf()
+        };
+        let file = open_private(&write_path).map_err(|e| {
+            let detail = match (e.kind(), force) {
+                (io::ErrorKind::AlreadyExists, false) => {
+                    "already exists (use --force to replace it)".into()
+                }
+                _ => e.to_string(),
+            };
+            WorkerError::Other(format!(
+                "cannot create coordinator token file {}: {detail}",
+                write_path.display()
+            ))
+        })?;
+        Ok(Self {
+            path: write_path,
+            file: Some(file),
+            committed: false,
+        })
+    }
+
+    fn persist(mut self, destination: &Path, token: &Secret) -> io::Result<()> {
+        let mut file = self.file.take().expect("token reservation is open");
+        file.write_all(token.expose().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if self.path != destination {
+            fs::rename(&self.path, destination)?;
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for TokenReservation {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn open_private(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
 }
 
 /// Sends the nick the user chose ([`RuntimeStatus::want_nick`]) unless the
@@ -304,7 +461,7 @@ pub fn client_for(ctx: &WorkerContext) -> Result<CoordinatorClient, WorkerError>
     let token = ctx
         .secrets
         .get(names::COORDINATOR_TOKEN)?
-        .ok_or_else(|| WorkerError::Other(CoordError::NotJoined.to_string()))?;
+        .ok_or_else(|| WorkerError::Other("coordinator worker token missing; set REBORN_COORDINATOR_TOKEN_FILE to a file containing your worker token".into()))?;
     CoordinatorClient::new(url, token).map_err(|e| WorkerError::Other(e.to_string()))
 }
 
@@ -705,5 +862,15 @@ mod tests {
             Err(CoordError::BadUrl)
         ));
         assert!(matches!(validate_url("ftp://x"), Err(CoordError::Insecure)));
+    }
+
+    #[test]
+    fn credential_persistence_error_redacts_bare_tokens() {
+        let token = Secret::new("wkr_mock_sensitive");
+        let backend_error = format!("could not save {}", token.expose());
+        let error = recovery_error("worker-id", &token, backend_error).to_string();
+        assert!(error.contains("worker-id"));
+        assert!(error.contains("[REDACTED]"));
+        assert!(!error.contains(token.expose()));
     }
 }

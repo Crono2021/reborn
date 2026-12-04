@@ -105,7 +105,9 @@ NZBGet…). Con NZBGet y varios archivos del mismo tipo, desactiva
 
 ## 5. Colaborar con un coordinador
 
-El administrador te da la dirección y un token de alta.
+El administrador te da la dirección y un token de alta de un solo uso. El
+comando explica qué implica colaborar, pide consentimiento y luego solicita
+ese token sin mostrarlo:
 
 ```sh
 reborn coordinator join https://coordinador.example --name mi-nas
@@ -113,10 +115,42 @@ reborn coordinator nick tu_apodo      # opcional; --clear para ser «Anónimo»
 reborn worker                         # trabaja hasta Ctrl-C
 ```
 
-`join` explica qué implica y pide tu consentimiento; en instalaciones
-desatendidas añade `--i-consent`. El coordinador nunca recibe tus claves y
-sus límites sólo pueden reducir los tuyos. Para dejarlo:
-`reborn coordinator leave`.
+En una instalación desatendida puedes añadir `--i-consent` para omitir la
+pregunta de consentimiento; el token de alta se sigue solicitando. El
+coordinador nunca recibe tus claves y sus límites sólo pueden reducir los
+tuyos. Para dejarlo: `reborn coordinator leave`.
+
+### Alta sin llavero del sistema
+
+Si la CLI no tiene un llavero seguro disponible, al completar el alta guarda
+el token nuevo del worker en `coordinator.token`, junto a `worker.json`, con
+permisos `0600` en Unix. La salida indica la ruta y la variable
+`REBORN_COORDINATOR_TOKEN_FILE` que debes configurar para iniciar el worker.
+La CLI no vuelve a buscar ni cargar ese archivo automáticamente: configura la
+variable de forma explícita. El archivo permanece en disco aunque luego uses
+otra forma de cargar el secreto.
+
+```sh
+REBORN_COORDINATOR_TOKEN_FILE=/ruta/al/coordinator.token reborn worker
+```
+
+Si ya existe ese archivo, `join` termina antes de registrarse para evitar
+reemplazarlo por accidente. Añade `--force` sólo si quieres reemplazar el
+archivo de salida con el token del worker recién registrado.
+
+Si ya tienes una credencial de worker (`wkr_…`), no uses el token de alta de
+un solo uso. Pasa la credencial existente por `REBORN_COORDINATOR_TOKEN` o,
+preferiblemente, por `REBORN_COORDINATOR_TOKEN_FILE`; `join` valida esa
+credencial con el coordinador, omite la solicitud de token de alta y guarda
+la configuración de `worker.json`. Para una sesión no interactiva también
+puedes indicar `--i-consent`. Usa la misma variable al ejecutar el worker; no
+hace falta editar `worker.json`:
+
+```sh
+export REBORN_COORDINATOR_TOKEN_FILE=/ruta/al/secreto-del-worker
+reborn coordinator join https://coordinador.example --name mi-nas --i-consent
+reborn worker
+```
 
 ### Dejarlo funcionando como servicio (Linux, systemd)
 
@@ -189,8 +223,11 @@ Sin llavero, el asistente indica las variables `REBORN_*_FILE` que debe
 leer el proceso. Usa el nombre del perfil mostrado para la contraseña Usenet
 (por ejemplo, `REBORN_USENET_DESTINO_PASSWORD_FILE`). Para colaborar,
 `REBORN_COORDINATOR_TOKEN_FILE` debe contener el token de un worker ya
-registrado en ese coordinador. «Volver a comprobar» vuelve a leer los archivos
-configurados. Reinicia el servicio si cambias sus variables de entorno.
+registrado en ese coordinador. Si sólo tienes un token de alta, ejecuta
+`reborn coordinator join` primero y arranca `reborn web` con el mismo
+`REBORN_HOME` y la ruta de `coordinator.token` en la variable.
+«Volver a comprobar» vuelve a leer los archivos configurados. Reinicia el
+servicio si cambias sus variables de entorno.
 
 Para systemd, usa la unidad de arriba con
 `ExecStart=/usr/local/bin/reborn web` y las variables de los perfiles

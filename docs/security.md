@@ -21,8 +21,11 @@
 
 Orden de búsqueda: variables de entorno `REBORN_*` / `REBORN_*_FILE`
 (despliegues sin escritorio) → sesión en memoria → llavero del SO.
-Si no hay llavero, **no** se guarda nada en disco: la CLI y la app avisan y
-ofrecen variables de entorno o pedir la clave en cada inicio.
+Sin llavero, las cuentas se configuran mediante variables o archivos de
+secretos. Al registrar un worker desde la CLI, `reborn coordinator join`
+guarda la credencial emitida en `coordinator.token` junto a `worker.json`,
+con permisos `0600` en Unix. Su lectura requiere configurar
+`REBORN_COORDINATOR_TOKEN_FILE` con la ruta del archivo.
 
 Nombres: `alldebrid.api_key`, `usenet.<perfil>.password`, `coordinator.token`.
 
