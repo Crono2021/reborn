@@ -1,10 +1,11 @@
-import { ChevronRight, Download, ExternalLink, FilePlus, History, Pencil, RefreshCw, Search, Trash, Check, X } from "lucide-react";
+import type { TFunction } from "i18next";
+import { ChevronRight, Download, ExternalLink, FilePlus, History, Pencil, RefreshCw, Search, ShieldCheck, Trash, Check, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ExternalNzbQueue from "../components/ExternalNzbQueue";
 import { KindTabs, MetaChips, MetaEditor, type KindTab } from "../components/Media";
 import { Button, Card, Chip, Drawer, EmptyState, Input, LinkButton, Notice, Poster, Select, Spinner, Status, cn, formatBytes, type Tone } from "../components/ui";
-import { api, type CatalogEvent, type CatalogRow, type Kind, type TmdbView } from "../lib/api";
+import { api, type CatalogEvent, type CatalogRow, type Kind, type NzbReplicaSummary, type ReplicaSummaryStatus, type TmdbView } from "../lib/api";
 import { ago, pad2, stateTone, tmdbUrl } from "../lib/format";
 
 /** One card: every file of a film, or every episode file of a series. */
@@ -19,17 +20,48 @@ interface Group {
   latest: number;
   /** Worst confidence among its files. */
   confidence: string;
+  /** Worst replica verification status among its files. */
+  replicaStatus: ReplicaSummaryStatus;
 }
 
 const CONF_ORDER = ["unverified", "probable", "confirmed"];
+const REPLICA_ORDER: ReplicaSummaryStatus[] = ["unavailable", "corrupt", "incomplete", "pending", "unchecked", "verified"];
+
+function replicaTone(status: string): Tone {
+  switch (status) {
+    case "verified":
+    case "ok":
+      return "good";
+    case "pending":
+      return "info";
+    case "incomplete":
+      return "warn";
+    case "corrupt":
+    case "unavailable":
+    case "missing":
+      return "bad";
+    default:
+      return "neutral";
+  }
+}
+
+function replicaSummaryLabel(t: TFunction, rep?: NzbReplicaSummary | null): string {
+  const st = rep?.status ?? "unchecked";
+  if (st === "incomplete" && rep && rep.segments_total > 0) {
+    return t("catalog.replica.incomplete", { present: rep.segments_present, total: rep.segments_total });
+  }
+  if (st === "incomplete") return t("catalog.replica.incompleteShort");
+  return t(`catalog.replica.${st}`, st);
+}
 
 function groupRows(rows: CatalogRow[]): Group[] {
   const map = new Map<string, Group>();
   for (const r of rows) {
     const key = r.kind && r.tmdb_id ? `${r.kind}:${r.tmdb_id}` : `file:${r.id}`;
     let g = map.get(key);
+    const rs: ReplicaSummaryStatus = r.replica?.status ?? "unchecked";
     if (!g) {
-      g = { key, kind: r.kind, tmdbId: r.tmdb_id, title: "", tmdb: null, rows: [], size: 0, latest: 0, confidence: "confirmed" };
+      g = { key, kind: r.kind, tmdbId: r.tmdb_id, title: "", tmdb: null, rows: [], size: 0, latest: 0, confidence: "confirmed", replicaStatus: rs };
       map.set(key, g);
     }
     g.rows.push(r);
@@ -37,6 +69,7 @@ function groupRows(rows: CatalogRow[]): Group[] {
     g.latest = Math.max(g.latest, r.published_at);
     if (!g.tmdb?.title && r.tmdb) g.tmdb = r.tmdb;
     if (CONF_ORDER.indexOf(r.confidence) < CONF_ORDER.indexOf(g.confidence)) g.confidence = r.confidence;
+    if (REPLICA_ORDER.indexOf(rs) < REPLICA_ORDER.indexOf(g.replicaStatus)) g.replicaStatus = rs;
   }
   for (const g of map.values()) {
     g.title = g.tmdb?.title ?? prettyName(g.rows[0]!.original_name);
@@ -79,6 +112,15 @@ function GroupCard({ g, onOpen }: { g: Group; onOpen: () => void }) {
         {g.confidence !== "confirmed" && (
           <span className="absolute top-2 left-2">
             <Status tone={confTone(g.confidence)}>{t(`states.${g.confidence}`)}</Status>
+          </span>
+        )}
+        {g.replicaStatus !== "unchecked" && (
+          <span className="absolute right-2 bottom-2">
+            <Status tone={replicaTone(g.replicaStatus)}>
+              {g.replicaStatus === "incomplete"
+                ? t("catalog.replica.incompleteShort")
+                : t(`catalog.replica.${g.replicaStatus}`, g.replicaStatus)}
+            </Status>
           </span>
         )}
       </div>
@@ -173,6 +215,83 @@ function FileRow({ r, reload, onError }: { r: CatalogRow; reload: () => Promise<
             {t("catalog.published", { when: ago(r.published_at, i18n.language) })} · {t(`states.${r.provenance}`, r.provenance)}
           </div>
           {r.sha256 && <div className="mt-0.5 truncate font-mono text-[11px] text-muted">SHA-256 {r.sha256}</div>}
+          <div className="mt-2 rounded-md border border-line bg-surface-2/60 p-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-muted">{t("catalog.replicaColumn")}:</span>
+              <Status tone={replicaTone(r.replica?.status ?? "unchecked")}>{replicaSummaryLabel(t, r.replica)}</Status>
+              {r.replica?.worker_verification && (
+                <span className="text-[11px] text-muted">
+                  {t("catalog.replicaWorker", {
+                    checked: r.replica.worker_verification.checked,
+                    mode: r.replica.worker_verification.cross_server
+                      ? t("catalog.replicaWorkerCross")
+                      : t("catalog.replicaWorkerSame"),
+                    ms: r.replica.worker_verification.elapsed_ms,
+                  })}
+                  {r.replica.worker_verification.not_propagated > 0
+                    ? t("catalog.replicaWorkerNotProp", { n: r.replica.worker_verification.not_propagated })
+                    : ""}
+                </span>
+              )}
+              <Button
+                size="sm"
+                variant="outline"
+                className="ml-auto h-7 px-2 text-xs"
+                onClick={() => run(() => api.checkNzbNow(r.nzb_id))}
+              >
+                <ShieldCheck size={13} /> {t("catalog.replicaCheckNow")}
+              </Button>
+            </div>
+            {r.replica && r.replica.accounts.length > 0 && (
+              <div className="mt-2 overflow-x-auto">
+                <table className="w-full text-left text-[11px]">
+                  <thead className="text-muted">
+                    <tr className="border-b border-line/70">
+                      <th className="py-1 pr-2 font-medium">{t("catalog.replicaAccountCol")}</th>
+                      <th className="py-1 pr-2 font-medium">{t("catalog.replicaStatusCol")}</th>
+                      <th className="py-1 pr-2 font-medium">{t("catalog.replicaDetailCol")}</th>
+                      <th className="py-1 text-right font-medium">{t("catalog.replicaCheckedCol")}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line/50">
+                    {r.replica.accounts.map((acc) => (
+                      <tr key={acc.account_label}>
+                        <td className="py-1 pr-2 font-medium">{acc.account_label}</td>
+                        <td className="py-1 pr-2">
+                          <Status tone={replicaTone(acc.status)}>
+                            {acc.status === "incomplete" && acc.segments_total > 0
+                              ? t("catalog.replica.incomplete", { present: acc.segments_present, total: acc.segments_total })
+                              : t(`catalog.replica.${acc.status}`, acc.status)}
+                          </Status>
+                        </td>
+                        <td className="py-1 pr-2 text-muted">
+                          {acc.segments_total > 0 && (
+                            <span>
+                              {t("catalog.replicaSegments", { present: acc.segments_present, total: acc.segments_total })}
+                            </span>
+                          )}
+                          {acc.bodies_sampled > 0 && (
+                            <span>
+                              {acc.segments_total > 0 ? " · " : ""}
+                              {t("catalog.replicaBodies", { ok: acc.bodies_ok, sampled: acc.bodies_sampled })}
+                            </span>
+                          )}
+                          {acc.last_error && (
+                            <span className="block truncate text-bad" title={acc.last_error}>
+                              {acc.last_error}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-1 text-right whitespace-nowrap text-muted">
+                          {ago(acc.checked_at, i18n.language)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       </div>
       <div className="mt-2 flex flex-wrap gap-1">
@@ -317,6 +436,7 @@ export default function Catalog() {
   const [rows, setRows] = useState<CatalogRow[] | null>(null);
   const [search, setSearch] = useState("");
   const [conf, setConf] = useState("");
+  const [replicaFilter, setReplicaFilter] = useState("");
   const [tab, setTab] = useState<KindTab>("");
   const [msg, setMsg] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
@@ -330,6 +450,7 @@ export default function Catalog() {
     const visible = (rows ?? []).filter(
       (r) =>
         (!tab || r.kind === tab) &&
+        (!replicaFilter || (r.replica?.status ?? "unchecked") === replicaFilter) &&
         (!q ||
           r.original_name.toLowerCase().includes(q) ||
           r.normalized_name?.toLowerCase().includes(q) ||
@@ -339,7 +460,7 @@ export default function Catalog() {
           String(r.tmdb_id ?? "") === q),
     );
     return groupRows(visible);
-  }, [rows, search, tab]);
+  }, [rows, search, tab, replicaFilter]);
   const current = groups.find((g) => g.key === open) ?? null;
   return (
     <div className="space-y-5">
@@ -354,6 +475,14 @@ export default function Catalog() {
           {["confirmed", "probable", "unverified"].map((c) => (
             <option key={c} value={c}>
               {t(`states.${c}`)}
+            </option>
+          ))}
+        </Select>
+        <Select value={replicaFilter} onChange={(e) => setReplicaFilter(e.target.value)} aria-label={t("catalog.replicaColumn")}>
+          <option value="">{t("catalog.anyReplica")}</option>
+          {(["verified", "pending", "incomplete", "corrupt", "unavailable", "unchecked"] as const).map((st) => (
+            <option key={st} value={st}>
+              {st === "incomplete" ? t("catalog.replica.incompleteShort") : t(`catalog.replica.${st}`, st)}
             </option>
           ))}
         </Select>

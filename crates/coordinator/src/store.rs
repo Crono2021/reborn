@@ -245,14 +245,47 @@ CREATE INDEX catalog_events_file ON catalog_events(catalog_file_id);
 CREATE INDEX catalog_events_nzb ON catalog_events(nzb_id);
 CREATE INDEX catalog_pending_norm ON catalog_files(id) WHERE normalized_name IS NULL;
 "#,
+    // Optional replica verification across reference Usenet backbones
+    // (`nzb_replicas`) and worker post-upload verification telemetry on `nzbs`.
+    r#"
+CREATE TABLE nzb_replicas (
+    nzb_id TEXT NOT NULL REFERENCES nzbs(id) ON DELETE CASCADE,
+    account_label TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending','ok','incomplete','corrupt','missing')),
+    segments_total INTEGER NOT NULL DEFAULT 0,
+    segments_present INTEGER NOT NULL DEFAULT 0,
+    bodies_sampled INTEGER NOT NULL DEFAULT 0,
+    bodies_ok INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    checked_at INTEGER,
+    next_check_at INTEGER,
+    last_error TEXT,
+    first_failed_at INTEGER,
+    check_duration_ms INTEGER,
+    missing_json TEXT,
+    PRIMARY KEY (nzb_id, account_label)
+);
+CREATE INDEX nzb_replicas_next_check ON nzb_replicas(next_check_at);
+ALTER TABLE nzbs ADD COLUMN worker_checked INTEGER;
+ALTER TABLE nzbs ADD COLUMN worker_not_propagated INTEGER;
+ALTER TABLE nzbs ADD COLUMN worker_cross_server INTEGER;
+ALTER TABLE nzbs ADD COLUMN worker_check_ms INTEGER;
+"#,
 ];
 
 mod external_nzb;
 mod public_catalog;
+mod replica;
 mod rounds;
 mod tmdb;
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
 pub use public_catalog::{PublicItem, PublicQuery};
+pub use replica::{
+    DEFAULT_REPLICA_CONNECTIONS, IncompleteOutcome, KEY_REPLICA_ACCOUNTS, MAX_REPLICA_ACCOUNTS,
+    MAX_REPLICA_CONNECTIONS, NzbReplicaSummary, ReplicaAccount, ReplicaAccountInput,
+    ReplicaAccountStatus, ReplicaAccountTestInput, ReplicaAccountView, ReplicaStats,
+    ReplicaWorkItem, WorkerVerificationView,
+};
 pub use rounds::MAX_ROUNDS;
 pub use tmdb::{MediaKey, WorkerActivity};
 
@@ -2091,6 +2124,21 @@ impl Store {
         nzb_dir: &Path,
         now: i64,
     ) -> Result<(String, bool), StoreError> {
+        self.complete_once_with_replica_delays(worker_id, req, nzb_dir, now, 120, 30)
+    }
+
+    /// Like [`Store::complete_once`], with configurable first-check delays
+    /// (`first_delay_secs` by default, `fast_delay_secs` when the worker
+    /// already confirmed cross-server propagation with 0 missing articles).
+    pub fn complete_once_with_replica_delays(
+        &self,
+        worker_id: &str,
+        req: &reborn_protocol::CompleteRequest,
+        nzb_dir: &Path,
+        now: i64,
+        first_delay_secs: i64,
+        fast_delay_secs: i64,
+    ) -> Result<(String, bool), StoreError> {
         let nzb = reborn_nzb::Nzb::parse(req.nzb_xml.as_bytes())
             .map_err(|e| StoreError::Invalid(format!("NZB: {e}")))?;
         if !nzb_matches_completed_files(&nzb, &req.files) {
@@ -2123,11 +2171,36 @@ impl Store {
             .map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
         let path = nzb_dir.join(crate::nzb_storage::file_name(&nzb_id));
         std::fs::write(&path, &stored).map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
+        let (w_checked, w_not_prop, w_cross, w_ms) = match req.verification {
+            Some(v) => (
+                Some(saturating_i64(v.checked)),
+                Some(saturating_i64(v.not_propagated)),
+                Some(i64::from(v.cross_server)),
+                Some(saturating_i64(v.elapsed_ms)),
+            ),
+            None => (None, None, None, None),
+        };
         tx.execute(
-            "INSERT INTO nzbs (id, job_id, provenance, state, size, xml_sha256, created_at)
-             VALUES (?1, ?2, 'local_generated', 'complete', ?3, ?4, ?5)",
-            params![nzb_id, job, req.nzb_xml.len() as i64, xml_sha, now],
+            "INSERT INTO nzbs (id, job_id, provenance, state, size, xml_sha256, created_at,
+                worker_checked, worker_not_propagated, worker_cross_server, worker_check_ms)
+             VALUES (?1, ?2, 'local_generated', 'complete', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                nzb_id,
+                job,
+                req.nzb_xml.len() as i64,
+                xml_sha,
+                now,
+                w_checked,
+                w_not_prop,
+                w_cross,
+                w_ms,
+            ],
         )?;
+        let replica_delay = match req.verification {
+            Some(v) if v.cross_server && v.not_propagated == 0 => fast_delay_secs.max(0),
+            _ => first_delay_secs.max(0),
+        };
+        replica::enqueue_nzb_replicas_tx(&tx, &nzb_id, now.saturating_add(replica_delay))?;
         // The catalog entries take what the job is (set at import), plus any
         // streaming container probe metadata the worker extracted before sanitization.
         let job_has_tmdb: Option<i64> = tx
@@ -2381,6 +2454,7 @@ impl Store {
             "INSERT INTO nzbs (id, provenance, state, indexer, size, xml_sha256, created_at) VALUES (?1, ?2, 'complete', ?3, ?4, ?5, ?6)",
             params![id, provenance, indexer, xml.len() as i64, data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(xml.as_bytes())), now],
         )?;
+        replica::enqueue_nzb_replicas_tx(&tx, &id, now)?;
         for f in &nzb.files {
             let name = f
                 .subject

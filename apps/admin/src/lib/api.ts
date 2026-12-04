@@ -99,6 +99,15 @@ export const api = {
     req("POST", "/settings", b),
   telegramTest: () => req("POST", "/telegram/test"),
   tmdbTest: () => req("POST", "/tmdb/test"),
+  replicaAccounts: () => req<{ accounts: ReplicaAccount[]; max_accounts: number }>("GET", "/replica-accounts"),
+  saveReplicaAccount: (input: ReplicaAccountInput) =>
+    req<{ account: ReplicaAccount; backfilled: number }>("POST", "/replica-accounts", input),
+  deleteReplicaAccount: (label: string) =>
+    req("DELETE", `/replica-accounts/${encodeURIComponent(label)}`),
+  testReplicaAccount: (input: ReplicaAccountTestInput) =>
+    req<ReplicaTestResult>("POST", "/replica-accounts/test", input),
+  checkNzbNow: (nzbId: string) =>
+    req<{ queued: number }>("POST", `/nzbs/${encodeURIComponent(nzbId)}/check-now`),
 };
 
 export interface Settings {
@@ -126,8 +135,88 @@ export interface TmdbView {
   status: "ok" | "not_found" | "pending" | "error";
 }
 
+export interface ReplicaAccount {
+  label: string;
+  host: string;
+  port: number;
+  tls: boolean;
+  username: string | null;
+  password_set: boolean;
+  connections: number;
+}
+
+export interface ReplicaAccountInput {
+  original_label?: string;
+  label: string;
+  host: string;
+  port: number;
+  tls: boolean;
+  username?: string;
+  password?: string;
+  connections: number;
+}
+
+export interface ReplicaAccountTestInput {
+  label?: string;
+  host: string;
+  port: number;
+  tls: boolean;
+  username?: string;
+  password?: string;
+}
+
+export interface ReplicaTestResult {
+  connected: boolean;
+  authenticated: boolean;
+  stat_ok: boolean;
+  latency_ms: number;
+}
+
+export interface ReplicaAccountStatus {
+  account_label: string;
+  status: "pending" | "ok" | "incomplete" | "corrupt" | "missing" | string;
+  segments_total: number;
+  segments_present: number;
+  bodies_sampled: number;
+  bodies_ok: number;
+  attempts: number;
+  checked_at: number | null;
+  next_check_at: number | null;
+  last_error: string | null;
+  check_duration_ms: number | null;
+}
+
+export interface WorkerVerificationView {
+  checked: number;
+  not_propagated: number;
+  cross_server: boolean;
+  elapsed_ms: number;
+}
+
+export type ReplicaSummaryStatus = "verified" | "pending" | "incomplete" | "corrupt" | "unavailable" | "unchecked";
+
+export interface NzbReplicaSummary {
+  nzb_state: string;
+  status: ReplicaSummaryStatus;
+  segments_present: number;
+  segments_total: number;
+  accounts: ReplicaAccountStatus[];
+  worker_verification?: WorkerVerificationView | null;
+}
+
+export interface ReplicaStats {
+  accounts_configured: number;
+  verified: number;
+  pending: number;
+  incomplete: number;
+  corrupt: number;
+  unavailable: number;
+  avg_check_ms: number | null;
+}
+
 export interface Home {
   stats: Stats;
+  replica?: ReplicaStats;
   published_today: number;
   /** Sum of every active upload, bytes per second. */
   upload_bps: number;
@@ -263,6 +352,7 @@ export interface CatalogRow {
   match_source?: string | null;
   match_status?: string | null;
   warnings?: string[];
+  replica?: NzbReplicaSummary | null;
 }
 export interface ExternalNzbJob {
   guid: string;
