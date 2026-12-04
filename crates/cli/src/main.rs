@@ -115,12 +115,18 @@ enum Cmd {
     Worker,
     /// Serve the desktop interface in a browser and run the worker locally.
     Web {
-        /// Local address to listen on (non-loopback requires the phase 4 password guard).
+        /// Local address to listen on. Non-loopback requires a web password.
         #[arg(long, default_value = "127.0.0.1:8484")]
         listen: std::net::SocketAddr,
-        /// File containing the web password (authentication is implemented in phase 4).
-        #[arg(long)]
+        /// File containing the web password.
+        #[arg(long, env = "REBORN_WEB_PASSWORD_FILE")]
         password_file: Option<PathBuf>,
+        /// Accept this additional Host authority (repeat for more hosts).
+        #[arg(long)]
+        allowed_host: Vec<String>,
+        /// Require HTTPS for the session cookie when behind a TLS proxy.
+        #[arg(long)]
+        secure_cookie: bool,
     },
     /// Change resource limits.
     Limits {
@@ -215,15 +221,23 @@ async fn run(cli: Cli) -> Result<(), String> {
     if let Cmd::Web {
         listen,
         password_file,
+        allowed_host,
+        secure_cookie,
     } = &cli.cmd
     {
         #[cfg(feature = "web")]
         {
-            return web::serve(*listen, password_file.clone()).await;
+            return web::serve(
+                *listen,
+                password_file.as_deref(),
+                allowed_host,
+                *secure_cookie,
+            )
+            .await;
         }
         #[cfg(not(feature = "web"))]
         {
-            let _ = (listen, password_file);
+            let _ = (listen, password_file, allowed_host, secure_cookie);
             return Err("web support is not included in this binary; rebuild with `cargo build -p reborn-cli --features web`".into());
         }
     }
@@ -450,12 +464,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .await
                 .map_err(e2s)?;
         }
-        Cmd::Web {
-            listen,
-            password_file,
-        } => {
-            let _ = (listen, password_file);
-        }
+        Cmd::Web { .. } => unreachable!("web is handled before CLI setup"),
         Cmd::Limits {
             download,
             upload,

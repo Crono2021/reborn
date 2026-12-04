@@ -9,7 +9,7 @@ build = "build.rs"
 
 [features]
 default = ["web"]
-web = ["dep:axum", "dep:rust-embed", "dep:mime_guess"]
+web = ["dep:axum", "dep:rust-embed", "dep:mime_guess", "dep:sha2", "dep:subtle"]
 
 [[bin]]
 name = "reborn"
@@ -35,3 +35,12 @@ memory-stats = { workspace = true }
 axum = { workspace = true, optional = true }
 rust-embed = { workspace = true, features = ["debug-embed"], optional = true }
 mime_guess = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+subtle = { version = "2.6", optional = true }
+
+[dev-dependencies]
+reborn-coordinator = { workspace = true }
+reborn-testkit = { workspace = true }
+reborn-providers = { workspace = true }
+tempfile = { workspace = true }
+tower = { version = "0.5", features = ["util"] }

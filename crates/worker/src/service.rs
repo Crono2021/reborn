@@ -180,7 +180,15 @@ impl LocalService {
 
     /// What is configured, from the config and the secret store.
     fn readiness(&self, ctx: &WorkerContext) -> Res<Readiness> {
-        let has = |name: &str| -> Res<bool> { Ok(ctx.secrets.get(name).map_err(err)?.is_some()) };
+        let has = |name: &str| -> Res<bool> {
+            match ctx.secrets.get(name) {
+                Ok(secret) => Ok(secret.is_some()),
+                // Allow the web UI to open while a mounted secret is missing
+                // or unreadable. The account check reports its specific error.
+                Err(_) if self.web => Ok(false),
+                Err(e) => Err(err(e)),
+            }
+        };
         let profile_ready = |p: Option<&UsenetProfile>| -> Res<bool> {
             Ok(match p {
                 Some(p) => p.username.is_none() || has(&names::usenet_password(&p.name))?,
@@ -388,7 +396,6 @@ impl LocalService {
             }
             let token = self
                 .secrets
-                .env
                 .get(names::COORDINATOR_TOKEN)
                 .map_err(err)?
                 .ok_or("configure REBORN_COORDINATOR_TOKEN_FILE")?;
