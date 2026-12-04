@@ -207,10 +207,14 @@ export interface RenameItem {
     hdr: string;
     audio: { codec: string; channels: string; language: string }[];
     size: number;
+    duration_secs?: number | null;
+    container_title?: string;
   };
   candidates: Candidate[];
   chosen: Candidate | null;
   auto_chosen: boolean;
+  match_source?: string;
+  warnings?: string[];
   status: RenameStatus;
   problem: string | null;
 }
@@ -232,6 +236,18 @@ export interface RenameReport {
   failed: [number, string][];
 }
 
+export interface RenameHistoryEntry {
+  timestamp: number;
+  action: "rename" | "undo" | string;
+  kind: MediaKind | string;
+  from: string;
+  to: string;
+  tmdb_id?: string | null;
+  tvdb_id?: string | null;
+  match_source?: string | null;
+  warnings: string[];
+}
+
 export const renamer = {
   state: () => invoke<RenamerState>("mr_state"),
   scan: (paths: string[], mode: ScanMode) => invoke<RenamerState>("mr_scan", { paths, mode }),
@@ -245,6 +261,7 @@ export const renamer = {
   setOptions: (options: RenamerOptions) => invoke<RenamerState>("mr_set_options", { options }),
   rename: (ids: number[]) => invoke<{ report: RenameReport; state: RenamerState }>("mr_rename", { ids }),
   undo: () => invoke<{ report: RenameReport; state: RenamerState }>("mr_undo"),
+  history: (limit = 100) => invoke<RenameHistoryEntry[]>("mr_history", { limit }),
   setKey: (kind: "tmdb" | "tvdb" | "tvdb_pin", value: string) => invoke<RenamerState>("mr_set_key", { kind, value }),
 };
 

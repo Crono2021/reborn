@@ -2,6 +2,7 @@
 //! renamer's own state, its two metadata keys and the files the user picks;
 //! nothing here reaches the worker, the coordinator or any upload path.
 
+use super::history::HistoryEntry;
 use super::mediainfo;
 use super::providers::{self, Candidate, Client, Endpoints, Keys, MediaKind};
 use super::session::{ItemView, Options, RenameReport, ScanMode, Session};
@@ -25,6 +26,7 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 
 pub struct RenamerState {
     session: Arc<Mutex<Session>>,
+    history_path: PathBuf,
     secrets: Arc<LayeredStore>,
     client: Mutex<Option<Arc<Client>>>,
     /// Which keys exist, cached (reading the keychain is not free).
@@ -32,9 +34,10 @@ pub struct RenamerState {
 }
 
 impl RenamerState {
-    pub fn new(secrets: Arc<LayeredStore>) -> Self {
+    pub fn new(secrets: Arc<LayeredStore>, history_path: PathBuf) -> Self {
         Self {
-            session: Arc::new(Mutex::new(Session::default())),
+            session: Arc::new(Mutex::new(Session::with_history(history_path.clone()))),
+            history_path,
             secrets,
             client: Mutex::new(None),
             keys_cache: std::sync::Mutex::new(None),
@@ -244,6 +247,20 @@ pub async fn mr_undo(st: State<'_, RenamerState>) -> Res<WithReport> {
         report,
         state: st.snapshot().await,
     })
+}
+
+/// Recent persistent rename/undo history entries (newest first), read off
+/// disk without holding the session mutex.
+#[tauri::command]
+pub async fn mr_history(
+    st: State<'_, RenamerState>,
+    limit: Option<usize>,
+) -> Res<Vec<HistoryEntry>> {
+    let path = st.history_path.clone();
+    let max = limit.unwrap_or(100).min(1000);
+    tauri::async_runtime::spawn_blocking(move || super::history::read_recent(&path, max))
+        .await
+        .map_err(err)
 }
 
 /// Stores or clears (empty value) one of the renamer's keys. Write-only.

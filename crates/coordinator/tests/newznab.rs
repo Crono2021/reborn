@@ -87,6 +87,7 @@ async fn start() -> (Srv, Vec<String>) {
             year: Some(2004),
             overview: None,
             poster_path: None,
+            runtime_mins: None,
         }),
         10,
     )

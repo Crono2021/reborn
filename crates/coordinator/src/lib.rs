@@ -5,6 +5,7 @@
 pub mod admin_ui;
 pub mod api;
 pub mod external_nzb;
+pub mod identify;
 pub mod media;
 pub mod newznab;
 pub mod nzb_storage;

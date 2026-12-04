@@ -459,6 +459,7 @@ async fn complete(
         .await?;
     if newly {
         spawn_telegram_backup(&st, nzb_id.clone(), backup.0, backup.1, n);
+        st.tmdb_wake.notify_one();
     }
     Ok(Json(serde_json::json!({ "nzb_id": nzb_id })))
 }
@@ -1168,6 +1169,35 @@ async fn review(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct CatalogEventsQuery {
+    catalog_file_id: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn catalog_events(
+    State(st): State<Shared>,
+    Query(q): Query<CatalogEventsQuery>,
+) -> ApiResult<Json<Vec<crate::store::CatalogEventRow>>> {
+    let rows = st
+        .store
+        .run(move |s| s.catalog_events(q.catalog_file_id, q.limit.unwrap_or(100)))
+        .await?;
+    Ok(Json(rows))
+}
+
+async fn reidentify_catalog(
+    State(st): State<Shared>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let client = st
+        .tmdb
+        .clone()
+        .ok_or_else(|| bad("TMDB client unavailable"))?;
+    let updated = crate::identify::reidentify_one(&st.store, &client, id).await?;
+    Ok(Json(serde_json::json!({ "updated": updated })))
+}
+
 async fn delete_catalog(State(st): State<Shared>, Path(id): Path<i64>) -> ApiResult<StatusCode> {
     let n = now();
     let removed = st.store.run(move |s| s.delete_catalog(id, n)).await?;
@@ -1512,6 +1542,7 @@ pub fn router(state: Shared) -> Router {
         .route("/workers/{id}/revoke", post(revoke_worker))
         .route("/enrollment-tokens", post(create_enrollment))
         .route("/catalog", get(catalog))
+        .route("/catalog/events", get(catalog_events))
         .route("/nzbs/{id}", get(download_nzb))
         .route(
             "/nzbs/import",
@@ -1529,6 +1560,7 @@ pub fn router(state: Shared) -> Router {
         .route("/catalog/{id}", delete(delete_catalog))
         .route("/catalog/{id}/review", post(review))
         .route("/catalog/{id}/meta", post(set_catalog_meta))
+        .route("/catalog/{id}/reidentify", post(reidentify_catalog))
         .route("/export", get(export))
         .route("/settings", get(get_settings).post(save_settings))
         .route("/telegram/test", post(telegram_test))

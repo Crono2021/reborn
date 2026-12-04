@@ -133,10 +133,11 @@ function renamerMock() {
       }
       case "mr_undo": {
         const n = undo.length;
-        items = items.map((i) => undo.find((u) => u.id === i.id) ?? i);
+        items = items.map((i) => undo.find((u) => i.id === u.id) ?? i);
         undo = [];
         return { report: { renamed: n, skipped: 0, failed: [] }, state: state() };
       }
+      case "mr_history": return [];
       default: return state();
     }
   };

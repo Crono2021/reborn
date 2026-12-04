@@ -33,6 +33,7 @@ reborn-transfer = { path = "../../../crates/transfer" }
 reborn-worker = { path = "../../../crates/worker" }
 reborn-nntp = { path = "../../../crates/nntp" }
 reborn-protocol = { path = "../../../crates/protocol" }
+reborn-media = { path = "../../../crates/media" }
 regex = "1.13"
 libloading = "0.9"
 quick-xml = "0.42"

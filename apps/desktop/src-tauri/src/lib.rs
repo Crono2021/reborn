@@ -442,9 +442,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::clone(&state))
-        .manage(media_renamer::commands::RenamerState::new(Arc::clone(
-            &state.secrets,
-        )))
+        .manage(media_renamer::commands::RenamerState::new(
+            Arc::clone(&state.secrets),
+            state.paths.data_dir.join("renamer-history.jsonl"),
+        ))
         .setup(move |app| {
             // the renamer's bundled libmediainfo (absent in dev builds)
             if let Ok(dir) = app.path().resource_dir() {
@@ -537,6 +538,7 @@ pub fn run() {
             media_renamer::commands::mr_set_options,
             media_renamer::commands::mr_rename,
             media_renamer::commands::mr_undo,
+            media_renamer::commands::mr_history,
             media_renamer::commands::mr_set_key
         ])
         .run(tauri::generate_context!())

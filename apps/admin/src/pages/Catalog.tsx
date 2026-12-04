@@ -1,10 +1,10 @@
-import { ChevronRight, Download, ExternalLink, FilePlus, Pencil, Search, Trash, Check, X } from "lucide-react";
+import { ChevronRight, Download, ExternalLink, FilePlus, History, Pencil, RefreshCw, Search, Trash, Check, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ExternalNzbQueue from "../components/ExternalNzbQueue";
 import { KindTabs, MetaChips, MetaEditor, type KindTab } from "../components/Media";
 import { Button, Card, Chip, Drawer, EmptyState, Input, LinkButton, Notice, Poster, Select, Spinner, Status, cn, formatBytes, type Tone } from "../components/ui";
-import { api, type CatalogRow, type Kind, type TmdbView } from "../lib/api";
+import { api, type CatalogEvent, type CatalogRow, type Kind, type TmdbView } from "../lib/api";
 import { ago, pad2, stateTone, tmdbUrl } from "../lib/format";
 
 /** One card: every file of a film, or every episode file of a series. */
@@ -115,6 +115,8 @@ function GroupCard({ g, onOpen }: { g: Group; onOpen: () => void }) {
 function FileRow({ r, reload, onError }: { r: CatalogRow; reload: () => Promise<unknown>; onError: (m: string) => void }) {
   const { t, i18n } = useTranslation();
   const [editing, setEditing] = useState(false);
+  const [showEvents, setShowEvents] = useState(false);
+  const [events, setEvents] = useState<CatalogEvent[] | null>(null);
   const run = async (f: () => Promise<unknown>) => {
     try {
       await f();
@@ -123,17 +125,49 @@ function FileRow({ r, reload, onError }: { r: CatalogRow; reload: () => Promise<
       onError(String((e as Error).message));
     }
   };
+  const toggleEvents = async () => {
+    const next = !showEvents;
+    setShowEvents(next);
+    if (next) {
+      try {
+        setEvents(await api.catalogEvents(r.id, 30));
+      } catch (e) {
+        onError(String((e as Error).message));
+      }
+    }
+  };
+  const mins = r.duration_secs ? Math.round(r.duration_secs / 60) : null;
+  const warnings = r.warnings ?? [];
   return (
     <li className="rounded-lg border border-line p-3">
       <div className="flex flex-wrap items-start gap-2">
         <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-medium" title={r.original_name}>
-            {r.original_name}
+          <div className="truncate text-sm font-medium" title={r.normalized_name ?? r.original_name}>
+            {r.normalized_name ?? r.original_name}
           </div>
+          {r.normalized_name && r.normalized_name !== r.original_name && (
+            <div className="truncate text-xs text-muted" title={r.original_name}>
+              {t("catalog.originalLabel")}: {r.original_name}
+            </div>
+          )}
           <div className="mt-1 flex flex-wrap items-center gap-1">
             <MetaChips m={{ ...r, season: null, episode: null }} />
             <Chip>{formatBytes(r.size)}</Chip>
+            {mins ? <Chip>{mins} min</Chip> : null}
+            {r.media_info?.video_codec && <Chip>{r.media_info.video_codec}</Chip>}
+            {r.media_info?.hdr_format && <Chip>{r.media_info.hdr_format}</Chip>}
+            {r.match_source && <Chip>{t(`catalog.source.${r.match_source}`, r.match_source)}</Chip>}
+            {r.match_status && r.match_status !== "confirmed" && (
+              <Status tone={r.match_status === "needs_review" ? "warn" : "neutral"}>
+                {t(`catalog.matchStatus.${r.match_status}`, r.match_status)}
+              </Status>
+            )}
             <Status tone={confTone(r.confidence)}>{t(`states.${r.confidence}`)}</Status>
+            {warnings.map((w) => (
+              <Status key={w} tone={w === "latino_audio" ? "info" : "warn"}>
+                {t(`catalog.warn.${w}`, w)}
+              </Status>
+            ))}
           </div>
           <div className="mt-1 text-xs text-muted">
             {t("catalog.published", { when: ago(r.published_at, i18n.language) })} · {t(`states.${r.provenance}`, r.provenance)}
@@ -165,6 +199,12 @@ function FileRow({ r, reload, onError }: { r: CatalogRow; reload: () => Promise<
         <Button size="sm" variant="ghost" onClick={() => setEditing(!editing)}>
           <Pencil size={14} /> {t("catalog.editMeta")}
         </Button>
+        <Button size="sm" variant="ghost" onClick={() => run(() => api.reidentifyCatalog(r.id))}>
+          <RefreshCw size={14} /> {t("catalog.reidentify")}
+        </Button>
+        <Button size="sm" variant="ghost" onClick={toggleEvents}>
+          <History size={14} /> {t("catalog.history")}
+        </Button>
         <Button
           size="sm"
           variant="danger"
@@ -175,6 +215,31 @@ function FileRow({ r, reload, onError }: { r: CatalogRow; reload: () => Promise<
         </Button>
       </div>
       {editing && <MetaEditor m={r} fallbackKind={r.kind ?? "movie"} save={(m) => api.setCatalogMeta(r.id, m).then(reload)} onDone={() => setEditing(false)} />}
+      {showEvents && (
+        <div className="mt-2 rounded border border-line bg-surface-2 p-2 text-xs">
+          {events === null ? (
+            <Spinner />
+          ) : events.length === 0 ? (
+            <div className="text-muted">{t("catalog.historyEmpty")}</div>
+          ) : (
+            <ul className="space-y-1">
+              {events.map((ev) => (
+                <li key={ev.id} className="flex flex-wrap items-baseline gap-2">
+                  <span className="font-mono text-[11px] font-medium">{ev.event_type}</span>
+                  {ev.match_source && (
+                    <span className="text-muted">({t(`catalog.source.${ev.match_source}`, ev.match_source)})</span>
+                  )}
+                  <span className="ml-auto text-[11px] text-muted">{ago(ev.created_at, i18n.language)}</span>
+                  {ev.normalized_name && (
+                    <span className="w-full truncate text-[11px] font-medium">{ev.normalized_name}</span>
+                  )}
+                  {ev.detail && <code className="w-full truncate text-[11px] text-muted">{ev.detail}</code>}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
     </li>
   );
 }
@@ -267,6 +332,7 @@ export default function Catalog() {
         (!tab || r.kind === tab) &&
         (!q ||
           r.original_name.toLowerCase().includes(q) ||
+          r.normalized_name?.toLowerCase().includes(q) ||
           r.tmdb?.title?.toLowerCase().includes(q) ||
           r.tmdb?.episode_name?.toLowerCase().includes(q) ||
           r.sha256 === q ||

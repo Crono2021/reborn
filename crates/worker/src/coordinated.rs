@@ -474,14 +474,40 @@ pub async fn run_loop(
                         .map_err(|e| WorkerError::Other(e.to_string()))?,
                     files: r
                         .outcome
-                        .manifest
                         .files
                         .iter()
                         .map(|f| proto::CompletedFile {
-                            original_name: f.original_name.clone(),
-                            publish_name: f.publish_name.clone(),
-                            size: f.size,
-                            sha256: f.sha256.clone(),
+                            original_name: f.record.original_name.clone(),
+                            publish_name: f.record.publish_name.clone(),
+                            size: f.record.size,
+                            sha256: f.record.sha256.clone().unwrap_or_default(),
+                            original_path: f.record.original_path.clone(),
+                            media_info: f.media_info.as_ref().map(|m| proto::FileMediaInfo {
+                                width: m.width,
+                                height: m.height,
+                                video_codec: m.video_codec.clone(),
+                                hdr_format: m.hdr_format.clone(),
+                                audio: m
+                                    .audio
+                                    .iter()
+                                    .map(|a| proto::AudioStreamInfo {
+                                        codec: a.codec.clone(),
+                                        channels: a.channels,
+                                        language: a.language.clone(),
+                                    })
+                                    .collect(),
+                                subtitles: m
+                                    .subtitles
+                                    .iter()
+                                    .map(|s| proto::SubtitleStreamInfo {
+                                        language: s.language.clone(),
+                                        forced: s.forced,
+                                    })
+                                    .collect(),
+                                duration_secs: m.duration_secs,
+                                container_title: m.container_title.clone(),
+                                container_ext: m.container_ext.clone(),
+                            }),
                         })
                         .collect(),
                     source_id: observer.source_id.lock().unwrap().clone(),

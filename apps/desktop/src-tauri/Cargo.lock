@@ -3246,6 +3246,7 @@ dependencies = [
  "libloading",
  "quick-xml",
  "reborn-core",
+ "reborn-media",
  "reborn-nntp",
  "reborn-protocol",
  "reborn-providers",
@@ -3267,6 +3268,14 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "reborn-media"
+version = "0.1.11"
+dependencies = [
+ "regex",
+ "serde",
 ]
 
 [[package]]
@@ -3381,6 +3390,7 @@ dependencies = [
  "crc32fast",
  "futures",
  "reborn-core",
+ "reborn-media",
  "reborn-nntp",
  "reborn-nzb",
  "reborn-obfuscate",

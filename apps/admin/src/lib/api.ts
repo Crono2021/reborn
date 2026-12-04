@@ -78,6 +78,12 @@ export const api = {
     return req<{ files: CatalogRow[] }>("GET", `/catalog?${q}`);
   },
   review: (id: number, confirm: boolean, sha256?: string) => req("POST", `/catalog/${id}/review`, { confirm, sha256 }),
+  reidentifyCatalog: (id: number) => req<{ updated: boolean }>("POST", `/catalog/${id}/reidentify`),
+  catalogEvents: (catalogFileId?: number, limit = 50) => {
+    const q = new URLSearchParams({ limit: String(limit) });
+    if (catalogFileId !== undefined) q.set("catalog_file_id", String(catalogFileId));
+    return req<CatalogEvent[]>("GET", `/catalog/events?${q}`);
+  },
   deleteCatalog: (id: number) => req("DELETE", `/catalog/${id}`),
   importNzb: (xml: string) => req<{ nzb_id: string }>("POST", "/nzbs/import", xml, true),
   externalNzbs: (limit = 25, offset = 0) =>
@@ -211,6 +217,27 @@ export interface Worker {
   /** What it is uploading right now. */
   current: WorkerActivity | null;
 }
+export interface CatalogMediaInfo {
+  width?: number;
+  height?: number;
+  video_codec?: string;
+  hdr_format?: string;
+  duration_secs?: number | null;
+  container_title?: string;
+  audio?: { codec: string; channels: number; language: string }[];
+  subtitles?: { language: string; forced: boolean }[];
+}
+export interface CatalogEvent {
+  id: number;
+  catalog_file_id: number | null;
+  nzb_id: string | null;
+  event_type: string;
+  original_name: string | null;
+  normalized_name: string | null;
+  match_source: string | null;
+  detail: string | null;
+  created_at: number;
+}
 export interface CatalogRow {
   id: number;
   job_id: string | null;
@@ -230,6 +257,12 @@ export interface CatalogRow {
   quality: string | null;
   audio: string | null;
   tmdb: TmdbView | null;
+  normalized_name?: string | null;
+  media_info?: CatalogMediaInfo | null;
+  duration_secs?: number | null;
+  match_source?: string | null;
+  match_status?: string | null;
+  warnings?: string[];
 }
 export interface ExternalNzbJob {
   guid: string;

@@ -104,6 +104,9 @@ pub struct TitleInfo {
     pub overview: Option<String>,
     /// TMDB poster path (`/abc.jpg`), already checked.
     pub poster_path: Option<String>,
+    /// Movie runtime in minutes when provided by `/movie/{id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_mins: Option<i64>,
 }
 
 /// Only `/name.ext` paths with safe characters are kept: the panel turns them
@@ -165,6 +168,11 @@ fn parse_title(kind: Kind, v: &serde_json::Value) -> Result<TitleInfo, TmdbError
         .iter()
         .find_map(|f| v[*f].as_str().and_then(|t| clean_text(t, MAX_TITLE)))
         .ok_or_else(|| TmdbError::Rejected("answer without a title".into()))?;
+    let runtime_mins = if kind == Kind::Movie {
+        v["runtime"].as_i64().filter(|&r| (1..=1000).contains(&r))
+    } else {
+        None
+    };
     Ok(TitleInfo {
         title,
         year: v[date].as_str().and_then(year_of),
@@ -172,6 +180,7 @@ fn parse_title(kind: Kind, v: &serde_json::Value) -> Result<TitleInfo, TmdbError
             .as_str()
             .and_then(|o| clean_text(o, MAX_OVERVIEW)),
         poster_path: v["poster_path"].as_str().and_then(clean_poster_path),
+        runtime_mins,
     })
 }
 
@@ -198,8 +207,13 @@ impl TmdbClient {
         &self.endpoint
     }
 
-    /// One GET, spaced from the previous one. The key never appears in errors.
-    async fn get_once(&self, key: &Secret, path: &str) -> Result<serde_json::Value, TmdbError> {
+    /// One GET with optional extra query parameters, spaced from the previous one.
+    async fn get_once_query(
+        &self,
+        key: &Secret,
+        path: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<serde_json::Value, TmdbError> {
         {
             let mut p = self.pacing.lock().await;
             let now = tokio::time::Instant::now();
@@ -215,9 +229,9 @@ impl TmdbClient {
         }
         let base = format!("{}{path}", self.endpoint.api_base.trim_end_matches('/'));
         let k = key.expose().trim();
-        // v4 tokens go in the header; v3 keys can only go in the query.
         let v4 = k.starts_with("eyJ");
         let mut query = vec![("language", self.endpoint.language.as_str())];
+        query.extend_from_slice(extra);
         if !v4 {
             query.push(("api_key", k));
         }
@@ -256,13 +270,20 @@ impl TmdbClient {
         }
     }
 
-    /// [`Self::get_once`] with retries for transient failures.
-    async fn get(&self, key: &Secret, path: &str) -> Result<serde_json::Value, TmdbError> {
+    async fn get_once(&self, key: &Secret, path: &str) -> Result<serde_json::Value, TmdbError> {
+        self.get_once_query(key, path, &[]).await
+    }
+
+    async fn get_query(
+        &self,
+        key: &Secret,
+        path: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<serde_json::Value, TmdbError> {
         let mut delays = self.endpoint.retry_delays.iter();
         loop {
-            match self.get_once(key, path).await {
+            match self.get_once_query(key, path, extra).await {
                 Err(e) if e.retryable() => match delays.next() {
-                    // a 429 already set the cooldown that get_once waits for
                     Some(d) => {
                         tracing::debug!(error = %e, "TMDB request failed; retrying");
                         tokio::time::sleep(*d).await;
@@ -272,6 +293,11 @@ impl TmdbClient {
                 r => return r,
             }
         }
+    }
+
+    /// [`Self::get_once`] with retries for transient failures.
+    async fn get(&self, key: &Secret, path: &str) -> Result<serde_json::Value, TmdbError> {
+        self.get_query(key, path, &[]).await
     }
 
     /// Title, year, synopsis and poster of a film or series.
@@ -301,6 +327,89 @@ impl TmdbClient {
     pub async fn check_key(&self, key: &Secret) -> Result<(), TmdbError> {
         self.get_once(key, "/configuration").await.map(|_| ())
     }
+
+    /// Searches TMDB movies or TV shows (first page, non-adult).
+    pub async fn search(
+        &self,
+        key: &Secret,
+        kind: Kind,
+        query: &str,
+    ) -> Result<Vec<SearchCandidate>, TmdbError> {
+        let path = match kind {
+            Kind::Movie => "/search/movie",
+            Kind::Series => "/search/tv",
+        };
+        let v = self
+            .get_query(key, path, &[("query", query), ("include_adult", "false")])
+            .await?;
+        let mut out = Vec::new();
+        for item in v["results"].as_array().into_iter().flatten() {
+            let Some(id) = item["id"].as_i64() else {
+                continue;
+            };
+            let (title_k, orig_k, date_k) = match kind {
+                Kind::Movie => ("title", "original_title", "release_date"),
+                Kind::Series => ("name", "original_name", "first_air_date"),
+            };
+            let title = item[title_k].as_str().unwrap_or("").trim().to_string();
+            let original_title = item[orig_k].as_str().unwrap_or("").trim().to_string();
+            if title.is_empty() && original_title.is_empty() {
+                continue;
+            }
+            out.push(SearchCandidate {
+                id,
+                title: if title.is_empty() {
+                    original_title.clone()
+                } else {
+                    title
+                },
+                original_title,
+                year: item[date_k].as_str().and_then(year_of).unwrap_or(0),
+                has_poster: item["poster_path"].as_str().is_some_and(|p| !p.is_empty()),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Finds a TMDB entry by IMDb ID (`tt...`).
+    pub async fn find_by_imdb(
+        &self,
+        key: &Secret,
+        imdb_id: &str,
+    ) -> Result<Option<(Kind, i64)>, TmdbError> {
+        let v = self
+            .get_query(
+                key,
+                &format!("/find/{imdb_id}"),
+                &[("external_source", "imdb_id")],
+            )
+            .await?;
+        if let Some(id) = v["movie_results"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|m| m["id"].as_i64())
+        {
+            return Ok(Some((Kind::Movie, id)));
+        }
+        if let Some(id) = v["tv_results"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|m| m["id"].as_i64())
+        {
+            return Ok(Some((Kind::Series, id)));
+        }
+        Ok(None)
+    }
+}
+
+/// Candidate returned by [`TmdbClient::search`].
+#[derive(Debug, Clone)]
+pub struct SearchCandidate {
+    pub id: i64,
+    pub title: String,
+    pub original_title: String,
+    pub year: i32,
+    pub has_poster: bool,
 }
 
 /// What still has to be asked to TMDB.
@@ -404,7 +513,15 @@ pub fn spawn_filler(
                     0
                 }
             };
-            if done == 0 {
+            let norm_done =
+                match crate::identify::identify_and_normalize_pending(&store, &client, 20).await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        tracing::error!(error = %e, "catalog identification/normalization failed");
+                        0
+                    }
+                };
+            if done == 0 && norm_done == 0 {
                 tokio::select! {
                     _ = wake.notified() => {}
                     _ = tokio::time::sleep(client.endpoint.idle) => {}
