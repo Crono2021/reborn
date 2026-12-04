@@ -202,6 +202,17 @@ fn hex32(line: &str, key: &str) -> Option<u32> {
 /// (a leading `..` is nevertheless tolerated and treated as `.`).
 /// Verifies the part CRC32 and size when present.
 pub fn decode_part(body: &[u8]) -> Result<DecodedPart, YencError> {
+    decode_part_inner(body, false)
+}
+
+/// Decodes a verification sample and requires its yEnc size, range and CRC
+/// metadata. The reference downloader also accepts legacy bodies without
+/// those declarations.
+pub fn decode_part_checked(body: &[u8]) -> Result<DecodedPart, YencError> {
+    decode_part_inner(body, true)
+}
+
+fn decode_part_inner(body: &[u8], check_metadata: bool) -> Result<DecodedPart, YencError> {
     let mut lines = body
         .split(|&b| b == b'\n')
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
@@ -221,6 +232,7 @@ pub fn decode_part(body: &[u8]) -> Result<DecodedPart, YencError> {
     let total: Option<u32> = num(&begin, "total");
 
     let mut offset = 0u64;
+    let mut part_end: Option<u64> = None;
     let mut data = Vec::new();
     if part.is_some() {
         let l = lines.next().ok_or(YencError::MissingPart)?;
@@ -232,6 +244,7 @@ pub fn decode_part(body: &[u8]) -> Result<DecodedPart, YencError> {
         offset = b
             .checked_sub(1)
             .ok_or(YencError::MalformedHeader("begin"))?;
+        part_end = num(&l, "end");
     }
 
     let end_line = loop {
@@ -265,12 +278,28 @@ pub fn decode_part(body: &[u8]) -> Result<DecodedPart, YencError> {
     }
     let pcrc32 = hex32(&end_line, "pcrc32");
     let file_crc32 = hex32(&end_line, "crc32");
-    let actual = crc32fast::hash(&data);
     let expected = if part.is_some() {
         pcrc32
     } else {
         pcrc32.or(file_crc32)
     };
+    if check_metadata {
+        if declared.is_none() {
+            return Err(YencError::MalformedHeader("size"));
+        }
+        if part.is_some()
+            && (part_end.is_none() || part_end != offset.checked_add(data.len() as u64))
+        {
+            return Err(YencError::MalformedHeader("end"));
+        }
+        if field(&end_line, "part").is_some() && num::<u32>(&end_line, "part") != part {
+            return Err(YencError::MalformedHeader("part"));
+        }
+        if expected.is_none() {
+            return Err(YencError::MalformedHeader("pcrc32/crc32"));
+        }
+    }
+    let actual = crc32fast::hash(&data);
     if let Some(e) = expected
         && e != actual
     {

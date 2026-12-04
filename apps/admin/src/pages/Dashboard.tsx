@@ -105,6 +105,41 @@ export default function Dashboard({ go }: { go: (t: Tab) => void }) {
               <QueueToggle paused={s.queue_paused} onChange={(paused) => setH({ ...h, stats: { ...s, queue_paused: paused } })} />
             </div>
           </Card>
+          {h.replica && (
+            <Card>
+              <SectionTitle
+                hint={t(h.replica.gating ? "home.replicaGated" : "home.replicaOpen")}
+              >
+                {t("home.replicaTitle")}
+              </SectionTitle>
+              <dl className="space-y-2 text-sm">
+                {[
+                  [t("home.replicaVerified"), h.replica.verified, "text-good"],
+                  [t("home.replicaPending"), h.replica.pending, "text-info"],
+                  [t("home.replicaIncomplete"), h.replica.incomplete, "text-warn"],
+                  [t("home.replicaUnavailable"), h.replica.unavailable, "text-bad"],
+                  [t("home.replicaQueued"), h.replica.queued_tasks, ""],
+                  [t("home.replicaLeased"), h.replica.leased_tasks, ""],
+                ].map(([label, count, tone]) => (
+                  <div key={label} className="flex justify-between gap-2">
+                    <dt className="text-muted">{label}</dt>
+                    <dd className={`font-medium tabular-nums ${tone}`}>{count.toLocaleString(i18n.language)}</dd>
+                  </div>
+                ))}
+              </dl>
+              <h3 className="mt-4 border-t border-line pt-3 text-xs font-medium text-muted">{t("home.spools")}</h3>
+              {h.spools?.length ? (
+                <ul className="mt-1 space-y-1 text-sm">
+                  {h.spools.map((spool) => (
+                    <li key={spool.id} className="flex justify-between gap-2">
+                      <span>{spool.omicron ? "Omicron (Highwinds)" : t("home.otherSpool", { id: spool.id.slice(0, 6) })}</span>
+                      <span className="text-muted">{t("home.spoolWorkers", { count: spool.online_workers })}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="mt-1 text-xs text-muted">{t("home.noSpools")}</p>}
+            </Card>
+          )}
           <Card>
             <SectionTitle>{t("home.totals")}</SectionTitle>
             <dl className="space-y-2 text-sm">

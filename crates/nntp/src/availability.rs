@@ -1,0 +1,83 @@
+//! Fast availability check of many articles: pipelined `STAT` over a few
+//! parallel connections.
+//!
+//! `STAT` proves the server has an article, not that its content is right;
+//! callers that need integrity also download a sample (see the coordinator's
+//! replica checker). Measured on real providers (Easynews / Newshosting):
+//! one connection does 450–480 / 50–140 `STAT`/s and throughput grows with
+//! the batch (Easynews, 4 connections: 2 150/s with 200, 3 500/s with 500,
+//! 4 000/s with 1 000) because servers answer a pipeline faster than single
+//! round trips. A 140 GB file (~190 000 segments) takes 30–190 s with 10
+//! connections; a 1 GB episode about a second.
+
+use crate::{NntpConfig, NntpConnection, NntpError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// `STAT` commands sent per write (~30 KB of commands and of replies, well
+/// inside socket buffers, so writing the whole batch before reading cannot
+/// stall).
+pub const STAT_BATCH: usize = 500;
+
+/// Checks every id in `message_ids` with up to `connections` parallel
+/// connections (at least one, never more than batches). Returns one flag per
+/// id, in order: `true` = present. A batch whose connection fails is retried
+/// once on a fresh connection; account problems fail the whole check.
+pub async fn stat_all(
+    cfg: &NntpConfig,
+    message_ids: &[String],
+    connections: usize,
+) -> Result<Vec<bool>, NntpError> {
+    if message_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let batches = message_ids.len().div_ceil(STAT_BATCH);
+    let workers = connections.clamp(1, batches);
+    let next = AtomicUsize::new(0);
+    // Keep connection futures in this task so cancellation closes every
+    // socket before the worker hands the account back to a transfer.
+    let tasks = (0..workers).map(|_| async {
+        let mut found: Vec<(usize, Vec<bool>)> = Vec::new();
+        let mut conn: Option<NntpConnection> = None;
+        loop {
+            let b = next.fetch_add(1, Ordering::Relaxed);
+            if b >= batches {
+                break;
+            }
+            let start = b * STAT_BATCH;
+            let end = (start + STAT_BATCH).min(message_ids.len());
+            let batch: Vec<&str> = message_ids[start..end].iter().map(String::as_str).collect();
+            let mut attempt = 0u32;
+            let flags = loop {
+                attempt += 1;
+                let c = match conn.as_mut() {
+                    Some(c) => c,
+                    None => conn.insert(NntpConnection::connect(cfg).await?),
+                };
+                match c.stat_pipelined(&batch).await {
+                    Ok(flags) => break flags,
+                    Err(e) if e.is_transient() && attempt < 3 => {
+                        // The connection may be mid-response: never reuse it.
+                        conn = None;
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            500 * u64::from(attempt),
+                        ))
+                        .await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            found.push((start, flags));
+        }
+        if let Some(c) = conn {
+            c.quit().await;
+        }
+        Ok::<_, NntpError>(found)
+    });
+    let mut out = vec![false; message_ids.len()];
+    for parts in futures::future::try_join_all(tasks).await? {
+        for (start, flags) in parts {
+            out[start..start + flags.len()].copy_from_slice(&flags);
+        }
+    }
+    Ok(out)
+}

@@ -207,9 +207,53 @@ pub struct FileOutcome {
 
 pub struct Engine {
     pub cfg: EngineConfig,
+    /// First upload account (kept for callers that need one server).
     pub nntp: NntpConfig,
+    /// Every upload account with the posters it gets (sums to
+    /// `cfg.nntp_connections`).
+    pub accounts: Vec<PostAccount>,
     pub store: CheckpointStore,
     pub limits: Arc<Limits>,
+}
+
+/// How a file is posted: a data file from a source, or an in-memory PAR2
+/// volume with a fixed name and its own upload counter.
+struct FileMode {
+    publish_name: Option<String>,
+    allow_par2: bool,
+    upload_sink: Option<Arc<Progress>>,
+}
+
+impl FileMode {
+    const DATA: FileMode = FileMode {
+        publish_name: None,
+        allow_par2: true,
+        upload_sink: None,
+    };
+}
+
+/// One Usenet account used for posting and how many posters it gets.
+#[derive(Debug, Clone)]
+pub struct PostAccount {
+    pub nntp: NntpConfig,
+    pub connections: usize,
+}
+
+/// Interleaves posters between accounts in proportion to their connections
+/// (`[A:3, B:2]` → `A B A B A`), so a small file that needs few posters
+/// still spreads over every account.
+fn poster_accounts(accounts: &[PostAccount]) -> Vec<usize> {
+    let mut left: Vec<usize> = accounts.iter().map(|a| a.connections).collect();
+    let mut out = Vec::with_capacity(left.iter().sum());
+    while left.iter().any(|&n| n > 0) {
+        for (i, n) in left.iter_mut().enumerate() {
+            if *n > 0 {
+                *n -= 1;
+                out.push(i);
+            }
+        }
+    }
+    out
 }
 
 struct SegJob {
@@ -235,7 +279,9 @@ enum Event {
 
 struct Ctx {
     cfg: EngineConfig,
-    nntp: NntpConfig,
+    /// Upload accounts; poster `i` uses `accounts[poster_accounts[i]]`.
+    accounts: Vec<NntpConfig>,
+    poster_accounts: Vec<usize>,
     store: CheckpointStore,
     limits: Arc<Limits>,
     control: TransferControl,
@@ -307,10 +353,40 @@ impl Engine {
         store: CheckpointStore,
         limits: Arc<Limits>,
     ) -> Result<Self, TransferError> {
+        let connections = cfg.nntp_connections;
+        Self::with_accounts(cfg, vec![PostAccount { nntp, connections }], store, limits)
+    }
+
+    /// Posts through several accounts at once: `cfg.nntp_connections` becomes
+    /// the sum of their connections. A [`ConnectionSplit`] (download and
+    /// upload sharing one account) needs exactly one account.
+    pub fn with_accounts(
+        mut cfg: EngineConfig,
+        accounts: Vec<PostAccount>,
+        store: CheckpointStore,
+        limits: Arc<Limits>,
+    ) -> Result<Self, TransferError> {
+        let Some(first) = accounts.first() else {
+            return Err(TransferError::Config(
+                "at least one upload account is required".into(),
+            ));
+        };
+        if accounts.iter().any(|a| a.connections == 0) {
+            return Err(TransferError::Config(
+                "every upload account needs a connection".into(),
+            ));
+        }
+        if cfg.split.is_some() && accounts.len() != 1 {
+            return Err(TransferError::Config(
+                "a connection split needs exactly one upload account".into(),
+            ));
+        }
+        cfg.nntp_connections = accounts.iter().map(|a| a.connections).sum();
         cfg.validate()?;
         Ok(Self {
             cfg,
-            nntp,
+            nntp: first.nntp.clone(),
+            accounts,
             store,
             limits,
         })
@@ -324,7 +400,7 @@ impl Engine {
         control: &TransferControl,
         progress: Arc<Progress>,
     ) -> Result<FileOutcome, TransferError> {
-        self.transfer_file_inner(input, None, true, None, control, progress)
+        self.transfer_file_inner(input, FileMode::DATA, control, progress)
             .await
     }
 
@@ -356,9 +432,11 @@ impl Engine {
         let outcome = self
             .transfer_file_inner(
                 input,
-                Some(name),
-                false,
-                Some(upload_sink),
+                FileMode {
+                    publish_name: Some(name),
+                    allow_par2: false,
+                    upload_sink: Some(upload_sink),
+                },
                 control,
                 par2_progress,
             )
@@ -672,12 +750,15 @@ impl Engine {
     async fn transfer_file_inner(
         &self,
         input: FileInput,
-        publish_name_override: Option<String>,
-        allow_par2: bool,
-        upload_sink: Option<Arc<Progress>>,
+        mode: FileMode,
         control: &TransferControl,
         progress: Arc<Progress>,
     ) -> Result<FileOutcome, TransferError> {
+        let FileMode {
+            publish_name: publish_name_override,
+            allow_par2,
+            upload_sink,
+        } = mode;
         let total = total_segments(input.size, self.cfg.segment_size);
         let candidate = FileRecord {
             file_id: input.file_id.clone(),
@@ -765,7 +846,8 @@ impl Engine {
 
         let ctx = Arc::new(Ctx {
             cfg,
-            nntp: self.nntp.clone(),
+            accounts: self.accounts.iter().map(|a| a.nntp.clone()).collect(),
+            poster_accounts: poster_accounts(&self.accounts),
             store: self.store.clone(),
             limits: Arc::clone(&self.limits),
             control: control.clone(),
@@ -856,7 +938,8 @@ impl Engine {
                         _ = tokio::time::sleep(stagger) => {}
                         _ = ctx.stop.cancelled() => return,
                     }
-                    if let Err(e) = post_loop(&ctx, rx, ev_tx.clone()).await {
+                    let account = ctx.poster_accounts.get(i).copied().unwrap_or(0);
+                    if let Err(e) = post_loop(&ctx, account, rx, ev_tx.clone()).await {
                         let _ = ev_tx.send(Event::Fatal(e));
                         ctx.stop.cancel();
                     }
@@ -1634,6 +1717,7 @@ const CONNECTION_LIMIT_PAUSE: Duration = Duration::from_secs(10);
 
 async fn post_loop(
     ctx: &Ctx,
+    account: usize,
     jobs: Arc<AsyncMutex<mpsc::Receiver<SegJob>>>,
     ev_tx: mpsc::UnboundedSender<Event>,
 ) -> Result<(), TransferError> {
@@ -1688,7 +1772,7 @@ async fn post_loop(
                             _ = ctx.stop.cancelled() => return Ok(()),
                         }),
                     };
-                    match NntpConnection::connect(&ctx.nntp).await {
+                    match NntpConnection::connect(&ctx.accounts[account]).await {
                         Ok(c) => conn = Some((c, OpenConn::new(&ctx.progress, token))),
                         Err(e) if e.is_account_problem() => return Err(e.into()),
                         Err(e)

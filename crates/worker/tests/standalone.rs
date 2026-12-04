@@ -38,6 +38,7 @@ async fn env(schedule: schedule::SchedulePolicy) -> Env {
         newsgroups: vec!["alt.binaries.test".into()],
         segment_size: ByteSize(100_000),
         ca_pem: None,
+        role: None,
     });
     cfg.active_usenet_profile = Some("main".into());
     cfg.schedule = schedule;

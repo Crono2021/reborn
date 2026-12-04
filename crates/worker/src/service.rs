@@ -174,6 +174,7 @@ impl LocalService {
         ctx.limits = Arc::clone(&old.limits);
         ctx.scheduler = Arc::clone(&old.scheduler);
         ctx.job_slots = Arc::clone(&old.job_slots); // takes effect on restart
+        ctx.replica = Arc::clone(&old.replica);
         ctx.status = Arc::clone(&old.status);
         ctx.scheduler.lock().await.policy = ctx.config.schedule.clone();
         // a new nick is shared with the coordinator on the next contact
@@ -267,7 +268,28 @@ impl LocalService {
             setup_complete: ready.complete(),
             bytes_down_total: ctx.limits.download.total(),
             bytes_up_total: ctx.limits.upload.total(),
-            connections_max: ctx.config.active_profile().map_or(0, |p| p.connections()),
+            connections_max: ctx
+                .config
+                .upload_profiles()
+                .iter()
+                .map(|p| p.connections())
+                .sum(),
+            usenet_accounts: ctx
+                .config
+                .usenet_profiles
+                .iter()
+                .map(|p| AccountView {
+                    name: p.name.clone(),
+                    host: p.host.clone(),
+                    role: ctx.config.role_of(p),
+                    connections: p.connections(),
+                    ready: p.username.is_none()
+                        || matches!(
+                            ctx.secrets.get(&names::usenet_password(&p.name)),
+                            Ok(Some(_))
+                        ),
+                })
+                .collect(),
             update_available: if self.web {
                 None
             } else {
@@ -313,6 +335,11 @@ impl LocalService {
         if restart.unwrap_or(false) {
             self.restart_worker(&mut lifecycle).await?;
         }
+        // New or edited accounts get their spool fingerprint in the background.
+        let ctx = self.ctx.read().await.clone();
+        tokio::spawn(async move {
+            ctx.refresh_missing_usenet_fingerprints().await;
+        });
         Ok(())
     }
 
@@ -332,7 +359,7 @@ impl LocalService {
         if v.is_empty() {
             return Err("empty value".into());
         }
-        match self.secrets.set(&name, &v) {
+        let result = match self.secrets.set(&name, &v) {
             Ok(()) => Ok(()),
             Err(_) => {
                 // No keyring: keep it for this session only, never on disk.
@@ -341,7 +368,17 @@ impl LocalService {
                 }
                 Err("no_keyring".into())
             }
+        };
+        // A new password may mean another account: measure it again.
+        if kind == "usenet"
+            && let Some(profile) = profile
+        {
+            self.ctx
+                .read()
+                .await
+                .invalidate_usenet_fingerprint(&profile);
         }
+        result
     }
 
     pub async fn check_alldebrid(&self) -> Res<serde_json::Value> {
@@ -352,14 +389,24 @@ impl LocalService {
         )
     }
 
-    /// Checks the Usenet account of `role`: "destination" (default) or "source".
-    pub async fn check_usenet(&self, role: Option<String>) -> Res<reborn_nntp::ConnectionCheck> {
+    /// Checks a Usenet account: the one named `profile`, or the main one of
+    /// `role`: "destination" (default) or "source".
+    pub async fn check_usenet(
+        &self,
+        role: Option<String>,
+        profile: Option<String>,
+    ) -> Res<reborn_nntp::ConnectionCheck> {
         let ctx = self.ctx.read().await.clone();
-        let profile = match role.as_deref() {
-            Some("source") => ctx.source_profile(),
-            _ => ctx.profile(),
-        }
-        .map_err(err)?;
+        let profile = match (profile.as_deref(), role.as_deref()) {
+            (Some(name), _) => ctx
+                .config
+                .usenet_profiles
+                .iter()
+                .find(|p| p.name == name)
+                .ok_or_else(|| format!("unknown Usenet profile '{name}'"))?,
+            (None, Some("source")) => ctx.source_profile().map_err(err)?,
+            (None, _) => ctx.profile().map_err(err)?,
+        };
         runner::check_usenet_profile(&ctx, profile)
             .await
             .map_err(err)
@@ -502,6 +549,19 @@ pub struct Overview {
     status: crate::status::StatusSnapshot,
     app_version: &'static str,
     update_available: Option<String>,
+    /// Usenet accounts with what each is used for.
+    usenet_accounts: Vec<AccountView>,
+}
+
+#[derive(Serialize)]
+struct AccountView {
+    name: String,
+    host: String,
+    role: Option<crate::config::UsenetRole>,
+    /// Connections the app opens on it.
+    connections: usize,
+    /// Password stored (or not needed).
+    ready: bool,
 }
 
 /// How often the AllDebrid premium expiry is re-checked.

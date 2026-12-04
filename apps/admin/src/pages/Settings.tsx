@@ -1,9 +1,9 @@
-import { Bot, Film, KeyRound, Monitor } from "lucide-react";
+import { Bot, Film, KeyRound, Monitor, Pencil, Plus, ShieldCheck, Trash } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import EnrollCard from "../components/EnrollCard";
-import { Button, Card, Input, Label, Notice, SectionTitle, Status } from "../components/ui";
-import { api, type Settings } from "../lib/api";
+import { Button, Card, Chip, Input, Label, Notice, SectionTitle, Status } from "../components/ui";
+import { api, type ReplicaAccount, type Settings } from "../lib/api";
 
 function Group({ icon: Icon, title, children }: { icon: typeof Bot; title: string; children: React.ReactNode }) {
   return (
@@ -16,19 +16,48 @@ function Group({ icon: Icon, title, children }: { icon: typeof Bot; title: strin
   );
 }
 
+interface ReplicaForm {
+  original_label?: string;
+  label: string;
+  host: string;
+  port: string;
+  tls: boolean;
+  username: string;
+  password: string;
+  password_set: boolean;
+  connections: string;
+}
+
+const EMPTY_REPLICA_FORM: ReplicaForm = {
+  label: "",
+  host: "",
+  port: "563",
+  tls: true,
+  username: "",
+  password: "",
+  password_set: false,
+  connections: "4",
+};
+
 export default function SettingsPage() {
   const { t } = useTranslation();
   const [s, setS] = useState<Settings | null>(null);
+  const [accounts, setAccounts] = useState<ReplicaAccount[]>([]);
+  const [maxAccounts, setMaxAccounts] = useState(5);
+  const [form, setForm] = useState<ReplicaForm | null>(null);
+  const [testingLabel, setTestingLabel] = useState<string | null>(null);
   const [token, setToken] = useState("");
   const [chat, setChat] = useState("");
   const [tmdbKey, setTmdbKey] = useState("");
   const [version, setVersion] = useState("");
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const load = () =>
-    api.settings().then((v) => {
+    Promise.all([api.settings(), api.replicaAccounts()]).then(([v, rep]) => {
       setS(v);
       setChat(v.telegram_chat_id ?? "");
       setVersion(v.latest_worker_version ?? "");
+      setAccounts(rep.accounts);
+      setMaxAccounts(rep.max_accounts);
     });
   useEffect(() => {
     load();
@@ -54,6 +83,243 @@ export default function SettingsPage() {
   return (
     <div className="space-y-10">
       {notice && <div className="sticky top-2 z-20">{notice}</div>}
+
+      <Group icon={ShieldCheck} title={t("settings.groupReplica")}>
+        <Card>
+          <SectionTitle
+            hint={t("settings.replicaHelp", { max: maxAccounts })}
+            action={
+              accounts.length < maxAccounts && !form ? (
+                <Button size="sm" onClick={() => setForm({ ...EMPTY_REPLICA_FORM })}>
+                  <Plus size={14} /> {t("settings.replicaAdd")}
+                </Button>
+              ) : (
+                <Status tone={accounts.length > 0 ? "good" : "neutral"}>
+                  {accounts.length}/{maxAccounts}
+                </Status>
+              )
+            }
+          >
+            {t("settings.replicaTitle")}
+          </SectionTitle>
+
+          {accounts.length === 0 && !form ? (
+            <p className="text-sm text-muted">{t("settings.replicaEmpty")}</p>
+          ) : (
+            accounts.length > 0 && (
+              <ul className="divide-y divide-line rounded-lg border border-line">
+                {accounts.map((a) => (
+                  <li key={a.label} className="flex flex-wrap items-center gap-2 p-3 text-sm">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium">{a.label}</span>
+                        <Chip tone={a.tls ? "good" : "warn"}>{a.tls ? "TLS" : "Plain"}</Chip>
+                        <Chip>{t("settings.replicaConnsShort", { n: a.connections })}</Chip>
+                      </div>
+                      <div className="mt-0.5 truncate font-mono text-xs text-muted">
+                        {a.host}:{a.port}
+                        {a.username ? ` · ${a.username}` : ""}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={testingLabel !== null}
+                        onClick={async () => {
+                          setMsg(null);
+                          setTestingLabel(a.label);
+                          try {
+                            const r = await api.testReplicaAccount({
+                              label: a.label,
+                              host: a.host,
+                              port: a.port,
+                              tls: a.tls,
+                              username: a.username ?? undefined,
+                            });
+                            setMsg({ ok: true, text: t("settings.replicaTestOk", { ms: r.latency_ms }) });
+                          } catch (e) {
+                            setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) });
+                          } finally {
+                            setTestingLabel(null);
+                          }
+                        }}
+                      >
+                        {testingLabel === a.label ? t("settings.replicaTesting") : t("settings.replicaTest")}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          setForm({
+                            original_label: a.label,
+                            label: a.label,
+                            host: a.host,
+                            port: String(a.port),
+                            tls: a.tls,
+                            username: a.username ?? "",
+                            password: "",
+                            password_set: a.password_set,
+                            connections: String(a.connections),
+                          })
+                        }
+                      >
+                        <Pencil size={14} /> {t("settings.replicaEdit")}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        onClick={() =>
+                          confirm(t("settings.replicaDeleteConfirm", { label: a.label })) &&
+                          run(() => api.deleteReplicaAccount(a.label), t("settings.replicaDeleted"))
+                        }
+                      >
+                        <Trash size={14} /> {t("settings.replicaDelete")}
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )
+          )}
+
+          {form && (
+            <div className="mt-4 space-y-3 rounded-lg border border-line bg-surface-2 p-4">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <Label htmlFor="rep-label">{t("settings.replicaLabel")}</Label>
+                  <Input
+                    id="rep-label"
+                    value={form.label}
+                    placeholder={t("settings.replicaLabelPlaceholder")}
+                    onChange={(e) => setForm({ ...form, label: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="rep-host">{t("settings.replicaHost")}</Label>
+                  <Input
+                    id="rep-host"
+                    value={form.host}
+                    placeholder={t("settings.replicaHostPlaceholder")}
+                    onChange={(e) => setForm({ ...form, host: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="rep-port">{t("settings.replicaPort")}</Label>
+                  <Input
+                    id="rep-port"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={form.port}
+                    onChange={(e) => setForm({ ...form, port: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="rep-conns">{t("settings.replicaConnections")}</Label>
+                  <Input
+                    id="rep-conns"
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={form.connections}
+                    onChange={(e) => setForm({ ...form, connections: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="rep-user">{t("settings.replicaUser")}</Label>
+                  <Input
+                    id="rep-user"
+                    autoComplete="off"
+                    value={form.username}
+                    onChange={(e) => setForm({ ...form, username: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="rep-pass">{t("settings.replicaPass")}</Label>
+                  <Input
+                    id="rep-pass"
+                    type="password"
+                    autoComplete="new-password"
+                    value={form.password}
+                    placeholder={form.password_set ? t("settings.replicaPassKeep") : ""}
+                    onChange={(e) => setForm({ ...form, password: e.target.value })}
+                  />
+                </div>
+              </div>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  className="size-4 accent-[var(--accent)]"
+                  checked={form.tls}
+                  onChange={(e) => {
+                    const tls = e.target.checked;
+                    const port =
+                      tls && form.port === "119" ? "563" : !tls && form.port === "563" ? "119" : form.port;
+                    setForm({ ...form, tls, port });
+                  }}
+                />
+                {t("settings.replicaTls")}
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  disabled={!form.label.trim() || !form.host.trim()}
+                  onClick={async () => {
+                    setMsg(null);
+                    try {
+                      await api.saveReplicaAccount({
+                        original_label: form.original_label,
+                        label: form.label.trim(),
+                        host: form.host.trim(),
+                        port: Number(form.port) || (form.tls ? 563 : 119),
+                        tls: form.tls,
+                        username: form.username.trim() || undefined,
+                        password: form.password || undefined,
+                        connections: Number(form.connections) || 4,
+                      });
+                      setForm(null);
+                      await load();
+                      setMsg({ ok: true, text: t("settings.replicaSaved") });
+                    } catch (e) {
+                      setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) });
+                    }
+                  }}
+                >
+                  {t("settings.save")}
+                </Button>
+                <Button
+                  variant="outline"
+                  disabled={!form.host.trim() || testingLabel !== null}
+                  onClick={async () => {
+                    setMsg(null);
+                    setTestingLabel("__form__");
+                    try {
+                      const r = await api.testReplicaAccount({
+                        label: form.original_label ?? (form.label.trim() || undefined),
+                        host: form.host.trim(),
+                        port: Number(form.port) || (form.tls ? 563 : 119),
+                        tls: form.tls,
+                        username: form.username.trim() || undefined,
+                        password: form.password || undefined,
+                      });
+                      setMsg({ ok: true, text: t("settings.replicaTestOk", { ms: r.latency_ms }) });
+                    } catch (e) {
+                      setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) });
+                    } finally {
+                      setTestingLabel(null);
+                    }
+                  }}
+                >
+                  {testingLabel === "__form__" ? t("settings.replicaTesting") : t("settings.replicaTest")}
+                </Button>
+                <Button variant="ghost" onClick={() => setForm(null)}>
+                  {t("settings.replicaCancel")}
+                </Button>
+              </div>
+            </div>
+          )}
+        </Card>
+      </Group>
 
       <Group icon={Film} title={t("settings.groupData")}>
         <Card>

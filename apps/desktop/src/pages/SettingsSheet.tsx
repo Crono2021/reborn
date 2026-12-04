@@ -1,21 +1,19 @@
-// Settings in a side panel: the two accounts, collaboration and general.
-import { CloudDownload, Server, SlidersHorizontal, UploadCloud, Users } from "lucide-react";
+// Settings in a side panel: source, Usenet accounts, collaboration, general.
+import { CloudDownload, Server, SlidersHorizontal, Users } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import EnvSecretHelp from "../components/EnvSecretHelp";
-import { UsenetForm, draftFrom, profileFrom, type UsenetDraft } from "../components/UsenetForm";
-import { Button, Choice, Field, Input, More, Notice, PasswordInput, Section, Sheet, Switch } from "../components/ui";
+import { accountsFrom, accountsProblem, profilesFrom, UsenetAccounts, type AccountDraft } from "../components/UsenetAccounts";
+import { Button, Choice, Field, Input, More, Notice, PasswordInput, Section, Sheet } from "../components/ui";
 import { explain, type FixTarget } from "../lib/errors";
-import { ipc, isWeb, normalizeNick, PROFILE, type Overview, type SourceKind, type WorkerConfig } from "../lib/ipc";
+import { ipc, isWeb, normalizeNick, roleUploads, type Overview, type SourceKind, type WorkerConfig } from "../lib/ipc";
 
 export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: { ov: Overview; open: boolean; focus: FixTarget; onClose: () => void; onRecheck: () => Promise<unknown> }) {
   const { t, i18n } = useTranslation();
   const [cfg, setCfg] = useState<WorkerConfig | null>(null);
   const [source, setSource] = useState<SourceKind>("alldebrid");
   const [apiKey, setApiKey] = useState("");
-  const [src, setSrc] = useState<UsenetDraft>(draftFrom());
-  const [same, setSame] = useState(false);
-  const [dst, setDst] = useState<UsenetDraft>(draftFrom());
+  const [accounts, setAccounts] = useState<AccountDraft[]>([]);
   const [nick, setNick] = useState("");
   const [upMBs, setUpMBs] = useState(0);
   const [language, setLanguage] = useState("es");
@@ -32,13 +30,8 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
     setConfirmLeave(false);
     ipc.getConfig().then((c) => {
       setCfg(c);
-      const find = (n: string | null | undefined) => c.usenet_profiles.find((p) => p.name === n) ?? null;
-      const dest = find(c.active_usenet_profile);
-      const srcP = find(c.source_usenet_profile) ?? dest;
       setSource(c.source ?? (ov.alldebrid_configured ? "alldebrid" : "usenet"));
-      setSame(!c.source_usenet_profile || c.source_usenet_profile === c.active_usenet_profile);
-      setSrc(draftFrom(srcP));
-      setDst(draftFrom(dest));
+      setAccounts(accountsFrom(c));
       setNick(c.nick ?? "");
       setUpMBs(c.limits.upload ? Math.round((c.limits.upload / 1e6) * 10) / 10 : 0);
       setLanguage(c.language);
@@ -52,22 +45,16 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
 
   if (!cfg) return null;
 
-  const destName = cfg.active_usenet_profile ?? PROFILE.destination;
-  const srcName = same ? destName : cfg.source_usenet_profile && cfg.source_usenet_profile !== destName ? cfg.source_usenet_profile : PROFILE.source;
-
   function build(): WorkerConfig {
-    const keep = cfg!.usenet_profiles.filter((p) => p.name !== destName && p.name !== srcName);
-    const prev = (n: string) => cfg!.usenet_profiles.find((p) => p.name === n);
-    const profiles = [profileFrom(destName, dst, prev(destName))];
-    if (source === "usenet" && !same) profiles.push(profileFrom(srcName, { ...src, group: dst.group, segmentKb: dst.segmentKb }, prev(srcName)));
+    const { profiles, active, source: src } = profilesFrom(accounts, cfg!.usenet_profiles);
     return {
       ...cfg!,
       language,
       nick: normalizeNick(nick) ?? null,
       source,
-      usenet_profiles: [...keep, ...profiles],
-      active_usenet_profile: destName,
-      source_usenet_profile: source === "usenet" && !same ? srcName : null,
+      usenet_profiles: profiles,
+      active_usenet_profile: active,
+      source_usenet_profile: src,
       limits: { ...cfg!.limits, upload: Math.max(0, Math.round(upMBs * 1e6)) },
     };
   }
@@ -83,12 +70,16 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
       }
     };
     if (apiKey.trim()) await put("alldebrid", apiKey);
-    if (dst.pass) await put("usenet", dst.pass, destName);
-    if (source === "usenet" && !same && src.pass) await put("usenet", src.pass, srcName);
+    for (const a of accounts) if (a.draft.pass) await put("usenet", a.draft.pass, a.name);
   }
+
+  /** Accounts after saving: passwords are stored, fields are cleared. */
+  const kept = (list: AccountDraft[]) => list.map((a) => (a.draft.pass ? { ...a, kept: true, draft: { ...a.draft, pass: "" } } : a));
 
   async function save() {
     if (normalizeNick(nick) === undefined) return setMsg({ tone: "bad", text: t("err.nick") });
+    const problem = accountsProblem(accounts, headless);
+    if (problem) return setMsg({ tone: "bad", text: t(problem) });
     setBusy(true);
     setMsg(null);
     try {
@@ -96,6 +87,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
       await storeSecrets();
       await ipc.saveConfig(next, true);
       setCfg(next);
+      setAccounts(kept);
       if (language !== i18n.language) i18n.changeLanguage(language);
       setMsg((m) => m ?? { tone: "good", text: t("settings.saved") });
     } catch (e) {
@@ -105,7 +97,11 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
     }
   }
 
-  async function test(role: "source" | "destination") {
+  /** Saves first (the backend tests what is stored), then tests. */
+  async function test(target: "alldebrid" | AccountDraft) {
+    const side = target === "alldebrid" || !roleUploads(target.role) ? "source" : "destination";
+    const problem = accountsProblem(accounts, headless);
+    if (target !== "alldebrid" && problem) return setMsg({ tone: "bad", text: t(problem) });
     setBusy(true);
     setMsg(null);
     try {
@@ -113,14 +109,15 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
       await storeSecrets();
       await ipc.saveConfig(next);
       setCfg(next);
-      if (role === "source" && source === "alldebrid") await ipc.checkAlldebrid();
+      setAccounts(kept);
+      if (target === "alldebrid") await ipc.checkAlldebrid();
       else {
-        const r = await ipc.checkUsenet(role);
-        if (role === "destination" && r.posting_allowed === false) return setMsg({ tone: "bad", text: t("err.cannotPost") });
+        const r = await ipc.checkUsenet(side, target.name);
+        if (roleUploads(target.role) && r.posting_allowed === false) return setMsg({ tone: "bad", text: t("err.cannotPost") });
       }
       setMsg({ tone: "good", text: t("settings.testOk") });
     } catch (e) {
-      setMsg({ tone: "bad", text: t(`err.${explain(e, role).key}`) });
+      setMsg({ tone: "bad", text: t(`err.${explain(e, side).key}`) });
     } finally {
       setBusy(false);
     }
@@ -151,7 +148,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
       }
     >
       <div ref={refs.source}>
-        <Section title={t("settings.source")} icon={<CloudDownload size={16} />} aside={<TestButton onClick={() => test("source")} disabled={busy} />}>
+        <Section title={t("settings.source")} icon={<CloudDownload size={16} />} aside={source === "alldebrid" ? <TestButton onClick={() => test("alldebrid")} disabled={busy} /> : undefined}>
           <div className="grid grid-cols-2 gap-2">
             <Choice selected={source === "alldebrid"} onClick={() => setSource("alldebrid")} icon={<CloudDownload size={16} />} title="AllDebrid" text="" />
             <Choice selected={source === "usenet"} onClick={() => setSource("usenet")} icon={<Server size={16} />} title="Usenet" text="" />
@@ -160,19 +157,15 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
             headless ? <EnvSecretHelp name="REBORN_ALLDEBRID_API_KEY_FILE" onRecheck={onRecheck} /> :
               <Field label={t("settings.apikey")}><PasswordInput value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={ov.alldebrid_configured ? t("settings.apikeyKept") : ""} /></Field>
           ) : (
-            <>
-              <Switch checked={same} onChange={setSame} label={t("settings.same")} hint={t("setup.destination.sameHint")} />
-              {!same && <><UsenetForm value={src} onChange={setSrc} passKept={cfg.usenet_profiles.some((p) => p.name === srcName)} hidePassword={headless} />
-                {headless && <EnvSecretHelp name={`REBORN_USENET_${srcName.replaceAll("-", "_").toUpperCase()}_PASSWORD_FILE`} onRecheck={onRecheck} />}</>}
-            </>
+            <p className="text-xs text-muted">{t("accounts.sourceHint")}</p>
           )}
         </Section>
       </div>
 
       <div ref={refs.destination}>
-        <Section title={t("settings.destination")} icon={<UploadCloud size={16} />} aside={<TestButton onClick={() => test("destination")} disabled={busy} />}>
-          <UsenetForm value={dst} onChange={setDst} passKept={ov.destination_configured} showGroup hidePassword={headless} />
-          {headless && <EnvSecretHelp name={`REBORN_USENET_${destName.replaceAll("-", "_").toUpperCase()}_PASSWORD_FILE`} onRecheck={onRecheck} />}
+        <Section title={t("accounts.title")} icon={<Server size={16} />}>
+          <p className="text-xs text-muted">{t("accounts.text")}</p>
+          <UsenetAccounts value={accounts} onChange={setAccounts} onTest={(a) => test(a)} busy={busy} headless={headless} onRecheck={onRecheck} />
         </Section>
       </div>
 

@@ -68,6 +68,7 @@ fn complete(s: &Store, w: &str, a: &Assignment, files: &[(&str, u64)], uploaded:
         source_id: None,
         bytes_downloaded: uploaded,
         bytes_uploaded: uploaded,
+        verification: None,
     };
     s.complete(w, &req, dir.path(), at).unwrap();
 }

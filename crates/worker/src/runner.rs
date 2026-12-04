@@ -108,6 +108,7 @@ pub struct WorkerContext {
     /// Simultaneous transfers allowed (`limits.max_concurrent_jobs`, default 1).
     pub job_slots: Arc<tokio::sync::Semaphore>,
     pub overrides: Overrides,
+    pub replica: Arc<crate::replica::ReplicaRuntime>,
     /// Last error, coordinator contact, network figures (shared on reload).
     pub status: Arc<crate::status::RuntimeStatus>,
 }
@@ -141,6 +142,15 @@ impl RunObserver {
         }
         t
     }
+}
+
+/// Accounts one job uses (see [`WorkerContext::plan_accounts`]).
+struct AccountPlan {
+    accounts: Vec<engine::PostAccount>,
+    split: Option<Arc<ConnectionSplit>>,
+    fetch: Option<NzbFetch>,
+    newsgroups: Vec<String>,
+    segment_size: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +197,7 @@ impl WorkerContext {
             scheduler: Arc::new(tokio::sync::Mutex::new(scheduler)),
             job_slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             overrides: Overrides::default(),
+            replica: Arc::default(),
             status: Arc::default(),
         })
     }
@@ -249,19 +260,89 @@ impl WorkerContext {
             .ok_or_else(|| WorkerError::NotConfigured("Usenet source profile".into()))
     }
 
-    /// `split` shares the profile's connections with an NZB download.
-    fn engine(
-        &self,
-        split: Option<Arc<ConnectionSplit>>,
-        par2_allowed: bool,
-    ) -> Result<Engine, WorkerError> {
-        let p = self.profile()?;
-        let cfg = EngineConfig {
-            segment_size: p.segment_size.0,
-            buffer_budget: self.config.limits.buffer_budget.0,
-            nntp_connections: self.job_connections(p),
-            newsgroups: p.newsgroups.clone(),
+    /// How one job uses the Usenet accounts: who posts with how many
+    /// connections and how NZB articles are fetched.
+    ///
+    /// * Upload accounts all post at once (their connections add up).
+    /// * An NZB job that downloads from an upload account shares it: alone
+    ///   it is split adaptively (D35); next to other upload accounts it
+    ///   gives half its connections to the download.
+    fn plan_accounts(&self, nzb_job: bool) -> Result<AccountPlan, WorkerError> {
+        let uploads = self.config.upload_profiles();
+        if uploads.is_empty() {
+            return Err(WorkerError::NotConfigured("Usenet upload profile".into()));
+        }
+        let source = if nzb_job {
+            Some(self.source_profile()?)
+        } else {
+            None
+        };
+        let mut post: Vec<(&UsenetProfile, usize)> = uploads
+            .iter()
+            .map(|p| (*p, self.job_connections(p)))
+            .collect();
+        let shared = source.and_then(|s| post.iter().position(|(p, _)| p.same_account(s)));
+        let mut split = None;
+        let mut fetch = None;
+        match (source, shared) {
+            (None, _) => {}
+            (Some(_), Some(i)) if post.len() == 1 => {
+                let c = post[i].1;
+                if c >= 2 {
+                    let sp = ConnectionSplit::adaptive(c);
+                    fetch = Some(NzbFetch::with_split(Arc::clone(&sp)));
+                    split = Some(sp);
+                } else {
+                    fetch = Some(NzbFetch::SEQUENTIAL);
+                }
+            }
+            (Some(_), Some(i)) => {
+                let c = post[i].1;
+                let down = (c - c / 2).max(1);
+                if c / 2 == 0 {
+                    post.remove(i);
+                } else {
+                    post[i].1 = c / 2;
+                }
+                fetch = Some(NzbFetch {
+                    connections: down,
+                    pipeline: crate::nzb_source::DEFAULT_PIPELINE,
+                    split: None,
+                });
+            }
+            (Some(src), None) => {
+                fetch = Some(NzbFetch {
+                    connections: self.job_connections(src),
+                    pipeline: crate::nzb_source::DEFAULT_PIPELINE,
+                    split: None,
+                });
+            }
+        }
+        let accounts = post
+            .into_iter()
+            .map(|(p, connections)| {
+                Ok(engine::PostAccount {
+                    nntp: self.nntp_config(p)?,
+                    connections,
+                })
+            })
+            .collect::<Result<Vec<_>, WorkerError>>()?;
+        Ok(AccountPlan {
+            accounts,
             split,
+            fetch,
+            newsgroups: uploads[0].newsgroups.clone(),
+            segment_size: uploads[0].segment_size.0,
+        })
+    }
+
+    fn engine(&self, plan: &AccountPlan, par2_allowed: bool) -> Result<Engine, WorkerError> {
+        let cfg = EngineConfig {
+            segment_size: plan.segment_size,
+            buffer_budget: self.config.limits.buffer_budget.0,
+            nntp_connections: plan.accounts.iter().map(|a| a.connections).sum(),
+            newsgroups: plan.newsgroups.clone(),
+            split: plan.split.clone(),
             obfuscation: self.config.obfuscation,
             par2: if par2_allowed {
                 self.config.par2
@@ -270,9 +351,9 @@ impl WorkerContext {
             },
             ..Default::default()
         };
-        Ok(Engine::new(
+        Ok(Engine::with_accounts(
             cfg,
-            self.nntp_config(p)?,
+            plan.accounts.clone(),
             self.store.clone(),
             Arc::clone(&self.limits),
         )?)
@@ -302,23 +383,31 @@ impl WorkerContext {
         observer: Option<Arc<RunObserver>>,
         max_attempts: u32,
     ) -> Result<JobResult, WorkerError> {
-        self.run_link_with_par2_allowed(link, control, observer, max_attempts, true)
+        self.run_link_with_options(link, control, observer, max_attempts, true, None)
             .await
     }
 
     /// Same as [`Self::run_link`], allowing coordinated runs to disable PAR2
     /// when connected to an older coordinator that does not advertise
     /// `accepts_par2_companions`.
-    pub async fn run_link_with_par2_allowed(
+    pub(crate) async fn run_link_with_options(
         &self,
         link: &str,
         control: &TransferControl,
         observer: Option<Arc<RunObserver>>,
         max_attempts: u32,
         par2_allowed: bool,
+        replica_generation: Option<(&str, u32)>,
     ) -> Result<JobResult, WorkerError> {
         let r = self
-            .run_link_inner(link, control, observer, max_attempts, par2_allowed)
+            .run_link_inner(
+                link,
+                control,
+                observer,
+                max_attempts,
+                par2_allowed,
+                replica_generation,
+            )
             .await;
         match &r {
             Ok(_) => self.status.clear_error(),
@@ -336,6 +425,7 @@ impl WorkerContext {
         observer: Option<Arc<RunObserver>>,
         max_attempts: u32,
         par2_allowed: bool,
+        replica_generation: Option<(&str, u32)>,
     ) -> Result<JobResult, WorkerError> {
         // Respect the simultaneous-transfer limit (queued until a slot frees).
         if let Some(o) = &observer {
@@ -345,6 +435,10 @@ impl WorkerContext {
             p = Arc::clone(&self.job_slots).acquire_owned() => p.map_err(|_| WorkerError::Other("worker shutting down".into()))?,
             _ = control.token().cancelled() => return Err(WorkerError::Transfer(TransferError::Cancelled)),
         };
+        let _transfer = tokio::select! {
+            guard = self.replica.begin_transfer() => guard,
+            _ = control.token().cancelled() => return Err(WorkerError::Transfer(TransferError::Cancelled)),
+        };
         if let Some(o) = &observer {
             o.queued.store(false, Ordering::Relaxed);
         }
@@ -352,31 +446,11 @@ impl WorkerContext {
         let nzb_link = normalized
             .as_deref()
             .filter(|url| url.starts_with(NZBINDEX_DOWNLOAD));
-        // When NZB jobs download from the same Usenet account they post to,
-        // its connections are split between both sides and rebalanced live
-        // (D35). With a single connection there is nothing to split: one
-        // reader and one poster. A separate source account has its own limit.
-        let destination = self.profile()?;
-        let source_profile = match nzb_link {
-            Some(_) => Some(self.source_profile()?),
-            None => None,
-        };
-        let shared = source_profile.is_some_and(|s| s.same_account(destination));
-        let connections = self.job_connections(destination);
-        let split = nzb_link
-            .filter(|_| shared && connections >= 2)
-            .map(|_| ConnectionSplit::adaptive(connections));
-        let engine = self.engine(split.clone(), par2_allowed)?;
+        // Which accounts post and fetch (see `plan_accounts`).
+        let plan = self.plan_accounts(nzb_link.is_some())?;
+        let engine = self.engine(&plan, par2_allowed)?;
         let (source, resolved) = if let Some(nzb_link) = nzb_link {
-            let fetch = match (&split, source_profile) {
-                (Some(split), _) => NzbFetch::with_split(Arc::clone(split)),
-                (None, Some(src)) if !shared => NzbFetch {
-                    connections: self.job_connections(src),
-                    pipeline: crate::nzb_source::DEFAULT_PIPELINE,
-                    split: None,
-                },
-                _ => NzbFetch::SEQUENTIAL,
-            };
+            let fetch = plan.fetch.clone().unwrap_or(NzbFetch::SEQUENTIAL);
             tokio::select! {
                 result = self.with_retries(max_attempts, || self.resolve_nzb(nzb_link, fetch.clone())) => result?,
                 _ = control.token().cancelled() => return Err(WorkerError::Transfer(TransferError::Cancelled)),
@@ -388,7 +462,15 @@ impl WorkerContext {
                 .await?;
             (LinkSource::AllDebrid(provider), resolved)
         };
-        let job_id = stable_id(&["job", &resolved.normalized_link]);
+        let job_id = match replica_generation {
+            Some((job, generation)) if generation > 0 => stable_id(&[
+                "replica",
+                job,
+                &generation.to_string(),
+                &resolved.normalized_link,
+            ]),
+            _ => stable_id(&["job", &resolved.normalized_link]),
+        };
         let count = resolved.files.len();
         let progress: Vec<Arc<Progress>> =
             (0..count).map(|_| Arc::new(Progress::default())).collect();
@@ -547,6 +629,16 @@ impl WorkerContext {
             .source_profile()
             .and_then(|profile| self.nntp_config(profile))
             .map_err(|e| SourceError::Auth(e.to_string()))?;
+        // The other download accounts (often other backbones) are asked for
+        // articles the main one lacks.
+        let fallbacks = self
+            .config
+            .download_profiles()
+            .into_iter()
+            .skip(1)
+            .map(|p| self.nntp_config(p))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SourceError::Auth(e.to_string()))?;
         let http = guarded_client(NetPolicy::STRICT, reborn_providers::http::USER_AGENT)
             .map_err(|e| SourceError::Network(e.without_url().to_string()))?;
         let mut response = http
@@ -613,8 +705,12 @@ impl WorkerContext {
             if is_bin(name) {
                 continue;
             }
-            let (source, size, name) =
-                crate::nzb_source::NzbByteSource::inspect(nntp.clone(), file).await?;
+            let (source, size, name) = crate::nzb_source::NzbByteSource::inspect_with_fallbacks(
+                nntp.clone(),
+                fallbacks.clone(),
+                file,
+            )
+            .await?;
             let source = source.with_fetch(fetch.clone());
             if is_bin(&name) {
                 continue;

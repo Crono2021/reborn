@@ -68,6 +68,46 @@ envían todas las versiones); deja de contar si no hay heartbeat en tres
 intervalos. Desde D31 el heartbeat incluye `resolved` con los nombres de
 archivo para cualquier enlace (antes sólo con `source_id`, es decir, magnets).
 
+### Réplicas en Omicron (D39/D40)
+
+- `POST /replica/poll` lleva `fingerprints`, la lista completa de huellas
+  frescas, y `ready`, la capacidad disponible en ese momento. Cada huella
+  tiene `account_id` (aleatorio, local), `measured_at` (Unix s), `high`
+  (tres números o `null`, en orden `alt.binaries.boneless`,
+  `alt.binaries.misc`, `alt.binaries.test`) y `known_highwinds`. Cada
+  elemento de `ready` lleva `account_id` y `connections` (1–4). El protocolo
+  de réplica carece de campos para el host, usuario, contraseña o nombre de
+  la cuenta.
+- Sin tarea, la respuesta lleva `next_poll_secs`: cuánto esperar antes de
+  volver a preguntar (20–300 s). El coordinador lo calcula con lo próximo
+  que vence (una tarea de re-comprobación o una primera comprobación);
+  300 s si no hay nada o si el worker no tiene cuenta de Omicron; 60 s si su
+  cuenta está ocupada subiendo. El worker añade ±10 % de variación. Con
+  tarea, vuelve a preguntar en cuanto informa del resultado. Un worker
+  cuenta como conectado hasta 420 s después de su última consulta.
+  Coordinadores antiguos no envían el campo: el worker espera 60 s.
+- La respuesta es `{ assignment: null }` o una asignación con `task_id`,
+  `lease_token`, `lease_expires_at`, `account_id` y `segments`.
+  `segments` es un array JSON comprimido con zstd y codificado con
+  base64url sin relleno. Cada elemento contiene el índice `i`, el
+  Message-ID `id` y, para los `BODY` de la muestra, `b` con archivo
+  `f`, parte `p`, total de partes `t` y tamaño NZB `n`. Los
+  reintentos y las auditorías conservan el índice de la tarea original.
+- `POST /replica/report` devuelve `task_id`, `lease_token` y `result`
+  (índices `missing`, muestras `samples` con estado `ok`, `missing`
+  o `corrupt`, y `elapsed_ms`). `result: null` devuelve la tarea a
+  la cola, por ejemplo cuando una transferencia necesita la cuenta. Las
+  tareas caducan a los 150 s y se pueden reasignar. Los resultados aceptados
+  son idempotentes para el mismo worker y token.
+- Las asignaciones de transferencia incluyen `replica_generation` (cero
+  por defecto). Un valor positivo identifica una republicación por pérdida
+  de réplica y separa su checkpoint del original. Se sigue aceptando el
+  antiguo campo `verification` en `/complete`, sin efecto. Los workers
+  nuevos anuncian `supports_replica_generation` en `/claim`. Los antiguos
+  pueden completar transferencias sin llamar a las rutas de réplica. Si
+  ya tuvieron asignada una publicación, sólo los que anuncian esa
+  capacidad podrán recibir su reparación.
+
 ## Estados de un trabajo
 
 `pending → assigned → running → completed` (o `reused`), con `retrying` tras
@@ -117,8 +157,11 @@ atributos `newznab:attr` `category`, `size`, `tmdbid`, `season`, `episode`,
 y `resolution` (calidad). El título se compone con TMDB:
 `Nombre (Año) S02E08 1080p [esp,eng]`; sin datos de TMDB, `TMDB <id>`.
 
-Solo se listan NZB en estado `complete`/`verified` con metadatos de TMDB y
-cuya entrada del catálogo no está marcada `unverified`. Errores en formato
+Con un comprobador de Omicron visto en las últimas 24 h, la búsqueda y
+`t=get` sirven sólo NZB en estado `verified`. En ausencia de comprobadores
+recientes, ambos sirven también NZB `complete`. La búsqueda exige metadatos
+de TMDB y una entrada del catálogo que no esté marcada `unverified`.
+Errores en formato
 Newznab con HTTP 200: `<error code="200|201|202|300" description="..."/>`
 (falta parámetro, parámetro incorrecto, función desconocida, no existe).
 

@@ -27,6 +27,11 @@ pub struct UsenetProfile {
     /// Private CA (PEM) for self-hosted servers; validation stays on.
     #[serde(default)]
     pub ca_pem: Option<String>,
+    /// What the account is used for. `None` (configs from before roles):
+    /// inferred from `active_usenet_profile` / `source_usenet_profile`, see
+    /// [`WorkerConfig::role_of`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<UsenetRole>,
     // No `poster` / `message_id_domain` here any more: every job posts under
     // a random identity (D32). Older config files that still contain those
     // keys load fine (unknown keys are ignored) and lose them on next save.
@@ -35,6 +40,30 @@ pub struct UsenetProfile {
 fn full_usage() -> u8 {
     100
 }
+
+/// What a Usenet account is used for.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UsenetRole {
+    /// Reading only: NZB sources.
+    Download,
+    /// Posting only.
+    Upload,
+    Both,
+}
+
+impl UsenetRole {
+    pub fn downloads(self) -> bool {
+        matches!(self, UsenetRole::Download | UsenetRole::Both)
+    }
+
+    pub fn uploads(self) -> bool {
+        matches!(self, UsenetRole::Upload | UsenetRole::Both)
+    }
+}
+
+/// Usenet accounts a worker may configure.
+pub const MAX_USENET_PROFILES: usize = 5;
 
 /// Default share of an account's connections the app uses.
 pub const DEFAULT_USAGE_PERCENT: u8 = 75;
@@ -46,9 +75,11 @@ impl UsenetProfile {
         (self.max_connections * usize::from(self.usage_percent.min(100)) / 100).max(1)
     }
 
-    /// Same Usenet account (host and user), whatever the profile names.
+    /// Same Usenet account (server and user), whatever the profile names.
     pub fn same_account(&self, other: &UsenetProfile) -> bool {
-        self.host.eq_ignore_ascii_case(&other.host) && self.username == other.username
+        self.host.eq_ignore_ascii_case(&other.host)
+            && self.port == other.port
+            && self.username == other.username
     }
 }
 
@@ -252,7 +283,16 @@ impl WorkerConfig {
         if self.limits.max_concurrent_jobs == 0 || self.limits.max_concurrent_jobs > 8 {
             return inv("simultaneous transfers must be between 1 and 8".into());
         }
+        if self.usenet_profiles.len() > MAX_USENET_PROFILES {
+            return inv(format!(
+                "at most {MAX_USENET_PROFILES} Usenet accounts can be configured"
+            ));
+        }
+        let mut names = std::collections::HashSet::new();
         for p in &self.usenet_profiles {
+            if !names.insert(p.name.as_str()) {
+                return inv(format!("duplicate profile name '{}'", p.name));
+            }
             if p.name.is_empty()
                 || !p
                     .name
@@ -273,7 +313,9 @@ impl WorkerConfig {
                     p.name
                 ));
             }
-            if p.newsgroups.is_empty()
+            // Download-only accounts never post: no newsgroup needed.
+            let uploads = self.role_of(p).is_some_and(UsenetRole::uploads);
+            if (uploads && p.newsgroups.is_empty())
                 || !p.newsgroups.iter().all(|g| reborn_nzb::validate_group(g))
             {
                 return inv(format!("profile '{}': invalid newsgroup", p.name));
@@ -301,17 +343,56 @@ impl WorkerConfig {
         Ok(())
     }
 
-    pub fn active_profile(&self) -> Option<&UsenetProfile> {
-        let name = self.active_usenet_profile.as_ref()?;
-        self.usenet_profiles.iter().find(|p| &p.name == name)
+    /// Role of `p`: its explicit one, or, for configs from before roles,
+    /// the publishing profile only uploads and
+    /// a separate source profile downloads. Any other profile without a role
+    /// is unused.
+    pub fn role_of(&self, p: &UsenetProfile) -> Option<UsenetRole> {
+        if p.role.is_some() {
+            return p.role;
+        }
+        let active = self.active_usenet_profile.as_deref() == Some(p.name.as_str());
+        let source = self.source_usenet_profile.as_deref() == Some(p.name.as_str());
+        match (active, source) {
+            (true, _) => Some(UsenetRole::Upload),
+            (false, true) => Some(UsenetRole::Download),
+            _ => None,
+        }
     }
 
-    /// Profile NZB articles are read from (the publishing one by default).
+    /// Profiles that post, the preferred one (`active_usenet_profile`) first.
+    pub fn upload_profiles(&self) -> Vec<&UsenetProfile> {
+        self.with_role(UsenetRole::uploads, self.active_usenet_profile.as_deref())
+    }
+
+    /// Profiles that read for NZB sources, the preferred one
+    /// (`source_usenet_profile`) first.
+    pub fn download_profiles(&self) -> Vec<&UsenetProfile> {
+        self.with_role(UsenetRole::downloads, self.source_usenet_profile.as_deref())
+    }
+
+    fn with_role(&self, f: fn(UsenetRole) -> bool, first: Option<&str>) -> Vec<&UsenetProfile> {
+        let mut v: Vec<&UsenetProfile> = self
+            .usenet_profiles
+            .iter()
+            .filter(|p| self.role_of(p).is_some_and(f))
+            .collect();
+        v.sort_by_key(|p| Some(p.name.as_str()) != first);
+        v
+    }
+
+    /// Main publishing profile (first upload profile).
+    pub fn active_profile(&self) -> Option<&UsenetProfile> {
+        self.upload_profiles().into_iter().next()
+    }
+
+    /// Main profile NZB articles are read from: the first download profile
+    /// or, without one, the main upload profile (as before roles existed).
     pub fn source_profile(&self) -> Option<&UsenetProfile> {
-        match &self.source_usenet_profile {
-            Some(name) => self.usenet_profiles.iter().find(|p| &p.name == name),
-            None => self.active_profile(),
-        }
+        self.download_profiles()
+            .into_iter()
+            .next()
+            .or_else(|| self.active_profile())
     }
 
     /// Takes jobs that are hoster links (AllDebrid).
@@ -342,6 +423,7 @@ mod tests {
             newsgroups: vec!["alt.binaries.test".into()],
             segment_size: ByteSize(716_800),
             ca_pem: None,
+            role: None,
         }
     }
 
@@ -496,5 +578,69 @@ mod tests {
         c.save(&p.config_file).unwrap();
         let text = std::fs::read_to_string(&p.config_file).unwrap();
         assert!(!text.contains("naming"));
+    }
+
+    #[test]
+    fn roles_of_configs_from_before_roles_are_inferred() {
+        let mut c = WorkerConfig::default();
+        c.usenet_profiles.push(profile());
+        c.active_usenet_profile = Some("main".into());
+        // A single account only uploads (no check) but still reads NZBs.
+        assert_eq!(c.role_of(&c.usenet_profiles[0]), Some(UsenetRole::Upload));
+        assert!(c.download_profiles().is_empty());
+        assert_eq!(c.source_profile().unwrap().name, "main");
+        c.source_usenet_profile = Some("main".into());
+        assert_eq!(c.role_of(&c.usenet_profiles[0]), Some(UsenetRole::Upload));
+        assert!(c.download_profiles().is_empty());
+        let mut src = profile();
+        src.name = "src".into();
+        src.host = "news.src.example".into();
+        c.usenet_profiles.push(src);
+        c.source_usenet_profile = Some("src".into());
+        assert_eq!(c.role_of(&c.usenet_profiles[0]), Some(UsenetRole::Upload));
+        assert_eq!(c.role_of(&c.usenet_profiles[1]), Some(UsenetRole::Download));
+        assert_eq!(c.active_profile().unwrap().name, "main");
+        assert_eq!(c.source_profile().unwrap().name, "src");
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(
+            !json.contains("\"role\""),
+            "no role written for inferred roles"
+        );
+    }
+
+    #[test]
+    fn explicit_roles_order_and_limit_accounts() {
+        let mut c = WorkerConfig::default();
+        for (i, role) in [UsenetRole::Download, UsenetRole::Upload, UsenetRole::Both]
+            .into_iter()
+            .enumerate()
+        {
+            let mut p = profile();
+            p.name = format!("a{i}");
+            p.role = Some(role);
+            if role == UsenetRole::Download {
+                p.newsgroups.clear(); // never posts: no group needed
+            }
+            c.usenet_profiles.push(p);
+        }
+        c.active_usenet_profile = Some("a2".into());
+        c.validate().unwrap();
+        let names = |v: Vec<&UsenetProfile>| v.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(c.upload_profiles()), ["a2", "a1"], "preferred first");
+        assert_eq!(names(c.download_profiles()), ["a0", "a2"]);
+        // An upload account needs a newsgroup.
+        c.usenet_profiles[1].newsgroups.clear();
+        assert!(c.validate().is_err());
+        c.usenet_profiles[1].newsgroups = vec!["alt.binaries.test".into()];
+        for i in 3..=5 {
+            let mut p = profile();
+            p.name = format!("a{i}");
+            c.usenet_profiles.push(p);
+        }
+        assert!(c.validate().is_err(), "at most five accounts");
+        c.usenet_profiles.pop();
+        c.validate().unwrap();
+        c.usenet_profiles[4].name = "a0".into();
+        assert!(c.validate().is_err(), "names are unique");
     }
 }

@@ -67,13 +67,15 @@ async fn check_alldebrid(app: State<'_, Arc<LocalService>>) -> Res<serde_json::V
     app.check_alldebrid().await
 }
 
-/// Checks the Usenet account of `role`: "destination" (default) or "source".
+/// Checks a Usenet account: the one named `profile`, or the main one of
+/// `role`: "destination" (default) or "source".
 #[tauri::command]
 async fn check_usenet(
     app: State<'_, Arc<LocalService>>,
     role: Option<String>,
+    profile: Option<String>,
 ) -> Res<reborn_nntp::ConnectionCheck> {
-    app.check_usenet(role).await
+    app.check_usenet(role, profile).await
 }
 
 #[tauri::command]

@@ -165,6 +165,7 @@ fn complete_one(
         source_id: None,
         bytes_downloaded: 1000,
         bytes_uploaded: 1000,
+        verification: None,
     };
     store
         .complete(worker_id, &req, nzb_dir, ts + 1)

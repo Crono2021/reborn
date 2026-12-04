@@ -181,7 +181,9 @@ async fn command(
                 .await
         }
         "check_alldebrid" => call::<Empty, _, _, _>(args, |_| service.check_alldebrid()).await,
-        "check_usenet" => call::<Role, _, _, _>(args, |a| service.check_usenet(a.role)).await,
+        "check_usenet" => {
+            call::<Role, _, _, _>(args, |a| service.check_usenet(a.role, a.profile)).await
+        }
         "set_manual_pause" => {
             call::<Pause, _, _, _>(args, |a| service.set_manual_pause(a.paused)).await
         }
@@ -217,6 +219,8 @@ struct SetSecret {
 #[derive(serde::Deserialize)]
 struct Role {
     role: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
 }
 #[derive(serde::Deserialize)]
 struct Pause {

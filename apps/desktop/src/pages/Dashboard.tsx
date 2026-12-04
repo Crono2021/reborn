@@ -1,5 +1,5 @@
 // The one screen: what the app is doing, one main button, and the network.
-import { AlertTriangle, ArrowDown, ArrowUp, Moon, Pause, Play, Plug, Radio, RotateCw, Search, Settings2, Trophy, Users } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowDownUp, ArrowUp, Moon, Pause, Play, Plug, Radio, RotateCw, Search, Server, Settings2, Trophy, Users } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card, Logo, Notice, ProgressBar } from "../components/ui";
@@ -150,6 +150,8 @@ export default function Dashboard({ ov, onSettings }: { ov: Overview; onSettings
         <Stat icon={<Plug size={15} />} label={t("dash.conns")} value={`${ov.connections_open}`} sub={t("dash.connsOf", { max: ov.connections_max })} />
       </div>
 
+      <Accounts ov={ov} onSettings={() => onSettings("destination")} />
+
       <Community />
     </div>
   );
@@ -166,6 +168,38 @@ function Stat({ icon, label, value, sub, accent }: { icon: React.ReactNode; labe
         {value}
         {sub && <span className="ml-1 text-xs font-normal text-muted">{sub}</span>}
       </div>
+    </div>
+  );
+}
+
+const roleIcon = { download: ArrowDown, upload: ArrowUp, both: ArrowDownUp };
+
+/** Usenet accounts in use. Hidden with a single account. */
+function Accounts({ ov, onSettings }: { ov: Overview; onSettings: () => void }) {
+  const { t } = useTranslation();
+  const list = (ov.usenet_accounts ?? []).filter((a) => a.role);
+  if (list.length < 2) return null;
+  return (
+    <div className="rounded-2xl border border-line bg-card px-4 py-3.5 shadow-card">
+      <div className="flex items-center justify-between gap-2">
+        <button type="button" onClick={onSettings} className="flex items-center gap-1.5 text-xs font-medium text-muted hover:text-ink">
+          <Server size={15} />
+          {t("accounts.dashTitle")}
+        </button>
+      </div>
+      <ul className="mt-2 flex flex-wrap gap-2">
+        {list.map((a) => {
+          const Icon = roleIcon[a.role!];
+          return (
+            <li key={a.name} title={t(`accounts.roleHint.${a.role}`)} className="flex min-w-0 items-center gap-1.5 rounded-lg border border-line bg-field/40 px-2.5 py-1 text-xs">
+              <Icon size={12} className="shrink-0 text-violet-600 dark:text-violet-400" />
+              <span className="truncate font-medium">{a.host || a.name}</span>
+              <span className="text-muted">{t(`accounts.roles.${a.role}`)} · {a.connections}</span>
+              {!a.ready && <span className="text-amber-600 dark:text-amber-400">· {t("accounts.notReady")}</span>}
+            </li>
+          );
+        })}
+      </ul>
     </div>
   );
 }

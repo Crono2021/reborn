@@ -8,7 +8,10 @@ publish.workspace = true
 
 [dependencies]
 reborn-core = { workspace = true }
+reborn-protocol = { workspace = true }
+reborn-yenc = { workspace = true }
 tokio = { workspace = true }
+futures = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
@@ -18,4 +21,3 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 reborn-testkit = { workspace = true }
-reborn-yenc = { workspace = true }

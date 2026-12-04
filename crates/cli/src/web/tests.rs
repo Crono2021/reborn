@@ -319,6 +319,7 @@ async fn service(
             newsgroups: vec!["alt.binaries.test".into()],
             segment_size: ByteSize(16_384),
             ca_pem: None,
+            role: None,
         },
         UsenetProfile {
             name: "destination".into(),
@@ -331,6 +332,7 @@ async fn service(
             newsgroups: vec!["alt.binaries.test".into()],
             segment_size: ByteSize(16_384),
             ca_pem: None,
+            role: None,
         },
     ];
     config.active_usenet_profile = Some("destination".into());

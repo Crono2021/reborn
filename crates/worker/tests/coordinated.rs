@@ -75,6 +75,7 @@ async fn worker(
         newsgroups: vec!["alt.binaries.test".into()],
         segment_size: ByteSize(100_000),
         ca_pem: None,
+        role: None,
     });
     cfg.active_usenet_profile = Some("main".into());
     cfg.limits.buffer_budget = ByteSize(4 * 1024 * 1024);
@@ -458,4 +459,114 @@ async fn nick_titles_and_community_view() {
     assert_eq!(row.nick.as_deref(), Some("nuevo"));
     stop.cancel();
     assert!(h.await.unwrap().is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_replica_lease_uses_the_matching_reseller_account() {
+    use reborn_protocol::{ReplicaPoll, SpoolFingerprint};
+    use std::sync::atomic::Ordering;
+
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let upload = MockNntp::start(MockNntpConfig {
+        group_high: [
+            ("alt.binaries.boneless".into(), 4_000_000_000),
+            ("alt.binaries.test".into(), 80_000_000_000),
+        ]
+        .into(),
+        ..Default::default()
+    })
+    .await;
+    // The seed below was measured 600 s earlier (and is offline now, so no
+    // cross-check waits for it): the reseller's numbering has grown like a
+    // real spool's (~2 350 and ~320 articles/s).
+    let replica = MockNntp::start(MockNntpConfig {
+        group_high: [
+            ("alt.binaries.boneless".into(), 36_851_580 + 2_350 * 600),
+            ("alt.binaries.test".into(), 28_467_488_505 + 320 * 600),
+        ]
+        .into(),
+        ..Default::default()
+    })
+    .await;
+    let (mut w, _dir) = worker(&c, &ad, &upload, "replica-worker").await;
+    let ctx = Arc::get_mut(&mut w).unwrap();
+    let mut profile = ctx.config.usenet_profiles[0].clone();
+    profile.name = "reseller".into();
+    profile.port = replica.addr.port();
+    profile.role = Some(config::UsenetRole::Download);
+    ctx.config.source = Some(config::SourceKind::Alldebrid);
+    ctx.config.usenet_profiles.push(profile);
+    ctx.secrets
+        .set(&names::usenet_password("reseller"), &Secret::new("pass"))
+        .unwrap();
+
+    let now = api::now();
+    let old = now - 600;
+    let token = c.store.create_enrollment_token("seed", 3600, old).unwrap();
+    let (seed, _) = c
+        .store
+        .register_worker(&token, "seed", "linux", "0.1.12", old)
+        .unwrap();
+    let fingerprint = SpoolFingerprint {
+        account_id: reborn_core::ids::random_name_id(),
+        measured_at: old,
+        high: [Some(36_851_580), None, Some(28_467_488_505)],
+        known_highwinds: true,
+    };
+    c.store
+        .record_replica_poll(
+            &seed,
+            &ReplicaPoll {
+                fingerprints: vec![fingerprint],
+                ready: vec![],
+            },
+            old,
+        )
+        .unwrap();
+
+    let dir = c._dir.path().join("nzb");
+    let xml = r#"<nzb><file poster="test" date="1" subject="video.mkv"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="16" number="1">missing@mock.invalid</segment></segments></file></nzb>"#;
+    let id = c
+        .store
+        .import_nzb(xml, "manual_import", None, "probable", &dir, now - 3600)
+        .unwrap();
+    let plan = reborn_coordinator::store::ReplicaPlan {
+        nzb_id: id.clone(),
+        version: 0,
+        due: now,
+        maintenance: false,
+    };
+    reborn_coordinator::replica::materialize(&c.store, &dir, &plan, now)
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let client = Arc::new(coordinated::client_for(&w).unwrap());
+    let run = tokio::spawn(coordinated::run_loop(
+        w,
+        client,
+        stop.clone(),
+        timing(),
+        None,
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let summaries = c
+                .store
+                .nzb_replica_summaries(std::slice::from_ref(&id))
+                .unwrap();
+            if summaries[&id].status == "incomplete" {
+                assert_eq!(summaries[&id].checks[0].worker, "replica-worker");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    assert_eq!(upload.state.stat_commands.load(Ordering::Relaxed), 0);
+    assert_eq!(replica.state.stat_commands.load(Ordering::Relaxed), 1);
+    assert_eq!(replica.state.posts_received.load(Ordering::Relaxed), 0);
 }

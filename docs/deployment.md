@@ -58,6 +58,18 @@ finalización del trabajo; los fallos quedan como eventos `telegram_failed`.
 NZB de más de 50 MB (límite de Telegram) se anuncian con un mensaje de texto.
 Requiere salida HTTPS hacia `api.telegram.org`.
 
+## Verificación de réplicas Usenet (opcional)
+
+La comprobación de Omicron se activa automáticamente al detectar cuentas
+de workers con acceso a ese spool. El panel permite guardar hasta cinco
+cuentas de respaldo en *Ajustes → Cuentas Omicron de respaldo*. El
+coordinador usa una cuenta reconocida como Omicron si ningún worker toma
+la tarea en el primer minuto. Cada comprobación usa hasta cuatro conexiones.
+
+Durante la actualización, la migración programa los NZB existentes para
+comprobarlos en Omicron. El coordinador necesita salida NNTP/NNTPS (puerto
+563 con TLS recomendado) si se configuran cuentas de respaldo.
+
 ## Copias de seguridad
 
 Datos en el volumen `coordinator-data` (`/data`): `coordinator.db` (SQLite WAL)
