@@ -15,6 +15,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "web")]
+mod web;
+
 #[derive(Parser)]
 #[command(
     name = "reborn",
@@ -110,6 +113,15 @@ enum Cmd {
     },
     /// Run as a coordinated worker: pull jobs until Ctrl-C.
     Worker,
+    /// Serve the desktop interface in a browser and run the worker locally.
+    Web {
+        /// Local address to listen on (non-loopback requires the phase 4 password guard).
+        #[arg(long, default_value = "127.0.0.1:8484")]
+        listen: std::net::SocketAddr,
+        /// File containing the web password (authentication is implemented in phase 4).
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+    },
     /// Change resource limits.
     Limits {
         #[arg(long)]
@@ -200,6 +212,21 @@ fn save_secret(store: &LayeredStore, name: &str, value: &Secret) -> Result<(), S
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    if let Cmd::Web {
+        listen,
+        password_file,
+    } = &cli.cmd
+    {
+        #[cfg(feature = "web")]
+        {
+            return web::serve(*listen, password_file.clone()).await;
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            let _ = (listen, password_file);
+            return Err("web support is not included in this binary; rebuild with `cargo build -p reborn-cli --features web`".into());
+        }
+    }
     let paths = Paths::resolve().map_err(|e| e.to_string())?;
     let mut config = WorkerConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
     let secrets = Arc::new(LayeredStore::system());
@@ -422,6 +449,12 @@ async fn run(cli: Cli) -> Result<(), String> {
             reborn_worker::coordinated::run_loop(ctx, client, stop, Default::default(), None)
                 .await
                 .map_err(e2s)?;
+        }
+        Cmd::Web {
+            listen,
+            password_file,
+        } => {
+            let _ = (listen, password_file);
         }
         Cmd::Limits {
             download,

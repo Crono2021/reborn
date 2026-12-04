@@ -19,6 +19,7 @@ const DEFAULT_COORDINATOR: Option<&str> = option_env!("REBORN_DEFAULT_COORDINATO
 pub struct LocalService {
     paths: Paths,
     secrets: Arc<LayeredStore>,
+    web: bool,
     ctx: RwLock<Arc<WorkerContext>>,
     operations: Mutex<Lifecycle>,
     worker_observer: Arc<Mutex<Option<Arc<RunObserver>>>>,
@@ -60,23 +61,36 @@ fn err(e: impl std::fmt::Display) -> String {
 
 impl LocalService {
     pub fn new() -> Res<Self> {
+        Self::open(false)
+    }
+
+    pub fn web() -> Res<Self> {
+        Self::open(true)
+    }
+
+    fn open(web: bool) -> Res<Self> {
         let paths = Paths::resolve().map_err(err)?;
         let config = WorkerConfig::load(&paths.config_file).map_err(err)?;
         let secrets = Arc::new(LayeredStore::system());
         let ctx = WorkerContext::open(paths, config, secrets.clone()).map_err(err)?;
-        Ok(Self::from_context(ctx, secrets))
+        Self::from_context(ctx, secrets, web)
     }
 
-    pub fn from_context(ctx: WorkerContext, secrets: Arc<LayeredStore>) -> Self {
+    /// Constructs the service with an existing context, including its provider overrides.
+    pub fn from_context(ctx: WorkerContext, secrets: Arc<LayeredStore>, web: bool) -> Res<Self> {
+        if web && let Some(url) = &ctx.config.coordinator.url {
+            coordinator_url(url)?;
+        }
         ctx.status.want_nick(ctx.config.nick.clone());
-        Self {
+        Ok(Self {
             paths: ctx.paths.clone(),
             secrets,
+            web,
             ctx: RwLock::new(Arc::new(ctx)),
             operations: Mutex::default(),
             worker_observer: Arc::default(),
             worker_error: Arc::default(),
-        }
+        })
     }
 
     pub fn secrets(&self) -> Arc<LayeredStore> {
@@ -141,6 +155,7 @@ impl LocalService {
         }
         Ok(())
     }
+
     /// Rebuilds the context after a configuration change; live limits are
     /// applied to the shared limiters so running transfers pick them up.
     async fn reload(&self, config: WorkerConfig) -> Res<()> {
@@ -181,7 +196,8 @@ impl LocalService {
             None => alldebrid || source_usenet,
         };
         let joined = ctx.config.coordinator.enabled
-            && ctx.config.coordinator.worker_id.is_some()
+            && (ctx.config.coordinator.worker_id.is_some()
+                || self.web && ctx.config.coordinator.consent_at.is_some())
             && has(names::COORDINATOR_TOKEN)?;
         Ok(Readiness {
             alldebrid,
@@ -239,7 +255,11 @@ impl LocalService {
             bytes_down_total: ctx.limits.download.total(),
             bytes_up_total: ctx.limits.upload.total(),
             connections_max: ctx.config.active_profile().map_or(0, |p| p.connections()),
-            update_available: crate::status::update_available(status.network.as_ref()),
+            update_available: if self.web {
+                None
+            } else {
+                crate::status::update_available(status.network.as_ref())
+            },
             status,
             app_version: crate::status::APP_VERSION,
         })
@@ -254,7 +274,7 @@ impl LocalService {
             return Ok(None);
         }
         let client = coordinated::client_for(&ctx).map_err(err)?;
-        if let Some(id) = &ctx.config.coordinator.worker_id
+        if let Some(id) = coordinated::nick_identity(&ctx.config.coordinator)
             && let Err(e) = coordinated::sync_nick(&client, &ctx.status, id).await
         {
             tracing::debug!(error = %e, "nick not shared yet");
@@ -271,6 +291,11 @@ impl LocalService {
     pub async fn save_config(&self, config: WorkerConfig, restart: Option<bool>) -> Res<()> {
         let mut lifecycle = self.operations.lock().await;
         config.validate().map_err(err)?;
+        if self.web
+            && let Some(url) = &config.coordinator.url
+        {
+            coordinator_url(url)?;
+        }
         self.reload(config).await?;
         if restart.unwrap_or(false) {
             self.restart_worker(&mut lifecycle).await?;
@@ -298,7 +323,9 @@ impl LocalService {
             Ok(()) => Ok(()),
             Err(_) => {
                 // No keyring: keep it for this session only, never on disk.
-                self.secrets.session.set(&name, &v).map_err(err)?;
+                if !self.web {
+                    self.secrets.session.set(&name, &v).map_err(err)?;
+                }
                 Err("no_keyring".into())
             }
         }
@@ -344,15 +371,44 @@ impl LocalService {
         consent: bool,
     ) -> Res<String> {
         let mut lifecycle = self.operations.lock().await;
+        if self.web {
+            coordinator_url(&url)?;
+        }
         let mut ctx = WorkerContext::open(
             self.paths.clone(),
             self.ctx.read().await.config.clone(),
             self.secrets.clone(),
         )
         .map_err(err)?;
-        let id = coordinated::join(&mut ctx, &url, &Secret::new(token), &name, consent)
-            .await
-            .map_err(err)?;
+        let id = if self.web && token.is_empty() {
+            // Headless installs provision an existing worker credential. The
+            // coordinator identifies the worker by this credential on each request.
+            if !consent {
+                return Err(err(coordinated::CoordError::NoConsent));
+            }
+            let token = self
+                .secrets
+                .env
+                .get(names::COORDINATOR_TOKEN)
+                .map_err(err)?
+                .ok_or("configure REBORN_COORDINATOR_TOKEN_FILE")?;
+            let client = coordinated::CoordinatorClient::new(&url, token).map_err(err)?;
+            client.overview().await.map_err(err)?;
+            ctx.config.coordinator = crate::config::CoordinatorSettings {
+                enabled: true,
+                url: Some(url.trim().to_owned()),
+                worker_id: None,
+                consent_at: Some(reborn_core::now_unix()),
+            };
+            String::new()
+        } else {
+            if self.web && !self.secrets.keyring_available() {
+                return Err("configure REBORN_COORDINATOR_TOKEN_FILE".into());
+            }
+            coordinated::join(&mut ctx, &url, &Secret::new(token), &name, consent)
+                .await
+                .map_err(err)?
+        };
         self.reload(ctx.config.clone()).await?;
         self.restart_worker(&mut lifecycle).await?;
         Ok(id)
@@ -381,6 +437,18 @@ impl LocalService {
         self.operations.lock().await.stop().await;
         Ok(())
     }
+}
+
+fn coordinator_url(raw: &str) -> Res<()> {
+    let url = url::Url::parse(raw.trim()).map_err(|_| "invalid coordinator URL")?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("coordinator URL must not contain credentials, a query or a fragment".into());
+    }
+    Ok(())
 }
 
 struct Readiness {

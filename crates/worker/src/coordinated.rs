@@ -281,6 +281,12 @@ pub async fn sync_nick(
     Ok(())
 }
 
+/// Provisioned workers without a locally stored ID use the coordinator URL
+/// to scope the nick cache. Authentication still identifies them by token.
+pub(crate) fn nick_identity(config: &crate::config::CoordinatorSettings) -> Option<&str> {
+    config.worker_id.as_deref().or(config.url.as_deref())
+}
+
 /// Leaves coordinated mode: forgets the token and disables the mode.
 pub fn leave(ctx: &mut WorkerContext) -> Result<(), WorkerError> {
     ctx.secrets.delete(names::COORDINATOR_TOKEN)?;
@@ -374,7 +380,7 @@ pub async fn run_loop(
     let poller = spawn_overview_poller(
         Arc::clone(&client),
         Arc::clone(&ctx.status),
-        ctx.config.coordinator.worker_id.clone(),
+        nick_identity(&ctx.config.coordinator).map(str::to_owned),
         timing.overview_poll,
     );
     let _poller = AbortOnDrop(poller);

@@ -1774,9 +1774,11 @@ dependencies = [
 name = "reborn-cli"
 version = "0.1.11"
 dependencies = [
+ "axum",
  "clap",
  "futures",
  "memory-stats",
+ "mime_guess",
  "reborn-core",
  "reborn-nzb",
  "reborn-obfuscate",
@@ -1784,6 +1786,8 @@ dependencies = [
  "reborn-transfer",
  "reborn-worker",
  "rpassword",
+ "rust-embed",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",
