@@ -2,6 +2,7 @@ import { Clapperboard, Home as HomeIcon, Languages, ListTodo, LogOut, Search, Se
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card, Input, Label, Notice, cn } from "./components/ui";
+import UpdateButton from "./components/UpdateButton";
 import { api } from "./lib/api";
 import { toggleLanguage } from "./lib/i18n";
 import Catalog from "./pages/Catalog";
@@ -130,6 +131,7 @@ export default function App() {
           })}
         </nav>
         <div className="mt-auto flex flex-col gap-0.5">
+          <UpdateButton />
           <button onClick={toggleLanguage} className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm text-muted hover:bg-surface-2 hover:text-fg">
             <Languages size={18} /> {t("common.lang")}
           </button>
@@ -143,6 +145,7 @@ export default function App() {
         <div className="flex items-center gap-2 px-4 py-2.5">
           <Brand />
           <span className="mr-auto" />
+          <UpdateButton compact />
           <Button variant="ghost" size="icon" onClick={toggleLanguage} aria-label={t("common.lang")}>
             <Languages size={18} />
           </Button>

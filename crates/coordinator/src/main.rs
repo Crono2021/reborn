@@ -205,8 +205,12 @@ async fn run() -> Result<(), String> {
     } else {
         None
     };
+    reborn_updater::cleanup_old_binary();
     let _tmdb = api::spawn_tmdb_filler(&state);
     let _replica = api::spawn_replica_checker(&state);
+    let _updater = state
+        .updater
+        .spawn_auto_loop(|| true, tokio_util::sync::CancellationToken::new());
     spawn_reaper(st, Duration::from_secs(15));
     let bind = std::env::var("REBORN_COORD_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&bind)

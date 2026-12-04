@@ -30,6 +30,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 reborn-core = { path = "../../../crates/core" }
 reborn-transfer = { path = "../../../crates/transfer" }
+reborn-updater = { path = "../../../crates/updater" }
 reborn-worker = { path = "../../../crates/worker" }
 reborn-nntp = { path = "../../../crates/nntp" }
 reborn-protocol = { path = "../../../crates/protocol" }

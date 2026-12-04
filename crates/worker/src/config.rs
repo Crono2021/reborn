@@ -156,6 +156,13 @@ pub struct WorkerConfig {
     /// 128 MiB max RAM by default, 0 disk.
     #[serde(default)]
     pub par2: Par2Config,
+    /// Automatically download and apply signed updates when idle (default: true).
+    #[serde(default = "default_auto_update")]
+    pub auto_update: bool,
+}
+
+fn default_auto_update() -> bool {
+    true
 }
 
 impl Default for WorkerConfig {
@@ -174,6 +181,7 @@ impl Default for WorkerConfig {
             source_usenet_profile: None,
             obfuscation: ObfuscationConfig::default(),
             par2: Par2Config::default(),
+            auto_update: true,
         }
     }
 }

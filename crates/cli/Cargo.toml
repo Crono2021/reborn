@@ -21,6 +21,7 @@ reborn-nzb = { workspace = true }
 reborn-obfuscate = { workspace = true }
 reborn-protocol = { workspace = true }
 reborn-transfer = { workspace = true }
+reborn-updater = { workspace = true }
 reborn-worker = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }

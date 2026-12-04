@@ -108,7 +108,25 @@ export const api = {
     req<ReplicaTestResult>("POST", "/replica-accounts/test", input),
   checkNzbNow: (nzbId: string) =>
     req<{ queued: number }>("POST", `/nzbs/${encodeURIComponent(nzbId)}/check-now`),
+  updateStatus: () => req<UpdateStatus>("GET", "/update"),
+  updateCheck: () => req<UpdateStatus>("POST", "/update/check"),
+  updateApply: () => req<UpdateStatus>("POST", "/update/apply"),
 };
+
+export interface UpdateStatus {
+  current_version: string;
+  latest_version: string | null;
+  state: "idle" | "checking" | "up_to_date" | "available" | "downloading" | "ready_to_restart" | "restarting" | "error";
+  can_self_update: boolean;
+  cannot_update_reason: string | null;
+  auto_update_enabled: boolean;
+  release_url: string | null;
+  notes: string | null;
+  error: string | null;
+  checked_at: number | null;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+}
 
 export interface Settings {
   telegram_chat_id: string | null;

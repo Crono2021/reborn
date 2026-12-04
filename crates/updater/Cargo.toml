@@ -1,0 +1,28 @@
+[package]
+name = "reborn-updater"
+description = "Signed, atomic self-updater shared by CLI, Web, Desktop App and Coordinator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+reborn-core = { workspace = true }
+reborn-protocol = { workspace = true }
+reborn-providers = { workspace = true }
+reqwest = { workspace = true }
+ring = { workspace = true }
+sha2 = { workspace = true }
+data-encoding = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = { workspace = true }

@@ -197,6 +197,9 @@ async fn command(
         "coordinator_leave" => call::<Empty, _, _, _>(args, |_| service.coordinator_leave()).await,
         "worker_start" => call::<Empty, _, _, _>(args, |_| service.worker_start()).await,
         "worker_stop" => call::<Empty, _, _, _>(args, |_| service.worker_stop()).await,
+        "update_status" => call::<Empty, _, _, _>(args, |_| service.update_status()).await,
+        "update_check" => call::<Empty, _, _, _>(args, |_| service.update_check()).await,
+        "update_apply" => call::<Empty, _, _, _>(args, |_| service.update_apply()).await,
         _ => return Err(ApiError::bad_request("unknown command")),
     };
     result.map(Json)
