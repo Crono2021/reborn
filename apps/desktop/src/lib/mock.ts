@@ -69,7 +69,7 @@ export function installMocks() {
           language: cfg.language, setup_complete: joined && sourceOk && destOk,
           bytes_down_total: down, bytes_up_total: up,
           connections_open: active ? 30 : 0, connections_max: 30,
-          app_version: "0.1.14", update_available: null,
+          app_version: "0.1.15", update_available: null,
           usenet_accounts: (cfg.usenet_profiles as { name: string; host: string; role?: string; max_connections: number; usage_percent: number }[]).map((p) => ({
             name: p.name, host: p.host, role: p.role ?? null, connections: Math.max(1, Math.floor((p.max_connections * p.usage_percent) / 100)), ready: true,
           })),
