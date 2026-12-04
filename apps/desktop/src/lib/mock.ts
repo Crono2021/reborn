@@ -53,7 +53,7 @@ export function installMocks() {
           language: cfg.language, setup_complete: joined && sourceOk && destOk,
           bytes_down_total: down, bytes_up_total: up,
           connections_open: active ? 30 : 0, connections_max: 30,
-          app_version: "0.1.12", update_available: null,
+          app_version: "0.1.13", update_available: null,
           status: {
             last_error: null, coordinator_last_contact: now - 20, coordinator_unreachable_since: null, lease_expires_at: now + 240,
             network: null, network_at: null, premium: true, premium_until: now + 40 * 86400, premium_checked_at: now,

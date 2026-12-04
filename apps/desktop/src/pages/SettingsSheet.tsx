@@ -2,12 +2,13 @@
 import { CloudDownload, Server, SlidersHorizontal, UploadCloud, Users } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import EnvSecretHelp from "../components/EnvSecretHelp";
 import { UsenetForm, draftFrom, profileFrom, type UsenetDraft } from "../components/UsenetForm";
 import { Button, Choice, Field, Input, More, Notice, PasswordInput, Section, Sheet, Switch } from "../components/ui";
 import { explain, type FixTarget } from "../lib/errors";
-import { ipc, normalizeNick, PROFILE, type Overview, type SourceKind, type WorkerConfig } from "../lib/ipc";
+import { ipc, isWeb, normalizeNick, PROFILE, type Overview, type SourceKind, type WorkerConfig } from "../lib/ipc";
 
-export default function SettingsSheet({ ov, open, focus, onClose }: { ov: Overview; open: boolean; focus: FixTarget; onClose: () => void }) {
+export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: { ov: Overview; open: boolean; focus: FixTarget; onClose: () => void; onRecheck: () => Promise<unknown> }) {
   const { t, i18n } = useTranslation();
   const [cfg, setCfg] = useState<WorkerConfig | null>(null);
   const [source, setSource] = useState<SourceKind>("alldebrid");
@@ -21,6 +22,7 @@ export default function SettingsSheet({ ov, open, focus, onClose }: { ov: Overvi
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ tone: "good" | "bad" | "warn"; text: string } | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const headless = isWeb() && !ov.keyring_available;
   const refs = { source: useRef<HTMLDivElement>(null), destination: useRef<HTMLDivElement>(null), token: useRef<HTMLDivElement>(null) };
 
   useEffect(() => {
@@ -71,6 +73,7 @@ export default function SettingsSheet({ ov, open, focus, onClose }: { ov: Overvi
   }
 
   async function storeSecrets() {
+    if (headless) return;
     const put = async (kind: "alldebrid" | "usenet", v: string, p?: string) => {
       try {
         await ipc.setSecret(kind, v, p);
@@ -154,13 +157,13 @@ export default function SettingsSheet({ ov, open, focus, onClose }: { ov: Overvi
             <Choice selected={source === "usenet"} onClick={() => setSource("usenet")} icon={<Server size={16} />} title="Usenet" text="" />
           </div>
           {source === "alldebrid" ? (
-            <Field label={t("settings.apikey")}>
-              <PasswordInput value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={ov.alldebrid_configured ? t("settings.apikeyKept") : ""} />
-            </Field>
+            headless ? <EnvSecretHelp name="REBORN_ALLDEBRID_API_KEY_FILE" onRecheck={onRecheck} /> :
+              <Field label={t("settings.apikey")}><PasswordInput value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={ov.alldebrid_configured ? t("settings.apikeyKept") : ""} /></Field>
           ) : (
             <>
               <Switch checked={same} onChange={setSame} label={t("settings.same")} hint={t("setup.destination.sameHint")} />
-              {!same && <UsenetForm value={src} onChange={setSrc} passKept={cfg.usenet_profiles.some((p) => p.name === srcName)} />}
+              {!same && <><UsenetForm value={src} onChange={setSrc} passKept={cfg.usenet_profiles.some((p) => p.name === srcName)} hidePassword={headless} />
+                {headless && <EnvSecretHelp name={`REBORN_USENET_${srcName.replaceAll("-", "_").toUpperCase()}_PASSWORD_FILE`} onRecheck={onRecheck} />}</>}
             </>
           )}
         </Section>
@@ -168,12 +171,14 @@ export default function SettingsSheet({ ov, open, focus, onClose }: { ov: Overvi
 
       <div ref={refs.destination}>
         <Section title={t("settings.destination")} icon={<UploadCloud size={16} />} aside={<TestButton onClick={() => test("destination")} disabled={busy} />}>
-          <UsenetForm value={dst} onChange={setDst} passKept={ov.destination_configured} showGroup />
+          <UsenetForm value={dst} onChange={setDst} passKept={ov.destination_configured} showGroup hidePassword={headless} />
+          {headless && <EnvSecretHelp name={`REBORN_USENET_${destName.replaceAll("-", "_").toUpperCase()}_PASSWORD_FILE`} onRecheck={onRecheck} />}
         </Section>
       </div>
 
       <div ref={refs.token}>
         <Section title={t("settings.uploader")} icon={<Users size={16} />}>
+          {headless && <EnvSecretHelp name="REBORN_COORDINATOR_TOKEN_FILE" onRecheck={onRecheck} coordinator />}
           <Field label={t("settings.nick")} hint={t("setup.token.nickHint")}>
             <Input value={nick} onChange={(e) => setNick(e.target.value)} placeholder="@" maxLength={33} />
           </Field>

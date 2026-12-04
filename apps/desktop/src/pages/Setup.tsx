@@ -2,14 +2,15 @@
 import { Check, CloudDownload, Server } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import EnvSecretHelp from "../components/EnvSecretHelp";
 import { UsenetForm, draftFrom, draftMissing, profileFrom, type UsenetDraft } from "../components/UsenetForm";
 import { Button, Choice, Field, Input, Logo, More, Notice, PasswordInput } from "../components/ui";
 import { explain } from "../lib/errors";
-import { ipc, normalizeNick, PROFILE, type Overview, type SourceKind, type WorkerConfig } from "../lib/ipc";
+import { ipc, isWeb, normalizeNick, PROFILE, type Overview, type SourceKind, type WorkerConfig } from "../lib/ipc";
 
 type Step = 0 | 1 | 2;
 
-export default function Setup({ ov, onDone }: { ov: Overview; onDone: () => void }) {
+export default function Setup({ ov, onDone, onRecheck }: { ov: Overview; onDone: () => void; onRecheck: () => Promise<unknown> }) {
   const { t } = useTranslation();
   const [cfg, setCfg] = useState<WorkerConfig | null>(null);
   const [step, setStep] = useState<Step>(0);
@@ -26,6 +27,7 @@ export default function Setup({ ov, onDone }: { ov: Overview; onDone: () => void
   const [nick, setNick] = useState("");
   const [consent, setConsent] = useState(false);
   const [url, setUrl] = useState(ov.coordinator_url ?? ov.default_coordinator_url ?? "https://");
+  const headless = isWeb() && !ov.keyring_available;
 
   useEffect(() => {
     ipc.getConfig().then((c) => {
@@ -51,6 +53,7 @@ export default function Setup({ ov, onDone }: { ov: Overview; onDone: () => void
   const fail = (e: unknown, side?: "source" | "destination" | "coordinator") => setError({ key: explain(e, side).key, raw: String(e) });
 
   const saveSecret = async (kind: "alldebrid" | "usenet", value: string, profile?: string) => {
+    if (headless) return;
     try {
       await ipc.setSecret(kind, value, profile);
     } catch (e) {
@@ -139,7 +142,7 @@ export default function Setup({ ov, onDone }: { ov: Overview; onDone: () => void
     try {
       const next = { ...cfg!, nick: n };
       await ipc.saveConfig(next);
-      await ipc.join(url.trim(), token.trim(), n ?? "reborn", consent);
+      await ipc.join(url.trim(), headless ? "" : token.trim(), n ?? "reborn", consent);
       onDone();
     } catch (e) {
       fail(e, "coordinator");
@@ -155,13 +158,13 @@ export default function Setup({ ov, onDone }: { ov: Overview; onDone: () => void
   const canContinue =
     step === 0
       ? source === "alldebrid"
-        ? !!apiKey.trim() || ov.alldebrid_configured
-        : !draftMissing(src, passKept(PROFILE.source))
+        ? headless || !!apiKey.trim() || ov.alldebrid_configured
+        : !!src.host.trim() && !!src.user.trim() && (headless || !draftMissing(src, passKept(PROFILE.source)))
       : step === 1
         ? source === "usenet" && same
           ? true
-          : !draftMissing(dst, passKept(PROFILE.destination))
-        : !!token.trim() && consent && url.trim().startsWith("http");
+          : !!dst.host.trim() && !!dst.user.trim() && (headless || !draftMissing(dst, passKept(PROFILE.destination)))
+        : (headless || !!token.trim()) && consent && url.trim().startsWith("http");
 
   const steps = [t("setup.steps.source"), t("setup.steps.destination"), t("setup.steps.token")];
 
@@ -199,11 +202,13 @@ export default function Setup({ ov, onDone }: { ov: Overview; onDone: () => void
                 <Choice selected={source === "usenet"} onClick={() => setSource("usenet")} icon={<Server size={18} />} title={t("setup.source.usenet")} text={t("setup.source.usenetText")} />
               </div>
               {source === "alldebrid" ? (
-                <Field label={t("setup.source.apikey")} hint={t("setup.source.apikeyHint")}>
-                  <PasswordInput value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={ov.alldebrid_configured ? t("settings.apikeyKept") : ""} autoFocus />
-                </Field>
+                headless ? <EnvSecretHelp name="REBORN_ALLDEBRID_API_KEY_FILE" onRecheck={onRecheck} /> :
+                  <Field label={t("setup.source.apikey")} hint={t("setup.source.apikeyHint")}>
+                    <PasswordInput value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={ov.alldebrid_configured ? t("settings.apikeyKept") : ""} autoFocus />
+                  </Field>
               ) : (
-                <UsenetForm value={src} onChange={setSrc} passKept={passKept(PROFILE.source)} />
+                <><UsenetForm value={src} onChange={setSrc} passKept={passKept(PROFILE.source)} hidePassword={headless} />
+                  {headless && <EnvSecretHelp name="REBORN_USENET_ORIGEN_PASSWORD_FILE" onRecheck={onRecheck} />}</>
               )}
             </div>
           )}
@@ -227,7 +232,8 @@ export default function Setup({ ov, onDone }: { ov: Overview; onDone: () => void
                   </Field>
                 </More>
               ) : (
-                <UsenetForm value={dst} onChange={setDst} passKept={passKept(PROFILE.destination)} showGroup />
+                <><UsenetForm value={dst} onChange={setDst} passKept={passKept(PROFILE.destination)} showGroup hidePassword={headless} />
+                  {headless && <EnvSecretHelp name={`REBORN_USENET_DESTINO_PASSWORD_FILE`} onRecheck={onRecheck} />}</>
               )}
             </div>
           )}
@@ -235,9 +241,8 @@ export default function Setup({ ov, onDone }: { ov: Overview; onDone: () => void
           {step === 2 && (
             <div className="space-y-5">
               <Header title={t("setup.token.title")} text={t("setup.token.text")} />
-              <Field label={t("setup.token.token")}>
-                <PasswordInput value={token} onChange={(e) => setToken(e.target.value)} autoFocus />
-              </Field>
+              {headless ? <EnvSecretHelp name="REBORN_COORDINATOR_TOKEN_FILE" onRecheck={onRecheck} coordinator /> :
+                <Field label={t("setup.token.token")}><PasswordInput value={token} onChange={(e) => setToken(e.target.value)} autoFocus /></Field>}
               <Field label={t("setup.token.nick")} hint={t("setup.token.nickHint")}>
                 <Input value={nick} onChange={(e) => setNick(e.target.value)} placeholder="@" maxLength={33} autoCapitalize="off" spellCheck={false} />
               </Field>

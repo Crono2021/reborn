@@ -55,12 +55,14 @@ export function UsenetForm({
   passKept = false,
   showGroup = false,
   showConnections = true,
+  hidePassword = false,
 }: {
   value: UsenetDraft;
   onChange: (d: UsenetDraft) => void;
   passKept?: boolean;
   showGroup?: boolean;
   showConnections?: boolean;
+  hidePassword?: boolean;
 }) {
   const { t } = useTranslation();
   const set = (p: Partial<UsenetDraft>) => onChange({ ...value, ...p });
@@ -70,13 +72,13 @@ export function UsenetForm({
       <Field label={t("usenet.host")}>
         <Input value={value.host} onChange={(e) => set({ host: e.target.value })} placeholder={t("usenet.hostPh")} autoCapitalize="off" spellCheck={false} />
       </Field>
-      <div className="grid gap-4 @md:grid-cols-2">
+      <div className={`grid gap-4 ${hidePassword ? "" : "@md:grid-cols-2"}`}>
         <Field label={t("usenet.user")}>
           <Input value={value.user} onChange={(e) => set({ user: e.target.value })} autoCapitalize="off" autoComplete="off" spellCheck={false} />
         </Field>
-        <Field label={t("usenet.pass")}>
+        {!hidePassword && <Field label={t("usenet.pass")}>
           <PasswordInput value={value.pass} onChange={(e) => set({ pass: e.target.value })} placeholder={passKept ? t("usenet.passKept") : ""} />
-        </Field>
+        </Field>}
       </div>
       {showConnections && (
         <div className="@container rounded-xl border border-line bg-field/60 p-4">

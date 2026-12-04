@@ -398,10 +398,21 @@ async fn extensionless_random_mkv_spanish_season_and_persistent_history() {
         .expect("random extensionless mkv");
     assert_eq!(alien.status, Status::Ready);
     assert_eq!(alien.match_source, "container_title");
-    assert_eq!(
-        alien.proposed.as_deref(),
-        Some("Alien, el octavo pasajero (1979) [tmdbid=348] 1080p (h264) (0,00 G).mkv")
-    );
+    assert_eq!(alien.details.resolution, "1920x1080");
+    let alien_name = match (alien.details.source, alien.details.video_codec.as_str()) {
+        (super::mediainfo::MiSource::Native | super::mediainfo::MiSource::Library, "h264") => {
+            "Alien, el octavo pasajero (1979) [tmdbid=348] 1080p (h264) (0,00 G).mkv"
+        }
+        // Some libmediainfo versions omit the codec when the synthetic AVC
+        // track lacks an initialization record, but still read the dimensions.
+        (super::mediainfo::MiSource::Library, "") => {
+            "Alien, el octavo pasajero (1979) [tmdbid=348] 1080p (0,00 G).mkv"
+        }
+        (source, codec) => panic!(
+            "unexpected metadata result for synthetic AVC fixture: {source:?}, codec {codec:?}"
+        ),
+    };
+    assert_eq!(alien.proposed.as_deref(), Some(alien_name));
 
     let bb = views
         .iter()
@@ -413,10 +424,7 @@ async fn extensionless_random_mkv_spanish_season_and_persistent_history() {
 
     let report = session.lock().await.rename(&ids);
     assert_eq!(report.renamed, 2);
-    assert!(
-        root.join("Alien, el octavo pasajero (1979) [tmdbid=348] 1080p (h264) (0,00 G).mkv")
-            .exists()
-    );
+    assert!(root.join(alien_name).exists());
 
     // Persistent history survives even after clearing the in-memory session
     session.lock().await.clear();

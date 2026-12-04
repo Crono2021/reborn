@@ -1,11 +1,10 @@
 // The one screen: what the app is doing, one main button, and the network.
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { AlertTriangle, ArrowDown, ArrowUp, Moon, Pause, Play, Plug, Radio, RotateCw, Search, Settings2, Trophy, Users } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card, Logo, Notice, ProgressBar } from "../components/ui";
 import { explainStatus, type FixTarget } from "../lib/errors";
-import { formatBytes, formatSpeed, ipc, type CommunityOverview, type Overview } from "../lib/ipc";
+import { formatBytes, formatSpeed, ipc, isWeb, openExternal, type CommunityOverview, type Overview } from "../lib/ipc";
 
 type State = "uploading" | "waiting" | "paused" | "resting" | "stopped" | "problem";
 
@@ -88,8 +87,8 @@ export default function Dashboard({ ov, onSettings }: { ov: Overview; onSettings
         </Button>
       </header>
 
-      {ov.update_available && (
-        <Notice tone="info" action={<Button variant="secondary" className="h-8 px-3 text-xs" onClick={() => openUrl("https://github.com/sl13-dev/reborn/releases/latest")}>{t("dash.download")}</Button>}>
+      {ov.update_available && !isWeb() && (
+        <Notice tone="info" action={<Button variant="secondary" className="h-8 px-3 text-xs" onClick={() => void openExternal("https://github.com/sl13-dev/reborn/releases/latest")}>{t("dash.download")}</Button>}>
           {t("dash.update", { v: ov.update_available })}
         </Notice>
       )}

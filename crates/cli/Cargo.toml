@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+build = "build.rs"
+
+[features]
+default = ["web"]
+web = ["dep:axum", "dep:rust-embed", "dep:mime_guess", "dep:sha2", "dep:subtle"]
 
 [[bin]]
 name = "reborn"
@@ -20,9 +25,23 @@ reborn-worker = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }
 serde_json = { workspace = true }
+serde = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 rpassword = { workspace = true }
 tokio-util = { workspace = true }
 futures = { workspace = true }
 memory-stats = { workspace = true }
+axum = { workspace = true, optional = true }
+rust-embed = { workspace = true, features = ["debug-embed"], optional = true }
+mime_guess = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+subtle = { version = "2.6", optional = true }
+
+[dev-dependencies]
+reborn-coordinator = { workspace = true }
+reborn-testkit = { workspace = true }
+reborn-providers = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["process"] }
+tower = { version = "0.5", features = ["util"] }

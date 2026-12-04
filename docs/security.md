@@ -9,6 +9,7 @@
 | Token del worker | suplantación ante el coordinador | 256 bits aleatorios, sólo su SHA-256 en BD, revocable |
 | Lease token | worker caducado publicando/completando | fencing: assignment + hash del token + estado activo + no caducado, en la misma transacción |
 | Panel admin | fuerza bruta, CSRF, XSS | 5 intentos/15 min por IP, cookie HttpOnly SameSite=Strict, cabecera CSRF obligatoria en escrituras, React escapa la salida, CSP estricta |
+| Interfaz web del worker | acceso por red, fuerza bruta, CSRF y DNS rebinding | loopback por defecto, contraseña obligatoria fuera de loopback, sesiones con caducidad, validación de `Host` y `Origin`, y cabecera CSRF para todos los POST |
 | Worker | coordinador malicioso | el protocolo sólo transporta enlaces y límites recomendados (sólo pueden bajar los locales); no hay comandos, rutas ni credenciales; consentimiento explícito y abandono en cualquier momento |
 | Red interna del usuario | SSRF mediante URLs de terceros | validación de esquema, credenciales en URL, IPs privadas/loopback/link-local/CGNAT/mapeadas, resolución DNS filtrada, cada redirección revalidada, sin HTTPS→HTTP |
 | NNTP | inyección de cabeceras | validación de From/Subject/Newsgroups/Message-ID (sin CR/LF/NUL ni controles), nombres yEnc validados |
@@ -20,10 +21,42 @@
 
 Orden de búsqueda: variables de entorno `REBORN_*` / `REBORN_*_FILE`
 (despliegues sin escritorio) → sesión en memoria → llavero del SO.
-Si no hay llavero, **no** se guarda nada en disco: la CLI y la app avisan y
-ofrecen variables de entorno o pedir la clave en cada inicio.
+Sin llavero, las cuentas se configuran mediante variables o archivos de
+secretos. Al registrar un worker desde la CLI, `reborn coordinator join`
+guarda la credencial emitida en `coordinator.token` junto a `worker.json`,
+con permisos `0600` en Unix. Su lectura requiere configurar
+`REBORN_COORDINATOR_TOKEN_FILE` con la ruta del archivo.
 
 Nombres: `alldebrid.api_key`, `usenet.<perfil>.password`, `coordinator.token`.
+
+## Interfaz web del worker
+
+`reborn web` escucha en `127.0.0.1:8484` por defecto. Sin contraseña,
+los usuarios y procesos con acceso al puerto local pueden manejar ese worker.
+Usa `ssh -L 8484:localhost:8484 mi-nas` para acceder desde otro equipo sin
+abrir el puerto del worker. Para exponer la interfaz, configura
+`--password-file` o `REBORN_WEB_PASSWORD_FILE`, limita el acceso directo al
+puerto HTTP y usa un proxy inverso con TLS.
+
+La sesión y el token CSRF se generan al azar y caducan en memoria. El
+navegador recibe una cookie `HttpOnly; SameSite=Strict; Path=/`. El servidor
+añade `Secure` con `--secure-cookie` o cuando el proxy informa
+`X-Forwarded-Proto: https`. Usa un proxy de confianza que reemplace esa
+cabecera, preserve `Host` y reenvíe `Origin`. Autoriza los nombres externos
+con `--allowed-host`. Los intentos fallidos de login se limitan por la IP
+de la conexión TCP, por lo que varios clientes del mismo proxy comparten
+el límite. Los valores de contraseña y CSRF se comprueban en tiempo
+constante. Son obligatorios `Host` válido para llegar al servidor, origen
+coincidente cuando está presente y CSRF para cualquier POST, incluido el
+login. La CSP restringe scripts y conexiones al mismo origen.
+
+Con un llavero disponible, las claves de cuenta introducidas por la web
+se guardan en él. En equipos sin llavero, el asistente indica las variables
+`REBORN_*_FILE`, incluido el token de un worker ya registrado. La API sólo
+devuelve el estado de configuración y los resultados de comprobación.
+`worker.json` contiene los ajustes y perfiles sin sus contraseñas, tokens ni
+API keys. Un usuario con sesión puede cambiar cuentas, límites y
+colaboración. Todas las sesiones tienen esos permisos.
 
 ## Credenciales del coordinador
 

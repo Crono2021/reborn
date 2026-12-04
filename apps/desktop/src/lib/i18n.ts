@@ -138,6 +138,12 @@ const es = {
     report: "Renombrados: {{ok}}. Omitidos: {{skip}}. Fallidos: {{fail}}.", undone: "Deshecho: {{n}} archivos vuelven a su nombre.",
   },
   common: { show: "Mostrar", hide: "Ocultar", close: "Cerrar", cancel: "Cancelar" },
+  web: { login: "Iniciar sesión", loginText: "Introduce la contraseña de Reborn Web.", password: "Contraseña", enter: "Entrar", logout: "Cerrar sesión",
+    recheck: "Volver a comprobar", checked: "Comprobación actualizada.", failed: "No se pudo volver a comprobar.",
+    secretFile: "Configura esta variable con la ruta del archivo que contiene la credencial.",
+    coordinatorFile: "Configura esta variable con la ruta del archivo que contiene el token de un worker ya registrado.",
+    connectionFailed: "No se pudo conectar con reborn.",
+  },
 };
 
 const en: typeof es = {
@@ -277,6 +283,12 @@ const en: typeof es = {
     report: "Renamed: {{ok}}. Skipped: {{skip}}. Failed: {{fail}}.", undone: "Undone: {{n}} files are back to their names.",
   },
   common: { show: "Show", hide: "Hide", close: "Close", cancel: "Cancel" },
+  web: { login: "Sign in", loginText: "Enter the Reborn Web password.", password: "Password", enter: "Sign in", logout: "Sign out",
+    recheck: "Check again", checked: "Check refreshed.", failed: "Could not check again.",
+    secretFile: "Set this variable to the path of the file that contains the credential.",
+    coordinatorFile: "Set this variable to the path of the file that contains an existing worker token.",
+    connectionFailed: "Could not connect to reborn.",
+  },
 };
 
 i18n.use(initReactI18next).init({

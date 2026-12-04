@@ -1,7 +1,7 @@
 //! Worker runtime shared by the CLI, the desktop app and the Docker image.
 //!
 //! * [`config`]: non-secret settings (JSON, owner-only permissions).
-//! * [`secrets`]: OS keyring / environment; no plain-text fallback.
+//! * [`secrets`]: OS keyring, environment and explicitly selected secret files.
 //! * [`schedule`]: breaks, daily quotas, allowed hours (persisted counters).
 //! * [`runner`]: standalone transfers (link → NZB + private manifest).
 
@@ -11,6 +11,7 @@ pub mod nzb_source;
 pub mod runner;
 pub mod schedule;
 pub mod secrets;
+pub mod service;
 pub mod status;
 
 pub use config::{Paths, UsenetProfile, WorkerConfig};

@@ -8,12 +8,15 @@ use clap::{Parser, Subcommand};
 use reborn_core::{ByteRate, ByteSize, Secret};
 use reborn_obfuscate::{ObfuscationProfile, ObfuscationSeed};
 use reborn_transfer::TransferControl;
-use reborn_worker::secrets::{LayeredStore, SecretStore, names};
-use reborn_worker::{Paths, UsenetProfile, WorkerConfig, WorkerContext, runner};
+use reborn_worker::secrets::{EnvSecretStore, LayeredStore, SecretStore, names};
+use reborn_worker::{Paths, UsenetProfile, WorkerConfig, WorkerContext, coordinated, runner};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[cfg(feature = "web")]
+mod web;
 
 #[derive(Parser)]
 #[command(
@@ -110,6 +113,21 @@ enum Cmd {
     },
     /// Run as a coordinated worker: pull jobs until Ctrl-C.
     Worker,
+    /// Serve the desktop interface in a browser and run the worker locally.
+    Web {
+        /// Local address to listen on. Non-loopback requires a web password.
+        #[arg(long, default_value = "127.0.0.1:8484")]
+        listen: std::net::SocketAddr,
+        /// File containing the web password.
+        #[arg(long, env = "REBORN_WEB_PASSWORD_FILE")]
+        password_file: Option<PathBuf>,
+        /// Accept this additional Host authority (repeat for more hosts).
+        #[arg(long)]
+        allowed_host: Vec<String>,
+        /// Require HTTPS for the session cookie when behind a TLS proxy.
+        #[arg(long)]
+        secure_cookie: bool,
+    },
     /// Change resource limits.
     Limits {
         #[arg(long)]
@@ -123,7 +141,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum CoordCmd {
-    /// Join a coordinator with an enrollment token from its administrator.
+    /// Join with an enrollment token or an existing worker token from the environment.
     Join {
         url: String,
         #[arg(long, default_value = "worker")]
@@ -131,8 +149,11 @@ enum CoordCmd {
         /// Skip the interactive consent question (for unattended setups).
         #[arg(long)]
         i_consent: bool,
+        /// Replace an existing coordinator.token file when enrolling without a keyring.
+        #[arg(long)]
+        force: bool,
     },
-    /// Leave coordinated mode and forget the worker token.
+    /// Leave coordinated mode and clear any token stored in the keyring.
     Leave,
     /// Show or set the nick other collaborators see on Home (anything you
     /// like, e.g. your Telegram handle without @). Without a value: show it.
@@ -199,7 +220,82 @@ fn save_secret(store: &LayeredStore, name: &str, value: &Secret) -> Result<(), S
     }
 }
 
+async fn enroll_coordinator(
+    ctx: &mut WorkerContext,
+    secrets: &LayeredStore,
+    url: &str,
+    name: &str,
+    token: &Secret,
+    force: bool,
+) -> Result<(), String> {
+    let token_file = if secrets.keyring_available() {
+        None
+    } else {
+        let path = ctx
+            .paths
+            .config_file
+            .with_file_name(names::COORDINATOR_TOKEN);
+        Some(std::path::absolute(path).map_err(|e| e.to_string())?)
+    };
+    let id = match &token_file {
+        Some(path) => {
+            coordinated::join_to_token_file(ctx, url, token, name, true, path, force).await
+        }
+        None => coordinated::join(ctx, url, token, name, true).await,
+    }
+    .map_err(|e| e.to_string())?;
+    if let Err(e) = ctx.config.save(&ctx.paths.config_file) {
+        let recovery = match &token_file {
+            Some(path) => format!(
+                "The worker token was saved in {}. Fix the configuration path, set \
+                 REBORN_COORDINATOR_TOKEN_FILE to that file and run join again.",
+                path.display()
+            ),
+            None => "The worker token was saved in the keyring. To enroll again, revoke this \
+                     worker in the coordinator panel and ask for a new enrollment token."
+                .to_string(),
+        };
+        return Err(format!(
+            "Worker {id} registered and the enrollment token was used, but saving worker.json failed: {}. {recovery}",
+            reborn_core::redact(&e.to_string())
+        ));
+    }
+    println!("✓ Registered as worker {id}.");
+    if let Some(path) = token_file {
+        println!(
+            "Sin llavero: credencial guardada en {path}. Arranca el worker con REBORN_COORDINATOR_TOKEN_FILE={path}",
+            path = path.display()
+        );
+    } else {
+        println!("Start it with `reborn worker`.");
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<(), String> {
+    if let Cmd::Web {
+        listen,
+        password_file,
+        allowed_host,
+        secure_cookie,
+    } = &cli.cmd
+    {
+        #[cfg(feature = "web")]
+        {
+            return web::serve(
+                *listen,
+                password_file.as_deref(),
+                allowed_host,
+                *secure_cookie,
+            )
+            .await;
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            let _ = (listen, password_file, allowed_host, secure_cookie);
+            return Err("web support is not included in this binary; rebuild with `cargo build -p reborn-cli --features web`".into());
+        }
+    }
     let paths = Paths::resolve().map_err(|e| e.to_string())?;
     let mut config = WorkerConfig::load(&paths.config_file).map_err(|e| e.to_string())?;
     let secrets = Arc::new(LayeredStore::system());
@@ -342,6 +438,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     url,
                     name,
                     i_consent,
+                    force,
                 },
         } => {
             println!(
@@ -364,22 +461,27 @@ async fn run(cli: Cli) -> Result<(), String> {
             if !consent {
                 return Err("consent not given; nothing changed".into());
             }
-            let token = prompt_secret("Enrollment token")?;
             let mut ctx =
                 WorkerContext::open(paths.clone(), config, secrets.clone()).map_err(e2s)?;
-            let id = reborn_worker::coordinated::join(&mut ctx, &url, &token, &name, consent)
-                .await
-                .map_err(|e| {
-                    if !secrets.keyring_available() {
-                        format!("{e} (no keyring: set REBORN_COORDINATOR_TOKEN instead)")
-                    } else {
-                        e.to_string()
-                    }
-                })?;
-            ctx.config
-                .save(&paths.config_file)
-                .map_err(|e| e.to_string())?;
-            println!("✓ Registered as worker {id}. Start it with `reborn worker`.");
+            if EnvSecretStore::is_configured(names::COORDINATOR_TOKEN) {
+                let token = secrets
+                    .env
+                    .get(names::COORDINATOR_TOKEN)
+                    .map_err(|e| reborn_core::redact(&e.to_string()))?
+                    .ok_or("set REBORN_COORDINATOR_TOKEN or REBORN_COORDINATOR_TOKEN_FILE with your worker token (wkr_…)")?;
+                coordinated::join_with_worker_token(&mut ctx, &url, token, consent)
+                    .await
+                    .map_err(e2s)?;
+                ctx.config
+                    .save(&paths.config_file)
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "✓ Worker token verified. Start with `reborn worker` using the same token configuration."
+                );
+            } else {
+                let token = prompt_secret("Enrollment token")?;
+                enroll_coordinator(&mut ctx, &secrets, &url, &name, &token, force).await?;
+            }
         }
         Cmd::Coordinator {
             what: CoordCmd::Leave,
@@ -423,6 +525,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .await
                 .map_err(e2s)?;
         }
+        Cmd::Web { .. } => unreachable!("web is handled before CLI setup"),
         Cmd::Limits {
             download,
             upload,

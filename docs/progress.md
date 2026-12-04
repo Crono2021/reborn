@@ -1,9 +1,15 @@
 # Estado del proyecto
 
-Última actualización: 2026-12-03.
+Última actualización: 2026-12-04.
 
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
+
+> **Alta del worker sin llavero (2026-12-04)** — **Implementado**:
+> `coordinator join` guarda la credencial emitida en `coordinator.token` y la
+> configuración en `worker.json`. También verifica credenciales de worker
+> existentes con `REBORN_COORDINATOR_TOKEN[_FILE]`. Probado con servicios
+> locales y mocks. La guía de despliegue incluye ambos flujos para Docker.
 
 > **Validado real (AllDebrid, 2026-11-29)** — sin publicar nada en Usenet:
 > - Autenticación con la API (`reborn check`): cuenta premium reconocida; error
@@ -297,6 +303,19 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 - **NZB comprimidos en el coordinador** (D33): `nzb/{id}.nzb.zst` con zstd -3,
   ~4,2× más pequeños (estudio en `docs/nzb-compression.md`). La descarga
   devuelve XML normal y los `{id}.nzb` antiguos siguen funcionando.
+
+## Interfaz web del worker
+
+- **Implementado**. `reborn web` sirve el frontend que comparte con Tauri y
+  ejecuta el worker coordinado en el mismo proceso. Usa loopback por defecto,
+  contraseña obligatoria fuera de loopback y sesiones con CSRF. En un
+  sistema sin llavero, usa las credenciales configuradas con `REBORN_*_FILE`.
+- **Simulado**. Pruebas de API con AllDebrid, NNTP y un coordinador local con
+  datos sintéticos. En el navegador se comprobó el login, se completó el
+  asistente y se transfirió un archivo sintético de 2,5 MB. Se comprobó el
+  progreso, el total subido y el cierre de sesión.
+- **Pendiente**. Validación con cuentas y coordinador reales, detrás de un
+  proxy TLS y en la imagen Docker del worker.
 
 ## Bloqueos (requieren al usuario)
 

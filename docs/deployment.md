@@ -107,17 +107,99 @@ defecto) y el trabajo vuelve a la cola.
 
 ## Worker sin escritorio (NAS/servidor)
 
+La imagen `worker` usa `/usr/local/bin/reborn` como `ENTRYPOINT`, con el
+usuario sin privilegios UID 65532, y es distroless: los comandos que siguen a
+la imagen son argumentos de `reborn`; no añadas otro `reborn`. `REBORN_HOME`
+ya apunta a `/data`, donde el volumen conserva `worker.json` y cualquier
+`coordinator.token` generado durante el alta.
+
 ```sh
 docker build -f deploy/Dockerfile --target worker -t reborn-worker .
-docker run -d --name reborn-worker -v reborn-worker:/data \
-  -e REBORN_ALLDEBRID_API_KEY_FILE=/run/secrets/ad \
-  -e REBORN_USENET_MAIN_PASSWORD_FILE=/run/secrets/nntp \
-  -e REBORN_COORDINATOR_TOKEN_FILE=/run/secrets/coord \
-  ... reborn-worker
+docker volume create reborn-worker
 ```
 
-La configuración no secreta (`worker.json`) se crea con `reborn setup usenet`
-y `reborn coordinator join` dentro del volumen.
+Configura Usenet en el volumen si hace falta. El archivo montado debe poder
+leerse por UID 65532. Ajusta la ruta y los datos del servidor:
+
+```sh
+docker run --rm -it -v reborn-worker:/data \
+  --mount type=bind,src=/etc/reborn/usenet-password,dst=/run/secrets/usenet,readonly \
+  -e REBORN_USENET_MAIN_PASSWORD_FILE=/run/secrets/usenet \
+  reborn-worker setup usenet --host news.example.com --user USUARIO \
+  --group alt.binaries.flowed
+```
+
+Para un worker nuevo, inicia el alta interactiva en el mismo volumen. Se pide
+consentimiento y el token de alta de un solo uso que te dio el administrador.
+Al no haber llavero, la CLI guarda la credencial emitida como
+`/data/coordinator.token`, con permisos `0600` en Unix, e imprime su ruta y la
+variable que hay que configurar. El archivo permanece en el volumen; no se
+carga automáticamente, por eso el contenedor worker recibe la variable:
+
+```sh
+docker run --rm -it -v reborn-worker:/data \
+  reborn-worker coordinator join https://coordinador.example --name mi-nas
+
+docker run -d --name reborn-worker --restart unless-stopped \
+  -v reborn-worker:/data \
+  -e REBORN_COORDINATOR_TOKEN_FILE=/data/coordinator.token \
+  --mount type=bind,src=/etc/reborn/usenet-password,dst=/run/secrets/usenet,readonly \
+  -e REBORN_USENET_MAIN_PASSWORD_FILE=/run/secrets/usenet \
+  reborn-worker
+```
+
+Si ya tienes una credencial de worker (`wkr_…`), no es el token de alta de un
+solo uso. Móntala como secreto y pasa `REBORN_COORDINATOR_TOKEN_FILE` también
+al comando `join`: éste verifica la credencial existente, no pide token de
+alta y guarda `worker.json`. Para omitir además la pregunta de consentimiento,
+añade `--i-consent`. Ejecuta luego el worker con el mismo montaje y variable;
+no hace falta editar el JSON:
+
+```sh
+docker run --rm -it -v reborn-worker:/data \
+  --mount type=bind,src=/etc/reborn/worker-token,dst=/run/secrets/coordinator,readonly \
+  -e REBORN_COORDINATOR_TOKEN_FILE=/run/secrets/coordinator \
+  reborn-worker coordinator join https://coordinador.example --name mi-nas --i-consent
+
+docker run -d --name reborn-worker --restart unless-stopped \
+  -v reborn-worker:/data \
+  --mount type=bind,src=/etc/reborn/worker-token,dst=/run/secrets/coordinator,readonly \
+  -e REBORN_COORDINATOR_TOKEN_FILE=/run/secrets/coordinator \
+  --mount type=bind,src=/etc/reborn/usenet-password,dst=/run/secrets/usenet,readonly \
+  -e REBORN_USENET_MAIN_PASSWORD_FILE=/run/secrets/usenet \
+  reborn-worker
+```
+
+`worker.json` conserva la configuración no secreta en el volumen `/data`.
+Monta de igual modo los archivos de AllDebrid u otras cuentas que necesites,
+usando sus variables `REBORN_*_FILE`.
+
+### Interfaz web opcional del worker
+
+La imagen del worker incluye el frontend y conserva `worker` como comando
+predeterminado. Para usar la interfaz, inicia el contenedor con `web` y
+reutiliza el volumen y los secretos del worker. El ejemplo usa el token
+generado por el alta interactiva en `/data/coordinator.token`. Si tienes un
+token montado desde el host, conserva su montaje y cambia la variable a la
+ruta correspondiente dentro del contenedor. Monta los secretos de las
+cuentas y la contraseña de la interfaz con permisos de lectura para UID 65532.
+Si el proxy HTTPS se ejecuta en el host:
+
+```sh
+docker run -d --name reborn-web -v reborn-worker:/data \
+  -p 127.0.0.1:8484:8484 \
+  --mount type=bind,src=/etc/reborn/web-password,dst=/run/secrets/web-password,readonly \
+  -e REBORN_WEB_PASSWORD_FILE=/run/secrets/web-password \
+  -e REBORN_COORDINATOR_TOKEN_FILE=/data/coordinator.token \
+  reborn-worker web --listen 0.0.0.0:8484 \
+  --allowed-host reborn.example.com --secure-cookie
+```
+
+Añade los montajes y variables `REBORN_*_FILE` de los perfiles del
+contenedor. Configura el proxy para conservar el `Host` público y enviar
+`X-Forwarded-Proto: https`. Para acceso por túnel SSH a un binario instalado
+en el host, basta con el bind predeterminado. Consulta la
+[guía de la CLI](cli-guide.md#interfaz-web) para systemd y el asistente.
 
 > Estado: la imagen Docker no se ha podido construir en este equipo porque el
 > daemon de Docker no estaba en ejecución; el build está cubierto en CI.
@@ -132,6 +214,9 @@ y `reborn coordinator join` dentro del volumen.
   `reborn-cli_<versión>_macos-{arm64,x64}.tar.gz`,
   `reborn-desktop_<versión>_macos-{arm64,x64}.dmg` y `SHA256SUMS-macos.txt`.
   `--skip-desktop` compila sólo CLI y coordinador.
+
+Los artefactos de la CLI incluyen `reborn web`. Ambas rutas de compilación
+generan `apps/desktop/dist` antes de compilar el binario con la feature `web`.
 
 Las dos vías incluyen en la app de escritorio la `libmediainfo` 22.12 oficial
 de MediaArea (BSD-2) para el renombrador multimedia: `scripts/fetch-mediainfo.sh`

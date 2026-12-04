@@ -42,12 +42,25 @@ worker.
 | `provider-alldebrid` | cliente API v4, normalización de enlaces, magnets, enlaces diferidos |
 | `transfer` | motor de streaming, checkpoints, limitadores, pausa/cancelación, nombres aleatorios, verificación y restauración |
 | `testkit` | mocks: NNTP, origen HTTP sintético, API AllDebrid |
-| `cli` | binario `reborn` |
+| `cli` | binario `reborn`, servidor Axum y frontend embebido para `reborn web` |
 | *(fases siguientes)* `protocol`, `worker`, `coordinator`, `indexers`, `apps/desktop`, `apps/admin` |
 
 Extensiones futuras (Real-Debrid, Premiumize, WebDAV, HTTP directo, archivos
 locales) implementan `SourceProvider`/`ByteSource`; el motor no cambia. PAR2
 se añadiría como una etapa adicional que consume los mismos segmentos.
+
+## Interfaces locales del worker
+
+`reborn_worker::service::LocalService` comparte configuración, comprobaciones
+de cuentas, estado y ciclo de vida del worker entre Tauri y `reborn web`.
+El frontend elige entre IPC de Tauri y llamadas JSON a `/api`. Los comandos
+del renombrador multimedia y la bandeja pertenecen a la app de escritorio.
+
+`reborn web` sirve el frontend embebido y ejecuta el bucle coordinado en el
+mismo proceso. Usa las mismas rutas de configuración, límites y checkpoints
+que `reborn worker`. El apagado cancela el bucle y espera a que se detenga
+mientras Axum termina de atender las conexiones. El modelo de sesión y los
+límites de exposición se describen en [seguridad](security.md#interfaz-web-del-worker).
 
 ## Motor de transferencia
 

@@ -1,6 +1,87 @@
 // Typed wrappers over the Tauri commands (see src-tauri/src/lib.rs).
 import { invoke } from "@tauri-apps/api/core";
 
+declare global {
+  interface Window { __TAURI_INTERNALS__?: unknown }
+}
+
+const mockMode = import.meta.env.DEV && import.meta.env.VITE_MOCK === "1";
+export function isWeb(): boolean {
+  return typeof window !== "undefined" && !window.__TAURI_INTERNALS__ && !mockMode;
+}
+
+export interface WebSession { csrf: string | null; authenticated?: boolean; passwordRequired?: boolean }
+let currentSession: WebSession | null = null;
+let pendingSession: Promise<WebSession> | null = null;
+const authEvent = "reborn:authentication-required";
+
+export async function webSession(refresh = false): Promise<WebSession> {
+  if (!isWeb()) return { csrf: null, authenticated: true };
+  if (!refresh && currentSession) return currentSession;
+  pendingSession ??= fetch("/api/session", { credentials: "same-origin", cache: "no-store" })
+    .then(async (response) => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      currentSession = await response.json() as WebSession;
+      return currentSession;
+    })
+    .finally(() => { pendingSession = null; });
+  return pendingSession;
+}
+
+function post(command: string, csrf: string | null, args: Record<string, unknown> = {}) {
+  return fetch(`/api/${command}`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf ?? "" },
+    body: JSON.stringify(args),
+  });
+}
+
+async function result<T>(response: Response): Promise<T> {
+  const body = await response.json().catch(() => null);
+  if (!response.ok) throw body?.error ?? `HTTP ${response.status}`;
+  return body as T;
+}
+
+export async function webLogin(password: string): Promise<WebSession> {
+  const session = await webSession(true);
+  if (session.authenticated) return session;
+  const response = await post("login", session.csrf, { password });
+  const { csrf } = await result<{ csrf: string }>(response);
+  currentSession = { ...session, csrf, authenticated: true };
+  return currentSession;
+}
+
+export async function webLogout(): Promise<void> {
+  await call("logout");
+  currentSession = null;
+}
+
+async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isWeb()) return invoke<T>(cmd, args);
+  const session = await webSession();
+  let response = await post(cmd, session.csrf, args);
+  if (response.status === 401 || response.status === 403) {
+    // The session may have expired or rotated in another tab. The server
+    // rejects auth failures before dispatch, so these requests can be retried.
+    const updated = await webSession(true);
+    if (updated.authenticated === false) window.dispatchEvent(new Event(authEvent));
+    else if (updated.csrf !== session.csrf) response = await post(cmd, updated.csrf, args);
+  }
+  return result<T>(response);
+}
+
+export function onAuthenticationRequired(handler: () => void): () => void {
+  window.addEventListener(authEvent, handler);
+  return () => window.removeEventListener(authEvent, handler);
+}
+
+export async function openExternal(url: string): Promise<void> {
+  if (isWeb()) { window.open(url, "_blank", "noopener"); return; }
+  const { openUrl } = await import("@tauri-apps/plugin-opener");
+  await openUrl(url);
+}
+
 export interface Progress {
   total_bytes: number;
   total_segments: number;
@@ -111,18 +192,18 @@ export interface UsenetCheck {
 }
 
 export const ipc = {
-  overview: () => invoke<Overview>("overview"),
-  community: () => invoke<CommunityOverview | null>("network_community"),
-  getConfig: () => invoke<WorkerConfig>("get_config"),
-  saveConfig: (config: WorkerConfig, restart = false) => invoke<void>("save_config", { config, restart }),
-  setSecret: (kind: "alldebrid" | "usenet", value: string, profile?: string) => invoke<void>("set_secret", { kind, value, profile }),
-  checkAlldebrid: () => invoke<{ username: string; premium: boolean; premium_until: number | null }>("check_alldebrid"),
-  checkUsenet: (role: "source" | "destination") => invoke<UsenetCheck>("check_usenet", { role }),
-  setManualPause: (paused: boolean) => invoke<void>("set_manual_pause", { paused }),
-  join: (url: string, token: string, name: string, consent: boolean) => invoke<string>("coordinator_join", { url, token, name, consent }),
-  leave: () => invoke<void>("coordinator_leave"),
-  workerStart: () => invoke<void>("worker_start"),
-  workerStop: () => invoke<void>("worker_stop"),
+  overview: () => call<Overview>("overview"),
+  community: () => call<CommunityOverview | null>("network_community"),
+  getConfig: () => call<WorkerConfig>("get_config"),
+  saveConfig: (config: WorkerConfig, restart = false) => call<void>("save_config", { config, restart }),
+  setSecret: (kind: "alldebrid" | "usenet", value: string, profile?: string) => call<void>("set_secret", { kind, value, profile }),
+  checkAlldebrid: () => call<{ username: string; premium: boolean; premium_until: number | null }>("check_alldebrid"),
+  checkUsenet: (role: "source" | "destination") => call<UsenetCheck>("check_usenet", { role }),
+  setManualPause: (paused: boolean) => call<void>("set_manual_pause", { paused }),
+  join: (url: string, token: string, name: string, consent: boolean) => call<string>("coordinator_join", { url, token, name, consent }),
+  leave: () => call<void>("coordinator_leave"),
+  workerStart: () => call<void>("worker_start"),
+  workerStop: () => call<void>("worker_stop"),
 };
 
 /** Profile names the app uses. */
@@ -249,24 +330,25 @@ export interface RenameHistoryEntry {
 }
 
 export const renamer = {
-  state: () => invoke<RenamerState>("mr_state"),
-  scan: (paths: string[], mode: ScanMode) => invoke<RenamerState>("mr_scan", { paths, mode }),
-  clear: () => invoke<RenamerState>("mr_clear"),
-  remove: (ids: number[]) => invoke<RenamerState>("mr_remove", { ids }),
-  identify: (ids: number[]) => invoke<RenamerState>("mr_identify", { ids }),
-  search: (id: number, kind: MediaKind, query: string, year: number | null) => invoke<RenamerState>("mr_search", { id, kind, query, year }),
-  choose: (ids: number[], candidate: Candidate) => invoke<RenamerState>("mr_choose", { ids, candidate }),
-  setEpisode: (id: number, season: number, episodes: number[]) => invoke<RenamerState>("mr_set_episode", { id, season, episodes }),
-  setKind: (id: number, kind: MediaKind) => invoke<RenamerState>("mr_set_kind", { id, kind }),
-  setOptions: (options: RenamerOptions) => invoke<RenamerState>("mr_set_options", { options }),
-  rename: (ids: number[]) => invoke<{ report: RenameReport; state: RenamerState }>("mr_rename", { ids }),
-  undo: () => invoke<{ report: RenameReport; state: RenamerState }>("mr_undo"),
-  history: (limit = 100) => invoke<RenameHistoryEntry[]>("mr_history", { limit }),
-  setKey: (kind: "tmdb" | "tvdb" | "tvdb_pin", value: string) => invoke<RenamerState>("mr_set_key", { kind, value }),
+  state: () => call<RenamerState>("mr_state"),
+  scan: (paths: string[], mode: ScanMode) => call<RenamerState>("mr_scan", { paths, mode }),
+  clear: () => call<RenamerState>("mr_clear"),
+  remove: (ids: number[]) => call<RenamerState>("mr_remove", { ids }),
+  identify: (ids: number[]) => call<RenamerState>("mr_identify", { ids }),
+  search: (id: number, kind: MediaKind, query: string, year: number | null) => call<RenamerState>("mr_search", { id, kind, query, year }),
+  choose: (ids: number[], candidate: Candidate) => call<RenamerState>("mr_choose", { ids, candidate }),
+  setEpisode: (id: number, season: number, episodes: number[]) => call<RenamerState>("mr_set_episode", { id, season, episodes }),
+  setKind: (id: number, kind: MediaKind) => call<RenamerState>("mr_set_kind", { id, kind }),
+  setOptions: (options: RenamerOptions) => call<RenamerState>("mr_set_options", { options }),
+  rename: (ids: number[]) => call<{ report: RenameReport; state: RenamerState }>("mr_rename", { ids }),
+  undo: () => call<{ report: RenameReport; state: RenamerState }>("mr_undo"),
+  history: (limit = 100) => call<RenameHistoryEntry[]>("mr_history", { limit }),
+  setKey: (kind: "tmdb" | "tvdb" | "tvdb_pin", value: string) => call<RenamerState>("mr_set_key", { kind, value }),
 };
 
 /** Native file/folder picker (tauri-plugin-dialog). `null` = cancelled. */
 export async function pickPaths(directory: boolean, multiple = true): Promise<string[] | null> {
+  if (isWeb()) return null;
   const r = await invoke<string | string[] | null>("plugin:dialog|open", { options: { directory, multiple, recursive: directory } });
   if (r == null) return null;
   return Array.isArray(r) ? r : [r];
