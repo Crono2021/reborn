@@ -543,3 +543,29 @@ fn reading_the_view_is_not_activity() {
         Err(StoreError::Unauthorized)
     ));
 }
+
+/// The version given at join time goes stale when the worker updates: each
+/// working request carries the current one.
+#[test]
+fn worker_version_follows_updates() {
+    let s = store();
+    let e = s.create_enrollment_token("t", 3600, T0).unwrap();
+    let (id, token) = s.register_worker(&e, "w", "test", "0.1.7", T0).unwrap();
+    let version = |s: &Store| {
+        s.list_workers(T0, OFFLINE)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap()
+            .app_version
+    };
+    s.authenticate_worker_seen(&token, Some(T0 + 1), Some("0.1.11"))
+        .unwrap();
+    assert_eq!(version(&s), "0.1.11");
+    // only looking does not update it, and garbage is ignored
+    s.authenticate_worker_seen(&token, None, Some("0.1.12"))
+        .unwrap();
+    s.authenticate_worker_seen(&token, Some(T0 + 2), Some("not-a-version"))
+        .unwrap();
+    assert_eq!(version(&s), "0.1.11");
+}

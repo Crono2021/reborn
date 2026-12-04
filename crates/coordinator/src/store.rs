@@ -1502,6 +1502,19 @@ impl Store {
         token: &str,
         now: Option<i64>,
     ) -> Result<String, StoreError> {
+        self.authenticate_worker_seen(token, now, None)
+    }
+
+    /// Like [`Store::authenticate_worker_touch`], and with `Some(now)` also
+    /// records the app version the worker reports on this request. The
+    /// version given at join time goes stale as soon as the worker updates,
+    /// so the panel would keep showing the old one.
+    pub fn authenticate_worker_seen(
+        &self,
+        token: &str,
+        now: Option<i64>,
+        app_version: Option<&str>,
+    ) -> Result<String, StoreError> {
         let c = self.conn.lock().unwrap();
         let id: Option<String> = c
             .query_row(
@@ -1516,6 +1529,12 @@ impl Store {
                 "UPDATE workers SET last_seen = ?2 WHERE id = ?1",
                 params![id, now],
             )?;
+            if let Some(v) = app_version.filter(|v| reborn_protocol::parse_version(v).is_some()) {
+                c.execute(
+                    "UPDATE workers SET app_version = ?2 WHERE id = ?1 AND app_version <> ?2",
+                    params![id, v],
+                )?;
+            }
         }
         Ok(id)
     }
@@ -1701,6 +1720,17 @@ impl Store {
     ) -> Result<Option<ClaimedAssignment>, StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Workers only report their status while they can't work, so a claim
+        // is what says one is available again (after a pause, rest, quota or
+        // restart). Without this the panel kept showing the last "paused"
+        // until a job was handed out, forever if the queue was paused or empty.
+        tx.execute(
+            "UPDATE workers SET status = 'available', status_detail = NULL
+             WHERE id = ?1 AND NOT EXISTS (
+               SELECT 1 FROM assignments
+               WHERE worker_id = ?1 AND state = 'active' AND expires_at > ?2)",
+            params![worker_id, now],
+        )?;
         let paused = tx
             .query_row(
                 "SELECT value FROM settings WHERE key = 'queue_paused'",
@@ -1710,6 +1740,7 @@ impl Store {
             .optional()?
             .is_some_and(|v| v == "1");
         if paused {
+            tx.commit()?;
             return Ok(None);
         }
         // One active job per worker.
@@ -1723,6 +1754,7 @@ impl Store {
         }
         let job = Self::next_job(&tx, supports_nzb_source, supports_hoster_source)?;
         let Some((job_id, link, attempts)) = job else {
+            tx.commit()?;
             return Ok(None);
         };
         let assignment_id = new_id();
@@ -2397,6 +2429,36 @@ mod claim_capability_tests {
             .unwrap()
             .assignment;
         assert_eq!(capable.link, nzb_link);
+    }
+
+    /// Workers report nothing when they become available again, so a claim
+    /// must clear a stale "paused" even when no job is handed out.
+    #[test]
+    fn claim_marks_a_paused_worker_available() {
+        let store = Store::open_in_memory(QueueSettings::default()).unwrap();
+        let token = store.create_enrollment_token("test", 3600, 100).unwrap();
+        let (worker, _) = store
+            .register_worker(&token, "worker", "test", "0.1", 100)
+            .unwrap();
+        let status = |s: &Store| {
+            let w = s.list_workers(200, 3600).unwrap();
+            let w = w.into_iter().find(|w| w.id == worker).unwrap();
+            (w.status, w.status_detail)
+        };
+        store
+            .set_worker_status(&worker, "paused", Some("worker stopped"), 100)
+            .unwrap();
+        store.set_queue_paused(true).unwrap();
+        assert!(store.claim(&worker, 110).unwrap().is_none());
+        assert_eq!(status(&store), ("available".into(), None));
+
+        store.set_queue_paused(false).unwrap();
+        store.import_links("https://example.com/a", 0, 120).unwrap();
+        assert!(store.claim(&worker, 130).unwrap().is_some());
+        assert_eq!(status(&store).0, "transferring");
+        // A claim while a job is still leased must not hide "transferring".
+        assert!(store.claim(&worker, 140).unwrap().is_none());
+        assert_eq!(status(&store).0, "transferring");
     }
 
     /// A worker with only a Usenet source (no AllDebrid) must never get a

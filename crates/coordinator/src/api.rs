@@ -267,10 +267,19 @@ async fn worker_auth(st: &Shared, headers: &HeaderMap, activity: bool) -> ApiRes
         return Err(StoreError::Unauthorized.into());
     }
     let n = activity.then(now);
+    let version = worker_version(headers);
     Ok(st
         .store
-        .run(move |s| s.authenticate_worker_touch(&token, n))
+        .run(move |s| s.authenticate_worker_seen(&token, n, version.as_deref()))
         .await?)
+}
+
+/// App version from the worker's `User-Agent` (`reborn/<version>`), which
+/// every worker sends on every request.
+fn worker_version(headers: &HeaderMap) -> Option<String> {
+    let ua = headers.get(header::USER_AGENT)?.to_str().ok()?;
+    let v = ua.split_whitespace().next()?.strip_prefix("reborn/")?;
+    (v.len() <= 32 && reborn_protocol::parse_version(v).is_some()).then(|| v.to_string())
 }
 
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
