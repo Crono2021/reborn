@@ -62,6 +62,12 @@ pub struct Candidate {
     /// `yyyy-MM-dd` when known (`${releaseDate}`).
     #[serde(default)]
     pub release_date: String,
+    /// Movie runtime in minutes when fetched from TMDB details.
+    #[serde(default)]
+    pub runtime_mins: Option<u32>,
+    /// Total seasons count when fetched from TMDB `/tv/{id}` details.
+    #[serde(default)]
+    pub seasons_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,84 +97,10 @@ impl std::fmt::Display for ProviderError {
 
 // ------------------------------------------------------------- scoring --
 
-/// `Similarity.letterPairs` / `wordLetterPairs`.
-fn word_letter_pairs(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    // Java's split("\\s"): every whitespace char separates
-    for word in s.split(char::is_whitespace) {
-        let mut chars: Vec<char> = word.chars().collect();
-        if chars.len() == 1 {
-            chars.push(' ');
-        }
-        for w in chars.windows(2) {
-            out.push(w.iter().collect());
-        }
-    }
-    out
-}
-
-/// `Similarity.compareStrings`.
-pub fn compare_strings(a: &str, b: &str) -> f32 {
-    if a.to_lowercase() == b.to_lowercase() {
-        return 1.0;
-    }
-    let p1 = word_letter_pairs(&a.to_uppercase());
-    let mut p2 = word_letter_pairs(&b.to_uppercase());
-    let union = p1.len() + p2.len();
-    let mut intersection = 0;
-    for pair in &p1 {
-        if let Some(j) = p2.iter().position(|x| x == pair) {
-            intersection += 1;
-            p2.remove(j);
-        }
-    }
-    if union == 0 {
-        return 0.0;
-    }
-    (2.0 * intersection as f64 / union as f64) as f32
-}
-
-/// `MetadataUtil.removeNonSearchCharacters`.
-pub fn remove_non_search_characters(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if matches!(c, '\\' | '_' | '.' | ':' | '|') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-/// `MetadataUtil.calculateScore`.
-pub fn calculate_score(search: &str, title: &str) -> f32 {
-    let s1 = compare_strings(search, title);
-    let s2 = compare_strings(search, &remove_non_search_characters(title));
-    let mut s3 = 0.0;
-    let year_suffix = super::cached_regex(r"^.* \d{4}$");
-    if year_suffix.is_match(search) {
-        let stripped = super::cached_regex(r" \d{4}$").replace(search, "");
-        s3 = compare_strings(&stripped, title);
-    }
-    s1.max(s3.max(s2))
-}
-
-/// `MetadataUtil.calculateYearPenalty`.
-pub fn year_penalty(search_year: i32, result_year: i32) -> f32 {
-    if search_year == 0 {
-        return 0.0;
-    }
-    if result_year == 0 {
-        return 0.11;
-    }
-    let diff = (search_year - result_year).abs();
-    match diff {
-        0 => 0.0,
-        d if d > 100 => 0.11,
-        d => 0.01 + d as f32 / 1000.0,
-    }
-}
+pub use reborn_media::score::{
+    calculate_score, compare_strings, remove_non_search_characters, remove_sortable_name,
+    year_penalty,
+};
 
 /// `MediaSearchResult.calculateScore`.
 pub fn result_score(query: &str, year: i32, c: &Candidate) -> f32 {
@@ -213,29 +145,6 @@ pub fn auto_pick_tv(sorted: &[Candidate]) -> Option<usize> {
         }
     }
     Some(0)
-}
-
-/// Palantir's `tmm.json` → `titlePrefix`.
-const TITLE_PREFIXES: &[&str] = &[
-    "A", "An", "D'", "D`", "Das", "Der", "Des", "Die", "Du", "D´", "Ein", "Eine", "L'", "L`", "La",
-    "Le", "Les", "L´", "The", "Un", "Une",
-];
-
-/// `Utils.removeSortableName`.
-fn remove_sortable_name(title: &str) -> String {
-    let mut t = title.to_string();
-    for prefix in TITLE_PREFIXES {
-        let delim = if prefix.ends_with(['\'', '`', '´']) {
-            ""
-        } else {
-            " "
-        };
-        let re = super::cached_regex(&format!("(?i)^(.*), {}$", regex::escape(prefix)));
-        t = re
-            .replace(&t, format!("{prefix}{delim}$1").as_str())
-            .into_owned();
-    }
-    t.trim().to_string()
 }
 
 fn year_of(date: &str) -> i32 {
@@ -485,6 +394,11 @@ impl Client {
     // ------------------------------------------------------------ movies --
 
     fn tmdb_movie(&self, m: &Json, query: &str, year: i32, imdb: &str) -> Candidate {
+        let runtime_mins = m
+            .get("runtime")
+            .and_then(Json::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0);
         let mut c = Candidate {
             provider: Provider::Tmdb,
             kind: MediaKind::Movie,
@@ -498,6 +412,8 @@ impl Client {
             tmdb_id: jstr(m, "id"),
             tvdb_id: String::new(),
             release_date: jstr(m, "release_date"),
+            runtime_mins,
+            seasons_count: 0,
         };
         let imdb_hit = !imdb.is_empty() && jstr(m, "imdb_id") == imdb;
         c.score = if imdb_hit {
@@ -506,6 +422,23 @@ impl Client {
             result_score(query, year, &c)
         };
         c
+    }
+
+    /// Fetches a movie's official runtime in minutes from TMDB (`/movie/{id}`).
+    pub async fn movie_runtime(&self, tmdb_id: &str) -> Result<Option<u32>, ProviderError> {
+        if tmdb_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let v = self
+            .tmdb(
+                &format!("/movie/{}", urlencode_path(tmdb_id)),
+                &[("language", "es-ES")],
+            )
+            .await?;
+        Ok(v.get("runtime")
+            .and_then(Json::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0))
     }
 
     /// `TmdbMovieMetadataProvider.search`: by TMDB id, then by IMDb id,
@@ -581,13 +514,22 @@ impl Client {
             }
         }
         if out.is_empty() {
-            let shorter = super::cached_regex(r"\s\d{4}$")
-                .replace(&search, "")
-                .into_owned();
-            if shorter != search && !shorter.trim().is_empty() {
-                match self.tmdb_search_pages("/search/movie", &shorter, 1).await {
-                    Ok(list) => {
-                        out.extend(list.iter().map(|m| self.tmdb_movie(m, query, year, &imdb)))
+            for variant in reborn_media::score::query_variants(query) {
+                let vsearch = remove_non_search_characters(&remove_sortable_name(&variant));
+                if vsearch.eq_ignore_ascii_case(&search) || vsearch.trim().is_empty() {
+                    continue;
+                }
+                match self.tmdb_search_pages("/search/movie", &vsearch, 1).await {
+                    Ok(list) if !list.is_empty() => {
+                        out.extend(
+                            list.iter()
+                                .map(|m| self.tmdb_movie(m, &variant, year, &imdb)),
+                        );
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e @ (ProviderError::MissingKey(_) | ProviderError::InvalidKey(_))) => {
+                        return Err(e);
                     }
                     Err(e) => saved = Some(e),
                 }
@@ -761,6 +703,8 @@ impl Client {
                 tmdb_id: String::new(),
                 tvdb_id: id,
                 release_date: jstr(&r, "first_air_time"),
+                runtime_mins: None,
+                seasons_count: 0,
             };
             c.score = if parse::is_valid_imdb_id(&imdb) {
                 1.0
@@ -833,6 +777,8 @@ impl Client {
             tmdb_id: String::new(),
             tvdb_id: id.to_string(),
             release_date: jstr(&data, "firstAired"),
+            runtime_mins: None,
+            seasons_count: 0,
         })
     }
 
@@ -864,6 +810,8 @@ impl Client {
                     tmdb_id: jstr(s, "id"),
                     tvdb_id: String::new(),
                     release_date: jstr(s, "first_air_date"),
+                    runtime_mins: None,
+                    seasons_count: 0,
                 };
                 c.score = result_score(query, year, &c);
                 c
@@ -897,6 +845,9 @@ impl Client {
                 .unwrap_or_default();
             if c.title.is_empty() {
                 c.title = jstr(&v, "name");
+            }
+            if let Some(n) = v.get("number_of_seasons").and_then(Json::as_u64) {
+                c.seasons_count = n.min(50) as u32;
             }
         }
         Ok(())
@@ -1049,6 +1000,8 @@ mod tests {
             tmdb_id: String::new(),
             tvdb_id: String::new(),
             release_date: String::new(),
+            runtime_mins: None,
+            seasons_count: 0,
         };
         let mut list = vec![
             c("Dune", 1984, true),

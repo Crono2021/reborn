@@ -97,6 +97,10 @@ impl LocalService {
         Arc::clone(&self.secrets)
     }
 
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.paths.data_dir
+    }
+
     pub async fn auto_start(&self) -> Res<()> {
         let mut lifecycle = self.operations.lock().await;
         let ctx = self.ctx.read().await.clone();

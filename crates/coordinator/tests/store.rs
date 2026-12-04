@@ -34,6 +34,8 @@ fn complete_req(a: &reborn_protocol::Assignment, sha: &str) -> CompleteRequest {
             publish_name: "a.bin".into(),
             size: 10,
             sha256: sha.into(),
+            original_path: Vec::new(),
+            media_info: None,
         }],
         source_id: None,
         bytes_downloaded: 10,

@@ -219,6 +219,32 @@ CREATE INDEX catalog_published ON catalog_files(published_at);
     r#"
 ALTER TABLE jobs ADD COLUMN rounds INTEGER NOT NULL DEFAULT 0;
 "#,
+    // Media identification, Palantir normalized_name, streaming probe metadata
+    // and persistent catalog audit log (`catalog_events`).
+    r#"
+ALTER TABLE catalog_files ADD COLUMN normalized_name TEXT;
+ALTER TABLE catalog_files ADD COLUMN media_info_json TEXT;
+ALTER TABLE catalog_files ADD COLUMN original_path_json TEXT;
+ALTER TABLE catalog_files ADD COLUMN duration_secs INTEGER;
+ALTER TABLE catalog_files ADD COLUMN match_source TEXT;
+ALTER TABLE catalog_files ADD COLUMN match_status TEXT NOT NULL DEFAULT 'confirmed';
+ALTER TABLE catalog_files ADD COLUMN warnings_json TEXT;
+ALTER TABLE tmdb_meta ADD COLUMN runtime_mins INTEGER;
+CREATE TABLE catalog_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    catalog_file_id INTEGER REFERENCES catalog_files(id) ON DELETE SET NULL,
+    nzb_id TEXT,
+    event_type TEXT NOT NULL,
+    original_name TEXT,
+    normalized_name TEXT,
+    match_source TEXT,
+    detail TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX catalog_events_file ON catalog_events(catalog_file_id);
+CREATE INDEX catalog_events_nzb ON catalog_events(nzb_id);
+CREATE INDEX catalog_pending_norm ON catalog_files(id) WHERE normalized_name IS NULL;
+"#,
 ];
 
 mod external_nzb;
@@ -422,6 +448,59 @@ pub struct CatalogRow {
     pub episode: Option<i64>,
     pub quality: Option<String>,
     pub audio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normalized_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_info: Option<reborn_protocol::FileMediaInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_source: Option<String>,
+    pub match_status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Persistent audit event for a catalog entry (linked to `catalog_files.id` and `nzb_id`).
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogEventRow {
+    pub id: i64,
+    pub catalog_file_id: Option<i64>,
+    pub nzb_id: Option<String>,
+    pub event_type: String,
+    pub original_name: Option<String>,
+    pub normalized_name: Option<String>,
+    pub match_source: Option<String>,
+    pub detail: Option<String>,
+    pub created_at: i64,
+}
+
+/// Internal row loaded for automatic identification and Palantir normalization.
+#[derive(Debug, Clone)]
+pub struct CatalogPendingItem {
+    pub id: i64,
+    pub nzb_id: String,
+    pub original_name: String,
+    pub original_path: Vec<String>,
+    pub size: u64,
+    pub kind: Option<Kind>,
+    pub tmdb_id: Option<i64>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub quality: Option<String>,
+    pub audio: Option<String>,
+    pub media_info: Option<reborn_protocol::FileMediaInfo>,
+    pub match_source: Option<String>,
+    pub normalized_name: Option<String>,
+}
+
+/// Cached TMDB metadata used to compute Palantir `normalized_name` and check duration.
+#[derive(Debug, Clone)]
+pub struct CachedTmdbMeta {
+    pub title: String,
+    pub year: Option<i32>,
+    pub runtime_mins: Option<i64>,
+    pub episode_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -1226,27 +1305,71 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         tx.execute(
-            "UPDATE catalog_files SET kind = ?2, tmdb_id = ?3, season = ?4, episode = ?5, quality = ?6, audio = ?7
+            "UPDATE catalog_files SET kind = ?2, tmdb_id = ?3, season = ?4, episode = ?5, quality = ?6, audio = ?7,
+                normalized_name = NULL, match_source = 'manual', match_status = 'confirmed'
              WHERE job_id = ?1",
             params![id, m.kind.as_str(), m.tmdb_id, m.season, m.episode, m.quality, m.audio],
+        )?;
+        tx.execute(
+            "INSERT INTO catalog_events (catalog_file_id, nzb_id, event_type, original_name, match_source, detail, created_at)
+             SELECT id, nzb_id, 'manual_override', original_name, 'manual', ?2, ?3
+             FROM catalog_files WHERE job_id = ?1",
+            params![
+                id,
+                format!("job_meta kind={} tmdb={}", m.kind.as_str(), m.tmdb_id),
+                now
+            ],
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Sets what one catalog entry is (validated).
+    /// Sets what one catalog entry is (validated), marks it as manual, clears
+    /// its `normalized_name` so it is recomputed with the new TMDB entry, and
+    /// records a `manual_override` audit event.
     pub fn set_catalog_meta(&self, id: i64, meta: MediaMeta) -> Result<(), StoreError> {
         let m = meta.validate().map_err(invalid_meta)?;
-        let n = self.conn.lock().unwrap().execute(
-            "UPDATE catalog_files SET kind = ?2, tmdb_id = ?3, season = ?4, episode = ?5, quality = ?6, audio = ?7
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT nzb_id, original_name FROM catalog_files WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((nzb_id, original_name)) = row else {
+            return Err(StoreError::NotFound);
+        };
+        tx.execute(
+            "UPDATE catalog_files SET kind = ?2, tmdb_id = ?3, season = ?4, episode = ?5,
+                quality = ?6, audio = ?7, normalized_name = NULL, match_source = 'manual',
+                match_status = 'confirmed'
              WHERE id = ?1",
-            params![id, m.kind.as_str(), m.tmdb_id, m.season, m.episode, m.quality, m.audio],
+            params![
+                id,
+                m.kind.as_str(),
+                m.tmdb_id,
+                m.season,
+                m.episode,
+                m.quality,
+                m.audio
+            ],
         )?;
-        if n == 0 {
-            Err(StoreError::NotFound)
-        } else {
-            Ok(())
-        }
+        let detail = format!(
+            "kind={} tmdb_id={} season={:?} episode={:?}",
+            m.kind.as_str(),
+            m.tmdb_id,
+            m.season,
+            m.episode
+        );
+        tx.execute(
+            "INSERT INTO catalog_events (catalog_file_id, nzb_id, event_type, original_name, match_source, detail, created_at)
+             VALUES (?1, ?2, 'manual_override', ?3, 'manual', ?4, ?5)",
+            params![id, nzb_id, original_name, detail, crate::api::now()],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn set_priority(&self, id: &str, priority: i64, now: i64) -> Result<(), StoreError> {
@@ -2005,14 +2128,113 @@ impl Store {
              VALUES (?1, ?2, 'local_generated', 'complete', ?3, ?4, ?5)",
             params![nzb_id, job, req.nzb_xml.len() as i64, xml_sha, now],
         )?;
-        // The catalog entries take what the job is (set at import).
+        // The catalog entries take what the job is (set at import), plus any
+        // streaming container probe metadata the worker extracted before sanitization.
+        let job_has_tmdb: Option<i64> = tx
+            .query_row("SELECT tmdb_id FROM jobs WHERE id = ?1", [&job], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        fn clip_str(s: &str, max_chars: usize) -> String {
+            s.chars().take(max_chars).collect()
+        }
+        fn sanitize_media_info(
+            m: &reborn_protocol::FileMediaInfo,
+        ) -> reborn_protocol::FileMediaInfo {
+            reborn_protocol::FileMediaInfo {
+                width: m.width.clamp(0, 65535),
+                height: m.height.clamp(0, 65535),
+                video_codec: clip_str(&m.video_codec, 64),
+                hdr_format: clip_str(&m.hdr_format, 64),
+                audio: m
+                    .audio
+                    .iter()
+                    .take(32)
+                    .map(|a| reborn_protocol::AudioStreamInfo {
+                        codec: clip_str(&a.codec, 64),
+                        channels: a.channels.clamp(0, 64),
+                        language: clip_str(&a.language, 32),
+                    })
+                    .collect(),
+                subtitles: m
+                    .subtitles
+                    .iter()
+                    .take(64)
+                    .map(|s| reborn_protocol::SubtitleStreamInfo {
+                        language: clip_str(&s.language, 32),
+                        forced: s.forced,
+                    })
+                    .collect(),
+                duration_secs: m.duration_secs.filter(|&d| d <= 864_000),
+                container_title: clip_str(&m.container_title, 512),
+                container_ext: clip_str(&m.container_ext, 16),
+            }
+        }
         for f in &req.files {
+            let safe_media = f.media_info.as_ref().map(sanitize_media_info);
+            let safe_path: Vec<String> = f
+                .original_path
+                .iter()
+                .take(8)
+                .map(|p| clip_str(p, 256))
+                .collect();
+            let media_json = safe_media
+                .as_ref()
+                .and_then(|m| serde_json::to_string(m).ok());
+            let path_json = (!safe_path.is_empty())
+                .then(|| serde_json::to_string(&safe_path).ok())
+                .flatten();
+            let duration_secs = safe_media
+                .as_ref()
+                .and_then(|m| m.duration_secs)
+                .map(|d| d as i64);
+            let (match_source, match_status) = if job_has_tmdb.is_some() {
+                ("csv", "confirmed")
+            } else {
+                ("unidentified", "unidentified")
+            };
             tx.execute(
                 "INSERT INTO catalog_files (job_id, nzb_id, original_name, publish_name, size, sha256, provenance,
-                    confidence, worker_id, published_at, kind, tmdb_id, season, episode, quality, audio)
+                    confidence, worker_id, published_at, kind, tmdb_id, season, episode, quality, audio,
+                    media_info_json, original_path_json, duration_secs, match_source, match_status)
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'local_generated', 'confirmed', ?7, ?8,
-                    kind, tmdb_id, season, episode, quality, audio FROM jobs WHERE id = ?1",
-                params![job, nzb_id, f.original_name, f.publish_name, f.size as i64, f.sha256.to_ascii_lowercase(), worker_id, now],
+                    kind, tmdb_id, season, episode, quality, audio, ?9, ?10, ?11, ?12, ?13
+                 FROM jobs WHERE id = ?1",
+                params![
+                    job,
+                    nzb_id,
+                    f.original_name,
+                    f.publish_name,
+                    f.size as i64,
+                    f.sha256.to_ascii_lowercase(),
+                    worker_id,
+                    now,
+                    media_json,
+                    path_json,
+                    duration_secs,
+                    match_source,
+                    match_status,
+                ],
+            )?;
+            let catalog_file_id = tx.last_insert_rowid();
+            let detail = f.media_info.as_ref().map(|m| {
+                format!(
+                    "{}x{} {} dur={:?}s title={:?}",
+                    m.width, m.height, m.video_codec, m.duration_secs, m.container_title
+                )
+            });
+            tx.execute(
+                "INSERT INTO catalog_events (catalog_file_id, nzb_id, event_type, original_name, match_source, detail, created_at)
+                 VALUES (?1, ?2, 'registered', ?3, ?4, ?5, ?6)",
+                params![
+                    catalog_file_id,
+                    nzb_id,
+                    f.original_name,
+                    match_source,
+                    detail,
+                    now,
+                ],
             )?;
         }
         tx.execute(
@@ -2266,8 +2488,9 @@ impl Store {
         let c = self.conn.lock().unwrap();
         let mut st = c.prepare(
             "SELECT id, job_id, nzb_id, original_name, publish_name, size, sha256, provenance, confidence, worker_id, published_at,
-                kind, tmdb_id, season, episode, quality, audio
-             FROM catalog_files WHERE (?1 IS NULL OR original_name LIKE '%' || ?1 || '%' OR sha256 = ?1)
+                kind, tmdb_id, season, episode, quality, audio,
+                normalized_name, media_info_json, duration_secs, match_source, match_status, warnings_json
+             FROM catalog_files WHERE (?1 IS NULL OR original_name LIKE '%' || ?1 || '%' OR normalized_name LIKE '%' || ?1 || '%' OR sha256 = ?1)
                AND (?2 IS NULL OR confidence = ?2) AND (?4 IS NULL OR kind = ?4)
              ORDER BY published_at DESC LIMIT ?3",
         )?;
@@ -2279,6 +2502,8 @@ impl Store {
                 kind.map(Kind::as_str)
             ],
             |r| {
+                let media_info_json: Option<String> = r.get(18)?;
+                let warnings_json: Option<String> = r.get(22)?;
                 Ok(CatalogRow {
                     id: r.get(0)?,
                     job_id: r.get(1)?,
@@ -2297,10 +2522,231 @@ impl Store {
                     episode: r.get(14)?,
                     quality: r.get(15)?,
                     audio: r.get(16)?,
+                    normalized_name: r.get(17)?,
+                    media_info: media_info_json
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str(j).ok()),
+                    duration_secs: r.get(19)?,
+                    match_source: r.get(20)?,
+                    match_status: r
+                        .get::<_, Option<String>>(21)?
+                        .unwrap_or_else(|| "confirmed".into()),
+                    warnings: warnings_json
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str(j).ok())
+                        .unwrap_or_default(),
                 })
             },
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Persistent audit events for the catalog (all entries or filtered by `catalog_file_id`).
+    pub fn catalog_events(
+        &self,
+        catalog_file_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<CatalogEventRow>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, catalog_file_id, nzb_id, event_type, original_name, normalized_name, match_source, detail, created_at
+             FROM catalog_events
+             WHERE (?1 IS NULL OR catalog_file_id = ?1)
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![catalog_file_id, limit.clamp(1, 500)], |r| {
+            Ok(CatalogEventRow {
+                id: r.get(0)?,
+                catalog_file_id: r.get(1)?,
+                nzb_id: r.get(2)?,
+                event_type: r.get(3)?,
+                original_name: r.get(4)?,
+                normalized_name: r.get(5)?,
+                match_source: r.get(6)?,
+                detail: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Catalog entries that either lack `tmdb_id` (not yet checked) or have a
+    /// `tmdb_id` whose Palantir `normalized_name` has not been computed yet.
+    pub fn catalog_needing_normalization(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<CatalogPendingItem>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let now = crate::api::now();
+        let mut st = c.prepare(
+            "SELECT cf.id, cf.nzb_id, cf.original_name, cf.original_path_json, cf.size, cf.kind, cf.tmdb_id,
+                cf.season, cf.episode, cf.quality, cf.audio, cf.media_info_json, cf.match_source, cf.normalized_name
+             FROM catalog_files cf
+             LEFT JOIN tmdb_meta tm ON tm.kind = cf.kind AND tm.tmdb_id = cf.tmdb_id
+             WHERE cf.normalized_name IS NULL
+               AND cf.match_status NOT IN ('needs_review', 'skipped')
+               AND COALESCE(cf.match_source, '') NOT IN ('unidentified_checked', 'skipped_non_video')
+               AND (cf.tmdb_id IS NULL OR tm.status IS NULL OR tm.status = 'ok'
+                    OR (tm.status = 'error' AND COALESCE(tm.retry_at, 0) <= ?2))
+             ORDER BY cf.id DESC LIMIT ?1",
+        )?;
+        let rows = st.query_map(params![limit as i64, now], Self::pending_item_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn catalog_pending_item(&self, id: i64) -> Result<Option<CatalogPendingItem>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT id, nzb_id, original_name, original_path_json, size, kind, tmdb_id, season, episode,
+                quality, audio, media_info_json, match_source, normalized_name
+             FROM catalog_files WHERE id = ?1",
+            [id],
+            Self::pending_item_from_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn pending_item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogPendingItem> {
+        let path_json: Option<String> = r.get(3)?;
+        let media_json: Option<String> = r.get(11)?;
+        Ok(CatalogPendingItem {
+            id: r.get(0)?,
+            nzb_id: r.get(1)?,
+            original_name: r.get(2)?,
+            original_path: path_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default(),
+            size: r.get::<_, i64>(4)?.max(0) as u64,
+            kind: kind_at(r, 5)?,
+            tmdb_id: r.get(6)?,
+            season: r.get(7)?,
+            episode: r.get(8)?,
+            quality: r.get(9)?,
+            audio: r.get(10)?,
+            media_info: media_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok()),
+            match_source: r.get(12)?,
+            normalized_name: r.get(13)?,
+        })
+    }
+
+    /// Reads cached TMDB title/year/runtime/episode_name from SQLite if `status = 'ok'`.
+    pub fn tmdb_cached_info(
+        &self,
+        kind: Kind,
+        tmdb_id: i64,
+        season: Option<i64>,
+        episode: Option<i64>,
+    ) -> Result<Option<CachedTmdbMeta>, StoreError> {
+        let c = self.conn.lock().unwrap();
+        let row: Option<(String, Option<i32>, Option<i64>)> = c
+            .query_row(
+                "SELECT title, year, runtime_mins FROM tmdb_meta
+                 WHERE kind = ?1 AND tmdb_id = ?2 AND status = 'ok' AND title IS NOT NULL",
+                params![kind.as_str(), tmdb_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((title, year, runtime_mins)) = row else {
+            return Ok(None);
+        };
+        let episode_name = if let (Kind::Series, Some(s), Some(e)) = (kind, season, episode) {
+            c.query_row(
+                "SELECT name FROM tmdb_episode
+                 WHERE tmdb_id = ?1 AND season = ?2 AND episode = ?3 AND status = 'ok'",
+                params![tmdb_id, s, e],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+        } else {
+            None
+        };
+        Ok(Some(CachedTmdbMeta {
+            title,
+            year,
+            runtime_mins,
+            episode_name,
+        }))
+    }
+
+    /// Persists automatic identification, Palantir `normalized_name`, warnings
+    /// and an audit row in `catalog_events`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_catalog_identification(
+        &self,
+        id: i64,
+        kind: Option<Kind>,
+        tmdb_id: Option<i64>,
+        season: Option<i64>,
+        episode: Option<i64>,
+        normalized_name: Option<&str>,
+        match_source: &str,
+        match_status: &str,
+        warnings: &[String],
+        event_type: &str,
+        detail: Option<&str>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT nzb_id, original_name FROM catalog_files WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((nzb_id, original_name)) = row else {
+            return Err(StoreError::NotFound);
+        };
+        let warnings_json = (!warnings.is_empty())
+            .then(|| serde_json::to_string(warnings).ok())
+            .flatten();
+        let clear_se = matches!(kind, Some(Kind::Movie));
+        tx.execute(
+            "UPDATE catalog_files
+             SET kind = COALESCE(?2, kind),
+                 tmdb_id = COALESCE(?3, tmdb_id),
+                 season = CASE WHEN ?10 THEN NULL ELSE COALESCE(?4, season) END,
+                 episode = CASE WHEN ?10 THEN NULL ELSE COALESCE(?5, episode) END,
+                 normalized_name = COALESCE(?6, normalized_name),
+                 match_source = ?7,
+                 match_status = ?8,
+                 warnings_json = ?9
+             WHERE id = ?1",
+            params![
+                id,
+                kind.map(Kind::as_str),
+                tmdb_id,
+                season,
+                episode,
+                normalized_name,
+                match_source,
+                match_status,
+                warnings_json,
+                clear_se,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO catalog_events (catalog_file_id, nzb_id, event_type, original_name, normalized_name, match_source, detail, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                nzb_id,
+                event_type,
+                original_name,
+                normalized_name,
+                match_source,
+                detail,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Confirmed catalog entry with exactly this SHA-256 and size.
@@ -2624,6 +3070,8 @@ mod par2_match_tests {
                 publish_name: (*n).into(),
                 size: 10,
                 sha256: "a".repeat(64),
+                original_path: Vec::new(),
+                media_info: None,
             })
             .collect()
     }

@@ -57,6 +57,7 @@ impl Store {
             "c.tmdb_id IS NOT NULL",
             "c.kind IS NOT NULL",
             "c.confidence <> 'unverified'",
+            "COALESCE(c.match_status, 'confirmed') = 'confirmed'",
         ];
         let mut args: Vec<Value> = vec![];
         if let Some(k) = q.kind {

@@ -4,6 +4,7 @@ resolver = "3"
 exclude = ["apps/desktop/src-tauri"]
 members = [
     "crates/core",
+    "crates/media",
     "crates/obfuscate",
     "crates/par2",
     "crates/yenc",
@@ -21,13 +22,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.11"
+version = "0.1.13"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
 reborn-core = { path = "crates/core" }
+reborn-media = { path = "crates/media" }
 reborn-obfuscate = { path = "crates/obfuscate" }
 reborn-par2 = { path = "crates/par2" }
 reborn-yenc = { path = "crates/yenc" }
@@ -71,6 +73,7 @@ jiff = { version = "1.0", features = ["serde"] }
 rpassword = "7.5"
 rust-embed = { version = "8.14", features = ["include-exclude"] }
 mime_guess = "2"
+regex = "1.13"
 reborn-worker = { path = "crates/worker" }
 reborn-protocol = { path = "crates/protocol" }
 reborn-coordinator = { path = "crates/coordinator" }

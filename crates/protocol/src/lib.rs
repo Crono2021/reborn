@@ -329,12 +329,52 @@ pub struct RecentUpload {
     pub completed_at: i64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioStreamInfo {
+    pub codec: String,
+    pub channels: i64,
+    pub language: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubtitleStreamInfo {
+    pub language: String,
+    pub forced: bool,
+}
+
+/// Technical container header metadata extracted in streaming by the worker
+/// (before container sanitization) and sent privately to the coordinator.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileMediaInfo {
+    pub width: i64,
+    pub height: i64,
+    pub video_codec: String,
+    #[serde(default)]
+    pub hdr_format: String,
+    #[serde(default)]
+    pub audio: Vec<AudioStreamInfo>,
+    #[serde(default)]
+    pub subtitles: Vec<SubtitleStreamInfo>,
+    #[serde(default)]
+    pub duration_secs: Option<u64>,
+    #[serde(default)]
+    pub container_title: String,
+    #[serde(default)]
+    pub container_ext: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CompletedFile {
     pub original_name: String,
     pub publish_name: String,
     pub size: u64,
     pub sha256: String,
+    /// Optional logical folder components (e.g. `["Dark (2017)", "Temporada 2"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub original_path: Vec<String>,
+    /// Optional technical container metadata probed while streaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_info: Option<FileMediaInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
