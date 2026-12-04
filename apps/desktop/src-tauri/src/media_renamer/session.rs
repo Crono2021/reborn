@@ -3,11 +3,13 @@
 //! the journal of the last batch (for undo).
 
 use super::fsops::{self, NameProblem};
+use super::history::{self, HistoryEntry};
 use super::jmte::Value;
 use super::mediainfo::{self, MediaDetails, MiSource};
 use super::naming::{self, Values};
 use super::parse::{self, VideoRole};
 use super::providers::{self, Candidate, Client, EpisodeList, MediaKind, Provider, ProviderError};
+use reborn_media::{lang, probe, score};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -72,6 +74,8 @@ pub struct Item {
     pub title: String,
     pub year: i32,
     pub imdb: String,
+    pub tmdb_id: String,
+    pub tvdb_id: String,
     pub edition: String,
     pub season: i32,
     pub episodes: Vec<i32>,
@@ -80,6 +84,8 @@ pub struct Item {
     pub candidates: Vec<Candidate>,
     pub chosen: Option<Candidate>,
     pub auto_chosen: bool,
+    pub match_source: String,
+    pub warnings: Vec<String>,
     pub episode_titles: HashMap<(i32, i32), String>,
     pub episode_dates: HashMap<(i32, i32), String>,
     pub error: Option<String>,
@@ -88,6 +94,12 @@ pub struct Item {
 
 impl Item {
     fn group_key(&self) -> (MediaKind, String, i32) {
+        if !self.tmdb_id.is_empty() {
+            return (self.kind, format!("tmdb:{}", self.tmdb_id), self.year);
+        }
+        if !self.tvdb_id.is_empty() {
+            return (self.kind, format!("tvdb:{}", self.tvdb_id), self.year);
+        }
         (self.kind, self.title.to_lowercase(), self.year)
     }
 }
@@ -116,6 +128,10 @@ pub struct DetailsView {
     pub hdr: String,
     pub audio: Vec<AudioView>,
     pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub container_title: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -149,6 +165,10 @@ pub struct ItemView {
     pub candidates: Vec<Candidate>,
     pub chosen: Option<Candidate>,
     pub auto_chosen: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub match_source: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub status: Status,
     /// Machine-readable reason (`exists`, `duplicate`, `name_reserved`,
     /// `episode_unknown`, `missing_key:TMDB`, ...), translated by the UI.
@@ -169,7 +189,18 @@ pub struct Session {
     next_id: u32,
     /// Moves of the last batch, in the order they were done.
     journal: Vec<(u32, PathBuf, PathBuf)>,
+    /// Optional persistent JSONL history file (used by the desktop app).
+    history_path: Option<PathBuf>,
 }
+
+/// Non-video extensions skipped immediately without opening the file to sniff
+/// magic bytes.
+const NON_VIDEO_EXTENSIONS: &[&str] = &[
+    "txt", "nfo", "xml", "jpg", "jpeg", "png", "webp", "gif", "svg", "bmp", "ico", "json", "yaml",
+    "yml", "toml", "ini", "cfg", "log", "md", "pdf", "html", "htm", "css", "js", "ts", "nzb",
+    "par2", "sfv", "md5", "sha256", "zip", "rar", "7z", "tar", "gz", "xz", "bz2", "db", "sqlite",
+    "url", "lnk", "exe", "dll", "so", "dylib", "ds_store",
+];
 
 fn ext_of(p: &Path) -> String {
     p.extension()
@@ -184,13 +215,46 @@ fn name_of(p: &Path) -> String {
 }
 
 fn stem_of(p: &Path) -> String {
-    p.file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    let ext = ext_of(p);
+    if VIDEO_EXTENSIONS.contains(&ext.as_str()) || SUBTITLE_EXTENSIONS.contains(&ext.as_str()) {
+        p.file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        name_of(p)
+    }
+}
+
+/// Extension to use for the renamed file: keeps known video extensions verbatim
+/// and sniffs container magic bytes (`mkv`/`mp4`/`webm`/...) for extensionless
+/// files (or files whose only dot is e.g. `.1979`).
+fn effective_ext(p: &Path) -> String {
+    let raw = p
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !raw.is_empty() && VIDEO_EXTENSIONS.contains(&raw.to_lowercase().as_str()) {
+        return raw;
+    }
+    if let Some(sniffed) = probe::sniff_video_ext(p) {
+        return sniffed.to_string();
+    }
+    raw
 }
 
 fn is_video(p: &Path) -> bool {
-    VIDEO_EXTENSIONS.contains(&ext_of(p).as_str())
+    let ext = ext_of(p);
+    if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+        return true;
+    }
+    if SUBTITLE_EXTENSIONS.contains(&ext.as_str()) || NON_VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+        return false;
+    }
+    // Skip empty or tiny non-media files before opening to sniff container magic bytes.
+    if std::fs::metadata(p).is_ok_and(|m| m.len() < 64) {
+        return false;
+    }
+    probe::sniff_video_ext(p).is_some()
 }
 
 fn is_subtitle(p: &Path) -> bool {
@@ -252,7 +316,7 @@ fn belongs_to(sub_stem: &str, video_stem: &str) -> bool {
 fn guess_show(file: &Path, root: &Path) -> (String, i32) {
     let stem = stem_of(file);
     let marker = super::cached_regex(
-        r"(?i)[ ._\-\[(]*(s\d{1,4}[ ._\-]?e\d|\d{1,2}x\d{2,3}([^0-9]|$)|season[ ._\-]?\d|episode[ ._\-]?\d)",
+        r"(?i)[ ._\-\[(]*([st]\d{1,4}[ ._\-]?e\d|\d{1,2}x\d{2,3}([^0-9]|$)|season[ ._\-]?\d|temporada[ ._\-]?\d|episode[ ._\-]?\d|episodio[ ._\-]?\d|cap\.?[ ._\-]?\d)",
     );
     if let Some(m) = marker.find(&stem) {
         let prefix = &stem[..m.start()];
@@ -261,15 +325,18 @@ fn guess_show(file: &Path, root: &Path) -> (String, i32) {
             return (t, y.parse().unwrap_or(0));
         }
     }
-    let season_folder = super::cached_regex(
-        r"(?i)^((season|staffel|series|temporada|s)[ ._\-]*\d{1,4}|specials?|extras?)$",
-    );
     let mut dir = file.parent();
     while let Some(d) = dir {
         let n = name_of(d);
-        if !n.is_empty() && !season_folder.is_match(n.trim()) {
+        if !n.is_empty()
+            && parse::season_from_folder(&n).0.is_none()
+            && !parse::is_generic_folder(&n)
+            && !parse::is_collection_folder(&n)
+        {
             let (t, y) = parse::detect_clean_title_and_year(&n);
-            return (t, y.parse().unwrap_or(0));
+            if !t.trim().is_empty() {
+                return (t, y.parse().unwrap_or(0));
+            }
         }
         if d == root {
             break;
@@ -286,18 +353,36 @@ fn relative(file: &Path, root: &Path) -> String {
         .into_owned()
 }
 
-/// One pending lookup: item id, kind, title, year, IMDb id and the show/movie
-/// key items share.
-type Lookup = (
-    u32,
-    MediaKind,
-    String,
-    i32,
-    String,
-    (MediaKind, String, i32),
-);
+/// One pending lookup: item id, kind, title, year, IMDb id, TMDB id, TVDB id,
+/// embedded container title, duration (secs) and the show/movie key items share.
+struct Lookup {
+    id: u32,
+    kind: MediaKind,
+    title: String,
+    year: i32,
+    imdb: String,
+    tmdb_id: String,
+    tvdb_id: String,
+    container_title: String,
+    duration_secs: Option<u64>,
+    key: (MediaKind, String, i32),
+}
 
 impl Session {
+    pub fn with_history(path: PathBuf) -> Self {
+        Self {
+            history_path: Some(path),
+            ..Self::default()
+        }
+    }
+
+    pub fn history(&self, limit: usize) -> Vec<HistoryEntry> {
+        match &self.history_path {
+            Some(p) => history::read_recent(p, limit),
+            None => Vec::new(),
+        }
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
         self.journal.clear();
@@ -473,6 +558,23 @@ impl Session {
                     })
                     .collect();
 
+                let full_path_str = group[0].to_string_lossy();
+                let mut parent_dirs: Vec<String> = Vec::new();
+                {
+                    let mut d = group[0].parent();
+                    while let Some(dir) = d {
+                        let n = name_of(dir);
+                        if !n.is_empty() {
+                            parent_dirs.push(n);
+                        }
+                        if dir == root || parent_dirs.len() >= 4 {
+                            break;
+                        }
+                        d = dir.parent();
+                    }
+                }
+                let parent_refs: Vec<&str> = parent_dirs.iter().map(String::as_str).collect();
+                let folder_ctx = parse::analyze_parent_folders(&parent_refs, kind == MediaKind::Tv);
                 let mut item = Item {
                     id: 0,
                     parts,
@@ -480,7 +582,9 @@ impl Session {
                     kind,
                     title: String::new(),
                     year: 0,
-                    imdb: parse::detect_imdb_id(&group[0].to_string_lossy()),
+                    imdb: parse::detect_imdb_id(&full_path_str),
+                    tmdb_id: parse::detect_tmdb_id(&full_path_str),
+                    tvdb_id: parse::detect_tvdb_id(&full_path_str),
                     edition: String::new(),
                     season: -1,
                     episodes: Vec::new(),
@@ -489,6 +593,8 @@ impl Session {
                     candidates: Vec::new(),
                     chosen: None,
                     auto_chosen: false,
+                    match_source: String::new(),
+                    warnings: Vec::new(),
                     episode_titles: HashMap::new(),
                     episode_dates: HashMap::new(),
                     error: None,
@@ -497,20 +603,36 @@ impl Session {
                 match kind {
                     MediaKind::Movie => {
                         // MovieUpdateDatasourceTask: a folder with one movie is
-                        // named after the folder; otherwise after the file.
+                        // named after the folder (unless generic/collection);
+                        // otherwise after the file.
                         let (ft, fy) = parse::detect_clean_title_and_year(&folder_name);
-                        if single_movie_dir && !fy.is_empty() && !ft.is_empty() {
+                        if single_movie_dir
+                            && !parse::is_generic_folder(&folder_name)
+                            && !parse::is_collection_folder(&folder_name)
+                            && !fy.is_empty()
+                            && !ft.is_empty()
+                        {
                             item.title = ft;
                             item.year = fy.parse().unwrap_or(0);
                             item.edition = parse::movie_edition(&folder_name);
+                            item.match_source = "folder".into();
                         } else {
-                            // the name with its extension: detectCleanTitleAndYear
-                            // strips one, and would take a bare ".1979" for it
                             let (t, y) = parse::detect_clean_title_and_year(
                                 &parse::clean_stacking_markers(&name_of(&parts_first)),
                             );
-                            item.title = t;
-                            item.year = y.parse().unwrap_or(0);
+                            if !parse::looks_like_random_name(&t) {
+                                item.title = t;
+                                item.year = y.parse().unwrap_or(0);
+                                item.match_source = "filename".into();
+                            } else if let Some(first_folder) = folder_ctx.folders.first() {
+                                let (ft, fy) = parse::detect_clean_title_and_year(first_folder);
+                                item.title = ft;
+                                item.year = fy.parse().unwrap_or(0);
+                                item.match_source = "folder".into();
+                            } else {
+                                item.title = t;
+                                item.year = y.parse().unwrap_or(0);
+                            }
                             item.edition = parse::movie_edition(&base_stem);
                         }
                     }
@@ -519,9 +641,16 @@ impl Session {
                         item.title = show;
                         item.year = show_year;
                         let ep = parse::detect_episode(&relative(&group[0], &root), &item.title);
-                        item.season = ep.season;
+                        item.season = if ep.season >= 0 {
+                            ep.season
+                        } else {
+                            folder_ctx.season.unwrap_or(-1)
+                        };
                         item.episodes = ep.episodes;
                         item.date = ep.date;
+                        if !item.title.is_empty() {
+                            item.match_source = "filename".into();
+                        }
                     }
                 }
                 new_items.push(item);
@@ -538,6 +667,56 @@ impl Session {
                 s.spawn(move || {
                     for it in items {
                         it.details = mediainfo::analyze(&it.parts[0].path);
+                        // Cross-check container audio tracks against filename language tokens.
+                        let fname = name_of(&it.parts[0].path);
+                        let header_langs: Vec<String> = it
+                            .details
+                            .audio
+                            .iter()
+                            .map(|a| a.language.clone())
+                            .collect();
+                        let known_titles: Vec<&str> = if it.title.trim().is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![it.title.as_str()]
+                        };
+                        let fname_langs = lang::detect_filename_languages(&fname, &known_titles);
+                        let check = lang::cross_check_languages(&header_langs, &fname_langs);
+                        // Fill any unlabelled (`und`/empty) audio tracks from merged languages.
+                        let mut extra_iter = check
+                            .languages
+                            .iter()
+                            .filter(|l| !header_langs.iter().any(|h| h == *l));
+                        for track in &mut it.details.audio {
+                            if track.language.trim().is_empty()
+                                && let Some(fill) = extra_iter.next()
+                            {
+                                track.language = fill.clone();
+                            }
+                        }
+                        if check.mismatch {
+                            it.warnings.push("audio_mismatch".into());
+                        }
+                        if check.latino_hint {
+                            it.warnings.push("latino_audio".into());
+                        }
+                        // Fallback to embedded MKV/MP4 Title when filename is random/empty.
+                        if (it.title.trim().is_empty() || parse::looks_like_random_name(&it.title))
+                            && !it.details.container_title.trim().is_empty()
+                            && !parse::looks_like_random_name(&it.details.container_title)
+                        {
+                            let (ct, cy) =
+                                parse::detect_clean_title_and_year(&it.details.container_title);
+                            if !ct.trim().is_empty() {
+                                it.title = ct;
+                                if let Ok(y) = cy.parse::<i32>()
+                                    && y > 0
+                                {
+                                    it.year = y;
+                                }
+                                it.match_source = "container_title".into();
+                            }
+                        }
                     }
                 });
             }
@@ -682,14 +861,12 @@ impl Session {
                     }
                 };
                 for p in &it.parts {
-                    let name = format!(
-                        "{base}{}.{}",
-                        stacking(p.stacking, &p.marker),
-                        p.path
-                            .extension()
-                            .map(|e| e.to_string_lossy())
-                            .unwrap_or_default()
-                    );
+                    let ext = effective_ext(&p.path);
+                    let name = if ext.is_empty() {
+                        format!("{base}{}", stacking(p.stacking, &p.marker))
+                    } else {
+                        format!("{base}{}.{ext}", stacking(p.stacking, &p.marker))
+                    };
                     moves.push((p.path.clone(), p.path.with_file_name(name)));
                 }
                 for s in &it.subs {
@@ -773,14 +950,12 @@ impl Session {
                     }
                 };
                 for p in &it.parts {
-                    let name = format!(
-                        "{base}{}.{}",
-                        stacking(p.stacking, &p.marker),
-                        p.path
-                            .extension()
-                            .map(|e| e.to_string_lossy())
-                            .unwrap_or_default()
-                    );
+                    let ext = effective_ext(&p.path);
+                    let name = if ext.is_empty() {
+                        format!("{base}{}", stacking(p.stacking, &p.marker))
+                    } else {
+                        format!("{base}{}.{ext}", stacking(p.stacking, &p.marker))
+                    };
                     moves.push((p.path.clone(), target_dir.join(name)));
                 }
                 for s in &it.subs {
@@ -860,6 +1035,8 @@ impl Session {
                 })
                 .collect(),
             size: it.parts.iter().map(|p| p.size).sum(),
+            duration_secs: d.duration_secs,
+            container_title: d.container_title.clone(),
         };
         let mut status;
         let mut problem = it.error.clone();
@@ -929,6 +1106,8 @@ impl Session {
             candidates: it.candidates.clone(),
             chosen: it.chosen.clone(),
             auto_chosen: it.auto_chosen,
+            match_source: it.match_source.clone(),
+            warnings: it.warnings.clone(),
             status,
             problem,
         }
@@ -946,6 +1125,8 @@ impl Session {
             failed: Vec::new(),
         };
         let mut journal = Vec::new();
+        let mut hist_entries = Vec::new();
+        let now = reborn_core::now_unix();
         for id in ids {
             let Some(view) = views.get(id) else { continue };
             if view.status != Status::Ready {
@@ -992,6 +1173,21 @@ impl Session {
                 continue;
             }
             let item = &mut self.items[idx];
+            let kind_str = match item.kind {
+                MediaKind::Movie => "movie",
+                MediaKind::Tv => "tv",
+            };
+            let tmdb_id = item
+                .chosen
+                .as_ref()
+                .map(|c| c.tmdb_id.clone())
+                .filter(|s| !s.is_empty());
+            let tvdb_id = item
+                .chosen
+                .as_ref()
+                .map(|c| c.tvdb_id.clone())
+                .filter(|s| !s.is_empty());
+            let match_source = (!item.match_source.is_empty()).then(|| item.match_source.clone());
             for (from, to) in &done {
                 if let Some(p) = item.parts.iter_mut().find(|p| &p.path == from) {
                     p.path = to.clone();
@@ -1000,12 +1196,26 @@ impl Session {
                     s.path = to.clone();
                 }
                 journal.push((*id, from.clone(), to.clone()));
+                hist_entries.push(HistoryEntry {
+                    timestamp: now,
+                    action: "rename".into(),
+                    kind: kind_str.into(),
+                    from: from.display().to_string(),
+                    to: to.display().to_string(),
+                    tmdb_id: tmdb_id.clone(),
+                    tvdb_id: tvdb_id.clone(),
+                    match_source: match_source.clone(),
+                    warnings: item.warnings.clone(),
+                });
             }
             item.renamed = true;
             report.renamed += 1;
         }
         if !journal.is_empty() {
             self.journal = journal;
+            if let Some(path) = &self.history_path {
+                let _ = history::append(path, &hist_entries);
+            }
         }
         report
     }
@@ -1022,11 +1232,30 @@ impl Session {
             failed: Vec::new(),
         };
         let journal = std::mem::take(&mut self.journal);
+        let mut hist_entries = Vec::new();
+        let now = reborn_core::now_unix();
         for (id, from, to) in journal.iter().rev() {
             match fsops::rename_no_replace(to, from) {
                 Ok(()) => {
                     report.renamed += 1;
+                    let mut kind_str = "movie".to_string();
+                    let mut tmdb_id = None;
+                    let mut tvdb_id = None;
                     if let Some(item) = self.items.iter_mut().find(|i| i.id == *id) {
+                        kind_str = match item.kind {
+                            MediaKind::Movie => "movie".into(),
+                            MediaKind::Tv => "tv".into(),
+                        };
+                        tmdb_id = item
+                            .chosen
+                            .as_ref()
+                            .map(|c| c.tmdb_id.clone())
+                            .filter(|s| !s.is_empty());
+                        tvdb_id = item
+                            .chosen
+                            .as_ref()
+                            .map(|c| c.tvdb_id.clone())
+                            .filter(|s| !s.is_empty());
                         if let Some(p) = item.parts.iter_mut().find(|p| &p.path == to) {
                             p.path = from.clone();
                         }
@@ -1035,6 +1264,17 @@ impl Session {
                         }
                         item.renamed = false;
                     }
+                    hist_entries.push(HistoryEntry {
+                        timestamp: now,
+                        action: "undo".into(),
+                        kind: kind_str,
+                        from: to.display().to_string(),
+                        to: from.display().to_string(),
+                        tmdb_id,
+                        tvdb_id,
+                        match_source: None,
+                        warnings: Vec::new(),
+                    });
                     // remove folders the batch created and left empty
                     let mut dir = to.parent();
                     for _ in 0..2 {
@@ -1047,13 +1287,17 @@ impl Session {
                 Err(e) => report.failed.push((*id, e.to_string())),
             }
         }
+        if let Some(path) = &self.history_path {
+            let _ = history::append(path, &hist_entries);
+        }
         report
     }
 
     // ----------------------------------------------------- identification --
 
     /// Searches every unidentified item (TV shows once per show) and picks
-    /// a match with tmm's automatic rules.
+    /// a match with tmm's automatic rules, enriched with ID-tag priority,
+    /// container-title fallback and duration tie-breaking/verification.
     pub async fn identify(
         session: &tokio::sync::Mutex<Session>,
         client: &Client,
@@ -1064,62 +1308,182 @@ impl Session {
             let s = session.lock().await;
             s.items
                 .iter()
-                .filter(|i| ids.contains(&i.id) && i.chosen.is_none() && !i.title.trim().is_empty())
-                .map(|i| {
-                    (
-                        i.id,
-                        i.kind,
-                        i.title.clone(),
-                        i.year,
-                        i.imdb.clone(),
-                        i.group_key(),
-                    )
+                .filter(|i| {
+                    ids.contains(&i.id)
+                        && i.chosen.is_none()
+                        && (!i.title.trim().is_empty()
+                            || !i.tmdb_id.is_empty()
+                            || !i.tvdb_id.is_empty()
+                            || !i.imdb.is_empty()
+                            || !i.details.container_title.trim().is_empty())
+                })
+                .map(|i| Lookup {
+                    id: i.id,
+                    kind: i.kind,
+                    title: i.title.clone(),
+                    year: i.year,
+                    imdb: i.imdb.clone(),
+                    tmdb_id: i.tmdb_id.clone(),
+                    tvdb_id: i.tvdb_id.clone(),
+                    container_title: i.details.container_title.clone(),
+                    duration_secs: i.details.duration_secs,
+                    key: i.group_key(),
                 })
                 .collect()
         };
-        let mut searched: HashMap<(MediaKind, String, i32), Result<Vec<Candidate>, ProviderError>> =
-            HashMap::new();
-        for (_, kind, title, year, imdb, key) in &todo {
-            if searched.contains_key(key) {
+        let mut searched: HashMap<
+            (MediaKind, String, i32),
+            (Result<Vec<Candidate>, ProviderError>, Option<&'static str>),
+        > = HashMap::new();
+        for item in &todo {
+            if searched.contains_key(&item.key) {
                 continue;
             }
-            let r = match kind {
-                MediaKind::Movie => client.search_movie(title, *year, imdb, "").await,
-                MediaKind::Tv => client.search_tv(title, *year, imdb).await,
+            let mut used_source: Option<&'static str> = None;
+            let mut r = match item.kind {
+                MediaKind::Movie => {
+                    if !item.tmdb_id.is_empty() {
+                        used_source = Some("id_tag");
+                    } else if !item.imdb.is_empty() {
+                        used_source = Some("id_tag");
+                    }
+                    client
+                        .search_movie(&item.title, item.year, &item.imdb, &item.tmdb_id)
+                        .await
+                }
+                MediaKind::Tv => {
+                    if !item.tvdb_id.is_empty() && client.has_tvdb() {
+                        used_source = Some("id_tag");
+                        client.tvdb_by_id(&item.tvdb_id).await.map(|c| vec![c])
+                    } else {
+                        if !item.imdb.is_empty() {
+                            used_source = Some("id_tag");
+                        }
+                        client.search_tv(&item.title, item.year, &item.imdb).await
+                    }
+                }
             };
             if let Err(e @ (ProviderError::MissingKey(_) | ProviderError::InvalidKey(_))) = &r {
                 return Err(e.clone());
             }
-            searched.insert(key.clone(), r);
+            // Fallback to embedded MKV/MP4 Title when filename search yielded nothing.
+            if r.as_ref().is_ok_and(Vec::is_empty)
+                && !item.container_title.trim().is_empty()
+                && !parse::looks_like_random_name(&item.container_title)
+            {
+                let (ct, cy) = parse::detect_clean_title_and_year(&item.container_title);
+                if !ct.trim().is_empty() && !ct.eq_ignore_ascii_case(&item.title) {
+                    let cy_num = cy.parse().unwrap_or(0);
+                    let fallback = match item.kind {
+                        MediaKind::Movie => client.search_movie(&ct, cy_num, "", "").await,
+                        MediaKind::Tv => client.search_tv(&ct, cy_num, "").await,
+                    };
+                    if let Err(e @ (ProviderError::MissingKey(_) | ProviderError::InvalidKey(_))) =
+                        &fallback
+                    {
+                        return Err(e.clone());
+                    }
+                    if fallback.as_ref().is_ok_and(|v| !v.is_empty()) {
+                        r = fallback;
+                        used_source = Some("container_title");
+                    }
+                }
+            }
+            searched.insert(item.key.clone(), (r, used_source));
         }
+
+        // Duration tie-break / verification for Movies (outside the session lock).
+        let mut movie_picks: HashMap<u32, (Option<usize>, bool)> = HashMap::new();
+        for item in &todo {
+            if item.kind != MediaKind::Movie {
+                continue;
+            }
+            let Some((Ok(list), _)) = searched.get(&item.key) else {
+                continue;
+            };
+            let mut pick = providers::auto_pick_movie(list);
+            let mut duration_mismatch = false;
+            if let Some(dur) = item.duration_secs.filter(|&d| d >= 60) {
+                if pick.is_none() && list.len() > 1 && list[0].score == 1.0 && list[1].score == 1.0
+                {
+                    // Tied 100% candidates (e.g. remakes without year): check TMDB runtimes.
+                    let mut matching: Vec<usize> = Vec::new();
+                    for (idx, c) in list.iter().enumerate().take(4) {
+                        if c.score < 1.0 {
+                            break;
+                        }
+                        let rt = match c.runtime_mins {
+                            Some(rt) => Some(u64::from(rt)),
+                            None => client
+                                .movie_runtime(&c.tmdb_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(u64::from),
+                        };
+                        if rt.is_some() && !score::duration_check(Some(dur), rt).1 {
+                            matching.push(idx);
+                        }
+                    }
+                    if matching.len() == 1 {
+                        pick = Some(matching[0]);
+                    }
+                } else if let Some(idx) = pick {
+                    let c = &list[idx];
+                    let rt = match c.runtime_mins {
+                        Some(rt) => Some(u64::from(rt)),
+                        None => client
+                            .movie_runtime(&c.tmdb_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(u64::from),
+                    };
+                    if score::duration_check(Some(dur), rt).1 {
+                        duration_mismatch = true;
+                    }
+                }
+            }
+            movie_picks.insert(item.id, (pick, duration_mismatch));
+        }
+
         let mut chosen_shows: HashMap<(MediaKind, String, i32), Candidate> = HashMap::new();
         {
             let mut s = session.lock().await;
-            for (id, kind, _, _, _, key) in &todo {
-                let Some(item) = s.item_mut(*id) else {
+            for item_req in &todo {
+                let Some(item) = s.item_mut(item_req.id) else {
                     continue;
                 };
-                match searched.get(key) {
-                    Some(Ok(list)) => {
+                match searched.get(&item_req.key) {
+                    Some((Ok(list), src)) => {
                         item.candidates = list.iter().take(20).cloned().collect();
-                        let pick = match kind {
-                            MediaKind::Movie => providers::auto_pick_movie(list),
-                            MediaKind::Tv => providers::auto_pick_tv(list),
+                        let (pick, dur_mismatch) = match item_req.kind {
+                            MediaKind::Movie => movie_picks
+                                .get(&item_req.id)
+                                .copied()
+                                .unwrap_or((providers::auto_pick_movie(list), false)),
+                            MediaKind::Tv => (providers::auto_pick_tv(list), false),
                         };
                         item.error = if list.is_empty() {
                             Some("no_results".into())
                         } else {
                             None
                         };
+                        if let Some(s_name) = src {
+                            item.match_source = (*s_name).into();
+                        }
+                        if dur_mismatch && !item.warnings.iter().any(|w| w == "duration_mismatch") {
+                            item.warnings.push("duration_mismatch".into());
+                        }
                         if let Some(i) = pick {
                             item.chosen = Some(list[i].clone());
                             item.auto_chosen = true;
-                            if *kind == MediaKind::Tv {
-                                chosen_shows.insert(key.clone(), list[i].clone());
+                            if item_req.kind == MediaKind::Tv {
+                                chosen_shows.insert(item_req.key.clone(), list[i].clone());
                             }
                         }
                     }
-                    Some(Err(e)) => item.error = Some(e.to_string()),
+                    Some((Err(e), _)) => item.error = Some(e.to_string()),
                     None => {}
                 }
             }
@@ -1131,27 +1495,52 @@ impl Session {
     }
 
     /// Completes the chosen show and fills in the episode titles of every
-    /// item of that show.
+    /// item of that show (also resolving date-named, absolute-numbered and
+    /// episode-title-only files against the catalog).
     async fn load_episodes(
         session: &tokio::sync::Mutex<Session>,
         client: &Client,
         key: &(MediaKind, String, i32),
         mut show: Candidate,
     ) -> Result<(), ProviderError> {
-        let seasons: Vec<i32> = {
+        let (mut seasons, needs_full_catalog): (Vec<i32>, bool) = {
             let s = session.lock().await;
-            let mut v: Vec<i32> = s
-                .items
-                .iter()
-                .filter(|i| &i.group_key() == key && i.season >= 0)
-                .map(|i| i.season)
-                .collect();
+            let mut v: Vec<i32> = Vec::new();
+            let mut needs_full = false;
+            for i in s.items.iter().filter(|i| &i.group_key() == key) {
+                if i.date.is_some() || i.season < 0 || i.episodes.is_empty() || i.season > 1900 {
+                    needs_full = true;
+                }
+                if i.season >= 0 && i.season <= 200 {
+                    v.push(i.season);
+                }
+            }
+            if v.is_empty() {
+                v.push(1);
+            }
             v.sort_unstable();
             v.dedup();
-            v
+            (v, needs_full)
         };
         let completed = client.complete_tv(&mut show).await;
+        if needs_full_catalog && show.provider == Provider::Tmdb && show.seasons_count > 1 {
+            seasons = (1..=show.seasons_count.min(30) as i32).collect();
+        }
         let list: Result<EpisodeList, ProviderError> = client.episodes(&show, &seasons).await;
+        // Build the catalog once per show outside the item loop (avoids O(items * episodes) cloning).
+        let catalog: Vec<parse::CatalogEpisode> = match &list {
+            Ok(l) => l
+                .titles
+                .iter()
+                .map(|(&(season, episode), title)| parse::CatalogEpisode {
+                    season,
+                    episode,
+                    title: title.clone(),
+                    aired_date: l.dates.get(&(season, episode)).cloned().unwrap_or_default(),
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
         let mut s = session.lock().await;
         for item in s.items.iter_mut().filter(|i| &i.group_key() == key) {
             if item
@@ -1163,11 +1552,24 @@ impl Session {
             }
             match &list {
                 Ok(l) => {
-                    if let Some(date) = &item.date
-                        && let Some((season, ep)) = l.aired.get(date)
-                    {
-                        item.season = *season;
-                        item.episodes = vec![*ep];
+                    let fname = name_of(&item.parts[0].path);
+                    let needs_resolve = item.date.is_some()
+                        || item.season < 0
+                        || item.episodes.is_empty()
+                        || (item.episodes.len() == 1
+                            && !l.titles.contains_key(&(item.season, item.episodes[0])));
+                    if needs_resolve {
+                        let cleaned = parse::clean_episode_title(&fname, &item.title);
+                        if let Some((season, eps)) = parse::resolve_episode_against_catalog(
+                            item.season,
+                            &item.episodes,
+                            item.date.as_deref(),
+                            &cleaned,
+                            &catalog,
+                        ) {
+                            item.season = season;
+                            item.episodes = eps;
+                        }
                     }
                     item.episode_titles = l.titles.clone();
                     item.episode_dates = l.dates.clone();
@@ -1210,6 +1612,8 @@ impl Session {
                         tmdb_id: n.trim().to_string(),
                         tvdb_id: String::new(),
                         release_date: String::new(),
+                        runtime_mins: None,
+                        seasons_count: 0,
                     };
                     client.complete_tv(&mut c).await?;
                     vec![c]
@@ -1360,6 +1764,8 @@ mod tests {
             tmdb_id: id.into(),
             tvdb_id: String::new(),
             release_date: String::new(),
+            runtime_mins: None,
+            seasons_count: 0,
         }
     }
 
@@ -1516,6 +1922,8 @@ mod tests {
             tmdb_id: String::new(),
             tvdb_id: "81189".into(),
             release_date: String::new(),
+            runtime_mins: None,
+            seasons_count: 0,
         });
         it.episode_titles.insert((1, 2), "Uno".into());
         it.episode_titles.insert((1, 3), "Dos".into());

@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 reborn-core = { workspace = true }
+reborn-media = { workspace = true }
 reborn-obfuscate = { workspace = true }
 reborn-par2 = { workspace = true }
 reborn-yenc = { workspace = true }

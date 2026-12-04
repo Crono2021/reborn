@@ -945,6 +945,16 @@ async fn strong_obfuscation_sanitizes_mkv_headers_preserving_tracks_and_clusters
     assert!(!text.contains("Mi.Pelicula.Privada"));
     assert!(!text.contains("mkvmerge"));
     assert!(!text.contains("libebml"));
+    // Streaming probe ran BEFORE MkvSanitizer wiped Segment/Info/Title, so
+    // the coordinator receives the original container title while Usenet never sees it.
+    let probed = out.files[0]
+        .media_info
+        .as_ref()
+        .expect("streaming media_info captured");
+    assert_eq!(
+        probed.container_title,
+        "Mi.Pelicula.Privada.2026.2160p-GROUP"
+    );
     // Tracks, attachments and cluster must be untouched bit-for-bit.
     assert!(
         rebuilt

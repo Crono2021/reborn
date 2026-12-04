@@ -30,6 +30,8 @@ use crate::split::{ConnectionSplit, LimitPermit};
 use bytes::{Buf, Bytes};
 use futures::StreamExt;
 use reborn_core::{ResumableSha256, Sha256State};
+use reborn_media::MediaProbeInfo;
+use reborn_media::probe::StreamProbe;
 use reborn_nntp::{Article, NntpConfig, NntpConnection, NntpError};
 use reborn_nzb::{NzbFile, Segment};
 use reborn_obfuscate::{MkvSanitizer, ObfuscationConfig};
@@ -198,6 +200,9 @@ pub struct FileOutcome {
     pub par2_skipped: bool,
     /// `true` if `par2.max_ram_bytes` capped recovery below the requested %.
     pub par2_capped: bool,
+    /// Technical container header metadata extracted in streaming (before
+    /// container sanitization), if the file was a Matroska/WebM or MP4/MOV.
+    pub media_info: Option<MediaProbeInfo>,
 }
 
 pub struct Engine {
@@ -237,6 +242,7 @@ struct Ctx {
     stop: CancellationToken,
     progress: Arc<Progress>,
     file_id: String,
+    original_name: String,
     publish_name: String,
     /// Random `From:`, Message-ID domain and private obfuscation seed of this job.
     identity: PosterIdentity,
@@ -690,6 +696,7 @@ impl Engine {
             sha256: None,
             status: FileStatus::InProgress,
             resets: 0,
+            media_info: None,
         };
         // One random id per job, persisted through the first
         // file record of the job (reused on retries and resumes).
@@ -765,6 +772,7 @@ impl Engine {
             stop: control.token().child_token(),
             progress: Arc::clone(&progress),
             file_id: rec.file_id.clone(),
+            original_name: rec.original_name.clone(),
             publish_name: rec.publish_name.clone(),
             identity,
             groups,
@@ -790,6 +798,10 @@ impl Engine {
                 .store(segs.len() as u64, Ordering::Relaxed);
             progress.bytes_confirmed.store(rec.size, Ordering::Relaxed);
             let nzb_file = build_nzb_file(&ctx, &segs);
+            let media_info = rec
+                .media_info
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<MediaProbeInfo>(j).ok());
             return Ok(FileOutcome {
                 record: rec,
                 nzb_file,
@@ -798,6 +810,7 @@ impl Engine {
                 par2_volumes: Vec::new(),
                 par2_skipped: false,
                 par2_capped: false,
+                media_info,
             });
         }
 
@@ -940,7 +953,7 @@ impl Engine {
         if let Some(e) = first_error {
             return Err(e);
         }
-        let (sha256, par2_volumes, par2_skipped, par2_capped) = match reader_result {
+        let (sha256, par2_volumes, par2_skipped, par2_capped, media_info) = match reader_result {
             Ok(v) => v,
             Err(e) => return Err(e),
         };
@@ -996,12 +1009,20 @@ impl Engine {
         } else {
             None
         };
+        let media_info_json = media_info
+            .as_ref()
+            .and_then(|m| serde_json::to_string(m).ok());
         let id = ctx.file_id.clone();
         let sha = sha256.clone();
         let segs = self
             .store
             .run(move |s| {
-                s.complete_file_with_par2(&id, &sha, par2_record.as_ref().map(|(r, p)| (*r, p)))?;
+                s.complete_file_with_par2_and_media(
+                    &id,
+                    &sha,
+                    par2_record.as_ref().map(|(r, p)| (*r, p)),
+                    media_info_json.as_deref(),
+                )?;
                 s.segments(&id)
             })
             .await?;
@@ -1021,6 +1042,7 @@ impl Engine {
             par2_volumes,
             par2_skipped,
             par2_capped,
+            media_info,
         })
     }
 }
@@ -1088,7 +1110,7 @@ async fn read_loop(
     job_tx: mpsc::Sender<SegJob>,
     ev_tx: mpsc::UnboundedSender<Event>,
     budget: Arc<Semaphore>,
-) -> Result<(String, Vec<Par2Volume>, bool, bool), TransferError> {
+) -> Result<(String, Vec<Par2Volume>, bool, bool, Option<MediaProbeInfo>), TransferError> {
     let seg_size = ctx.cfg.segment_size;
     let k = rec.confirmed_contiguous.min(ctx.total);
     let k_bytes = (k * seg_size).min(ctx.size);
@@ -1152,6 +1174,19 @@ async fn read_loop(
     let mut reopens = 0u32;
     let mut sanitizer = (ctx.cfg.obfuscation.should_sanitize_media() && opened.start_offset == 0)
         .then(|| MkvSanitizer::new(ctx.identity.obfuscation_seed.media_uid(&ctx.file_id)));
+    // Preserve already-persisted streaming probe metadata across mid-file resumes.
+    let mut persisted_media_info: Option<reborn_media::MediaProbeInfo> = rec
+        .media_info
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok());
+    // Streaming header probe runs BEFORE MkvSanitizer wipes container Title.
+    let mut media_probe = (!ctx.is_in_memory
+        && opened.start_offset == 0
+        && persisted_media_info.is_none())
+    .then(|| {
+        let stem = reborn_media::parse::strip_media_extension(&ctx.original_name);
+        StreamProbe::new(stem)
+    });
 
     // Pipelined multi-threaded SIMD PAR 2.0 encoding overlapped 100% with
     // download and NNTP posting (zero disk, bounded RAM).
@@ -1245,6 +1280,22 @@ async fn read_loop(
                                 .fetch_add(b.len() as u64, Ordering::Relaxed);
                         }
                         raw_pos += b.len() as u64;
+                        if let Some(p) = &mut media_probe {
+                            p.push(&b);
+                            if p.is_done() {
+                                if let Some(info) = p.ready_info() {
+                                    if let Ok(json) = serde_json::to_string(&info) {
+                                        let id = ctx.file_id.clone();
+                                        let _ = ctx
+                                            .store
+                                            .run(move |s| s.set_file_media_info(&id, &json))
+                                            .await;
+                                    }
+                                    persisted_media_info = Some(info);
+                                }
+                                media_probe = None;
+                            }
+                        }
                         if let Some(san) = &mut sanitizer {
                             if san.try_advance_passthrough(b.len()) {
                                 leftover = b;
@@ -1444,7 +1495,16 @@ async fn read_loop(
         },
         None => (Vec::new(), par2_skipped),
     };
-    Ok((sha.finalize_hex(), par2_volumes, par2_skipped, par2_capped))
+    let media_info = media_probe
+        .and_then(StreamProbe::finish)
+        .or(persisted_media_info);
+    Ok((
+        sha.finalize_hex(),
+        par2_volumes,
+        par2_skipped,
+        par2_capped,
+        media_info,
+    ))
 }
 
 /// Zero-disk, zero-copy in-memory [`ByteSource`] streaming a chain of `Bytes`

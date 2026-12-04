@@ -144,9 +144,9 @@ impl ByteSource for HttpByteSource {
             s => return Err(SourceError::Unexpected(format!("HTTP {}", s.as_u16()))),
         };
         let name_hints = NameHints {
-            content_disposition: header_str(&h, CONTENT_DISPOSITION)
-                .as_deref()
-                .and_then(content_disposition_name),
+            content_disposition: h
+                .get(CONTENT_DISPOSITION)
+                .and_then(|v| content_disposition_name_bytes(v.as_bytes())),
             url_path: url_file_name(resp.url()),
         };
         let stream = resp.bytes_stream().map(|r| r.map_err(net_err)).boxed();
@@ -160,8 +160,24 @@ impl ByteSource for HttpByteSource {
     }
 }
 
-/// Decodes `%XX` escapes; `None` if the result is not valid UTF-8.
-fn percent_decode(s: &str) -> Option<String> {
+/// Decodes bytes as UTF-8 when valid, falling back per invalid byte to
+/// ISO-8859-1 (Latin-1) as commonly sent in HTTP `Content-Disposition` headers.
+fn decode_utf8_or_latin1(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for &b in chunk.invalid() {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+/// Decodes `%XX` escapes into raw bytes.
+fn percent_decode_bytes(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -179,12 +195,23 @@ fn percent_decode(s: &str) -> Option<String> {
             i += 1;
         }
     }
-    String::from_utf8(out).ok()
+    out
+}
+
+/// Decodes `%XX` escapes as UTF-8 with ISO-8859-1 fallback.
+fn percent_decode(s: &str) -> Option<String> {
+    Some(decode_utf8_or_latin1(&percent_decode_bytes(s)))
 }
 
 fn non_empty(s: String) -> Option<String> {
     let t = s.trim().to_string();
     (!t.is_empty()).then_some(t)
+}
+
+/// File name from raw `Content-Disposition` header bytes (supports ASCII, raw
+/// UTF-8, and ISO-8859-1 fallback as well as RFC 5987 `filename*=`).
+pub fn content_disposition_name_bytes(v: &[u8]) -> Option<String> {
+    content_disposition_name(&decode_utf8_or_latin1(v))
 }
 
 /// File name from a `Content-Disposition` header value.
@@ -200,10 +227,22 @@ pub fn content_disposition_name(v: &str) -> Option<String> {
             // RFC 5987: charset'lang'percent-encoded
             if let Some((charset, rest)) = val.split_once('\'')
                 && let Some((_, enc)) = rest.split_once('\'')
-                && charset.eq_ignore_ascii_case("utf-8")
-                && let Some(n) = percent_decode(enc).and_then(non_empty)
             {
-                return Some(n);
+                let decoded = if charset.eq_ignore_ascii_case("utf-8") {
+                    percent_decode(enc)
+                } else if charset.eq_ignore_ascii_case("iso-8859-1")
+                    || charset.eq_ignore_ascii_case("latin1")
+                    || charset.eq_ignore_ascii_case("latin-1")
+                    || charset.eq_ignore_ascii_case("windows-1252")
+                {
+                    let raw = percent_decode_bytes(enc);
+                    Some(raw.into_iter().map(|b| b as char).collect())
+                } else {
+                    None
+                };
+                if let Some(n) = decoded.and_then(non_empty) {
+                    return Some(n);
+                }
             }
         } else if k == "filename" {
             plain = non_empty(val.trim_matches('"').to_string());
@@ -240,6 +279,28 @@ mod tests {
         );
         assert_eq!(content_disposition_name("inline"), None);
         assert_eq!(content_disposition_name("attachment; filename=\"\""), None);
+        // Raw Latin-1 / ISO-8859-1 bytes in filename= header
+        assert_eq!(
+            content_disposition_name_bytes(b"attachment; filename=\"Alien Naci\xf3n (1988).mkv\"")
+                .as_deref(),
+            Some("Alien Nación (1988).mkv")
+        );
+        // Raw UTF-8 bytes in filename= header
+        assert_eq!(
+            content_disposition_name_bytes(
+                "attachment; filename=\"Atmósfera cero (1981).mkv\"".as_bytes()
+            )
+            .as_deref(),
+            Some("Atmósfera cero (1981).mkv")
+        );
+        // RFC 5987 ISO-8859-1 filename*=
+        assert_eq!(
+            content_disposition_name(
+                "attachment; filename*=ISO-8859-1''Conan%2C%20el%20b%E1rbaro.mkv"
+            )
+            .as_deref(),
+            Some("Conan, el bárbaro.mkv")
+        );
     }
 
     #[test]

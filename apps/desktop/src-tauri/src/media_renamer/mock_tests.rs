@@ -329,3 +329,98 @@ async fn scan_identify_and_rename_end_to_end() {
     );
     assert!(!root.join("Dune.2021.1080p.mkv").exists());
 }
+
+#[tokio::test]
+async fn extensionless_random_mkv_spanish_season_and_persistent_history() {
+    let m = MetadataMock::start().await;
+    let c = client(&m, Some(MOCK_TMDB_KEY), Some(MOCK_TVDB_KEY));
+    let dir = tempfile::tempdir().expect("tmp");
+    let root = dir.path();
+    let history_path = root.join("renamer-history.jsonl");
+
+    // Build a minimal real Matroska header with Segment/Info/Title = "Alien (1979)"
+    // saved under a completely random EXTENSIONLESS filename!
+    let mut mkv = Vec::new();
+    fn ebml_el(id: u32, body: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        let b = id.to_be_bytes();
+        let skip = b.iter().position(|&x| x != 0).unwrap_or(3);
+        v.extend_from_slice(&b[skip..]);
+        v.push(0x01);
+        v.extend_from_slice(&(body.len() as u64).to_be_bytes()[1..]);
+        v.extend_from_slice(body);
+        v
+    }
+    let info = ebml_el(0x1549_A966, &ebml_el(0x7BA9, b"Alien (1979)"));
+    let tracks = ebml_el(
+        0x1654_AE6B,
+        &ebml_el(
+            0xAE,
+            &[
+                ebml_el(0x83, &1u64.to_be_bytes()),
+                ebml_el(0x86, b"V_MPEG4/ISO/AVC"),
+                ebml_el(
+                    0xE0,
+                    &[
+                        ebml_el(0xB0, &1920u64.to_be_bytes()),
+                        ebml_el(0xBA, &1080u64.to_be_bytes()),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        ),
+    );
+    mkv.extend(ebml_el(0x1A45_DFA3, &ebml_el(0x4282, b"matroska")));
+    mkv.extend(ebml_el(0x1853_8067, &[info, tracks].concat()));
+
+    std::fs::write(root.join("k9x4m2p8q1z7a0b3"), &mkv).expect("write extensionless mkv");
+    std::fs::create_dir_all(root.join("Breaking Bad/Temporada 1")).expect("mkdir");
+    std::fs::write(root.join("Breaking Bad/Temporada 1/02.mkv"), b"ep").expect("write ep");
+
+    let session = tokio::sync::Mutex::new(Session::with_history(history_path.clone()));
+    assert_eq!(
+        session
+            .lock()
+            .await
+            .scan(&[root.to_path_buf()], ScanMode::Auto),
+        2
+    );
+    let ids: Vec<u32> = session.lock().await.views().iter().map(|v| v.id).collect();
+    Session::identify(&session, &c, &ids)
+        .await
+        .expect("identify");
+
+    let views = session.lock().await.views();
+    let alien = views
+        .iter()
+        .find(|v| v.original == "k9x4m2p8q1z7a0b3")
+        .expect("random extensionless mkv");
+    assert_eq!(alien.status, Status::Ready);
+    assert_eq!(alien.match_source, "container_title");
+    assert_eq!(
+        alien.proposed.as_deref(),
+        Some("Alien, el octavo pasajero (1979) [tmdbid=348] 1080p (h264) (0,00 G).mkv")
+    );
+
+    let bb = views
+        .iter()
+        .find(|v| v.kind == MediaKind::Tv)
+        .expect("spanish season tv");
+    assert_eq!(bb.season, 1);
+    assert_eq!(bb.episodes, vec![2]);
+    assert_eq!(bb.status, Status::Ready);
+
+    let report = session.lock().await.rename(&ids);
+    assert_eq!(report.renamed, 2);
+    assert!(
+        root.join("Alien, el octavo pasajero (1979) [tmdbid=348] 1080p (h264) (0,00 G).mkv")
+            .exists()
+    );
+
+    // Persistent history survives even after clearing the in-memory session
+    session.lock().await.clear();
+    let hist = session.lock().await.history(10);
+    assert_eq!(hist.len(), 2);
+    assert!(hist.iter().all(|h| h.action == "rename"));
+}

@@ -94,6 +94,10 @@ CREATE TABLE par2_sets (
     PRIMARY KEY (parent_file_id, parent_resets)
 );
 "#,
+    // Streaming container probe metadata captured before sanitization.
+    r#"
+ALTER TABLE files ADD COLUMN media_info TEXT;
+"#,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -126,6 +130,7 @@ pub struct FileRecord {
     pub sha256: Option<String>,
     pub status: FileStatus,
     pub resets: u32,
+    pub media_info: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,7 +369,7 @@ impl CheckpointStore {
         let row = conn
             .query_row(
                 "SELECT file_id, job_id, file_index, original_name, original_path, publish_name, size, segment_size,
-                        total_segments, validators, confirmed_contiguous, sha_state, crc_state, sha256, status, resets
+                        total_segments, validators, confirmed_contiguous, sha_state, crc_state, sha256, status, resets, media_info
                  FROM files WHERE file_id = ?1",
                 [file_id],
                 |r| {
@@ -385,6 +390,7 @@ impl CheckpointStore {
                         r.get::<_, Option<String>>(13)?,
                         r.get::<_, String>(14)?,
                         r.get::<_, i64>(15)?,
+                        r.get::<_, Option<String>>(16)?,
                     ))
                 },
             )
@@ -416,6 +422,7 @@ impl CheckpointStore {
             sha256: r.13,
             status: FileStatus::parse(&r.14)?,
             resets: r.15 as u32,
+            media_info: r.16,
         }))
     }
 
@@ -508,8 +515,22 @@ impl CheckpointStore {
         Ok(())
     }
 
+    /// Persists streaming container probe metadata early (as soon as headers
+    /// are parsed) so a mid-file crash or Range resume never loses it.
+    pub fn set_file_media_info(
+        &self,
+        file_id: &str,
+        media_info_json: &str,
+    ) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE files SET media_info = ?2, updated_at = ?3 WHERE file_id = ?1",
+            params![file_id, media_info_json, now()],
+        )?;
+        Ok(())
+    }
+
     pub fn complete_file(&self, file_id: &str, sha256: &str) -> Result<(), StoreError> {
-        self.complete_file_with_par2(file_id, sha256, None)
+        self.complete_file_with_par2_and_media(file_id, sha256, None, None)
     }
 
     /// Atomically marks `file_id` complete and (optionally) records its planned
@@ -520,6 +541,16 @@ impl CheckpointStore {
         file_id: &str,
         sha256: &str,
         par2: Option<(u32, &Par2SetRecord)>,
+    ) -> Result<(), StoreError> {
+        self.complete_file_with_par2_and_media(file_id, sha256, par2, None)
+    }
+
+    pub fn complete_file_with_par2_and_media(
+        &self,
+        file_id: &str,
+        sha256: &str,
+        par2: Option<(u32, &Par2SetRecord)>,
+        media_info_json: Option<&str>,
     ) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -536,9 +567,10 @@ impl CheckpointStore {
         }
         let t = now();
         tx.execute(
-            "UPDATE files SET status = 'complete', sha256 = ?2, confirmed_contiguous = total_segments, updated_at = ?3
+            "UPDATE files SET status = 'complete', sha256 = ?2, confirmed_contiguous = total_segments,
+                media_info = COALESCE(?3, media_info), updated_at = ?4
              WHERE file_id = ?1",
-            params![file_id, sha256, t],
+            params![file_id, sha256, media_info_json, t],
         )?;
         if let Some((parent_resets, set)) = par2 {
             let json = serde_json::to_string(&set.volume_file_ids)
@@ -617,7 +649,7 @@ impl CheckpointStore {
         tx.execute("DELETE FROM par2_sets WHERE parent_file_id = ?1", [file_id])?;
         tx.execute(
             "UPDATE files SET confirmed_contiguous = 0, sha_state = NULL, crc_state = NULL, sha256 = NULL,
-                validators = NULL, status = 'in_progress', resets = resets + 1, updated_at = ?2 WHERE file_id = ?1",
+                validators = NULL, media_info = NULL, status = 'in_progress', resets = resets + 1, updated_at = ?2 WHERE file_id = ?1",
             params![file_id, t],
         )?;
         tx.commit()?;
@@ -768,6 +800,7 @@ mod tests {
             sha256: None,
             status: FileStatus::InProgress,
             resets: 0,
+            media_info: None,
         }
     }
 
@@ -880,10 +913,28 @@ mod tests {
             Migrations::new(vec![M::up(MIGRATIONS[0])])
                 .to_latest(&mut conn)
                 .unwrap();
+            let r = rec();
+            let path_json = serde_json::to_string(&r.original_path).unwrap();
+            conn.execute(
+                "INSERT INTO files (file_id, job_id, file_index, original_name, original_path, publish_name,
+                                    size, segment_size, total_segments, status, resets, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'in_progress', 0, 0, 0)",
+                params![
+                    r.file_id,
+                    r.job_id,
+                    r.file_index as i64,
+                    r.original_name,
+                    path_json,
+                    r.publish_name,
+                    r.size as i64,
+                    r.segment_size as i64,
+                    r.total_segments as i64,
+                ],
+            )
+            .unwrap();
             let s = CheckpointStore {
                 conn: Arc::new(Mutex::new(conn)),
             };
-            s.get_or_create_file(&rec()).unwrap();
             s.plan_segment("f1", &seg(0, "m0@x")).unwrap();
         }
         let s = CheckpointStore::open(&p).unwrap();

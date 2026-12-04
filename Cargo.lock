@@ -1802,6 +1802,7 @@ dependencies = [
  "mime_guess",
  "reborn-core",
  "reborn-indexers",
+ "reborn-media",
  "reborn-nzb",
  "reborn-protocol",
  "reborn-provider-alldebrid",
@@ -1854,6 +1855,15 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "reborn-media"
+version = "0.1.11"
+dependencies = [
+ "regex",
+ "serde",
+ "tempfile",
 ]
 
 [[package]]
@@ -1978,6 +1988,7 @@ dependencies = [
  "futures",
  "memory-stats",
  "reborn-core",
+ "reborn-media",
  "reborn-nntp",
  "reborn-nzb",
  "reborn-obfuscate",

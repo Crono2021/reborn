@@ -92,9 +92,9 @@ impl Store {
             (Wanted::Title { kind, id }, Fetched::Title(t)) => {
                 c.execute(
                     "INSERT OR REPLACE INTO tmdb_meta
-                        (kind, tmdb_id, status, title, year, overview, poster_path, attempts, fetched_at, retry_at)
-                     VALUES (?1, ?2, 'ok', ?3, ?4, ?5, ?6, 0, ?7, NULL)",
-                    params![kind.as_str(), id, t.title, t.year, t.overview, t.poster_path, now],
+                        (kind, tmdb_id, status, title, year, overview, poster_path, runtime_mins, attempts, fetched_at, retry_at)
+                     VALUES (?1, ?2, 'ok', ?3, ?4, ?5, ?6, ?7, 0, ?8, NULL)",
+                    params![kind.as_str(), id, t.title, t.year, t.overview, t.poster_path, t.runtime_mins, now],
                 )?;
             }
             (
