@@ -148,7 +148,9 @@ enum CoordCmd {
 enum Setup {
     /// Store and validate the AllDebrid API key (get it at alldebrid.com/apikeys).
     Alldebrid,
-    /// Add or replace a Usenet server profile and make it active.
+    /// Add or replace a Usenet server profile (up to 5). Upload accounts
+    /// become the main publishing profile; download accounts are used for
+    /// NZB sources and to check uploads.
     Usenet {
         #[arg(long, default_value = "main")]
         name: String,
@@ -174,7 +176,27 @@ enum Setup {
         usage_percent: u8,
         #[arg(long, default_value = "700 KiB")]
         segment_size: ByteSize,
+        /// What the account is used for: upload, download or both.
+        #[arg(long, value_enum, default_value_t = RoleArg::Both)]
+        role: RoleArg,
     },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum RoleArg {
+    Upload,
+    Download,
+    Both,
+}
+
+impl From<RoleArg> for reborn_worker::config::UsenetRole {
+    fn from(r: RoleArg) -> Self {
+        match r {
+            RoleArg::Upload => Self::Upload,
+            RoleArg::Download => Self::Download,
+            RoleArg::Both => Self::Both,
+        }
+    }
 }
 
 fn prompt_secret(label: &str) -> Result<Secret, String> {
@@ -240,8 +262,10 @@ async fn run(cli: Cli) -> Result<(), String> {
                     connections,
                     usage_percent,
                     segment_size,
+                    role,
                 },
         } => {
+            let role = reborn_worker::config::UsenetRole::from(role);
             let profile = UsenetProfile {
                 name: name.clone(),
                 host,
@@ -253,10 +277,30 @@ async fn run(cli: Cli) -> Result<(), String> {
                 newsgroups: vec![group],
                 segment_size,
                 ca_pem: None,
+                role: Some(role),
             };
+            // Older entries without a role keep the one they had.
+            let inferred: Vec<_> = config
+                .usenet_profiles
+                .iter()
+                .map(|p| config.role_of(p))
+                .collect();
+            for (p, r) in config.usenet_profiles.iter_mut().zip(inferred) {
+                p.role = p.role.or(r);
+            }
             config.usenet_profiles.retain(|p| p.name != name);
             config.usenet_profiles.push(profile);
-            config.active_usenet_profile = Some(name.clone());
+            if role.uploads() {
+                config.active_usenet_profile = Some(name.clone());
+            }
+            if role.downloads()
+                && config
+                    .source_usenet_profile
+                    .as_ref()
+                    .is_none_or(|s| !config.usenet_profiles.iter().any(|p| &p.name == s))
+            {
+                config.source_usenet_profile = Some(name.clone());
+            }
             config.validate().map_err(|e| e.to_string())?;
             // A password already given through the environment
             // (`REBORN_USENET_<NAME>_PASSWORD[_FILE]`) is used as is: not

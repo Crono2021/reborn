@@ -72,6 +72,9 @@ impl Default for NzbFetch {
 /// NNTP-backed source for one already parsed NZB file.
 pub struct NzbByteSource {
     config: NntpConfig,
+    /// Other download accounts, asked (in order) for articles `config`
+    /// does not have.
+    fallbacks: Arc<Vec<NntpConfig>>,
     segments: Arc<Vec<Segment>>,
     size: u64,
     name: String,
@@ -89,6 +92,16 @@ impl NzbByteSource {
         config: NntpConfig,
         file: NzbFile,
     ) -> Result<(Self, u64, String), SourceError> {
+        Self::inspect_with_fallbacks(config, Vec::new(), file).await
+    }
+
+    /// Like [`Self::inspect`], asking `fallbacks` (other download accounts,
+    /// often other backbones) for articles the main account lacks.
+    pub async fn inspect_with_fallbacks(
+        config: NntpConfig,
+        fallbacks: Vec<NntpConfig>,
+        file: NzbFile,
+    ) -> Result<(Self, u64, String), SourceError> {
         let mut segments = file.segments;
         segments.sort_by_key(|s| s.number);
         let first = segments
@@ -97,7 +110,15 @@ impl NzbByteSource {
         let mut conn = NntpConnection::connect(&config)
             .await
             .map_err(map_nntp_error)?;
-        let part = read_part(&mut conn, &config, first).await?;
+        let part = match read_part(&mut conn, &config, first).await {
+            Err(SourceError::Gone(why)) => {
+                let body = from_fallbacks(&fallbacks, &first.message_id)
+                    .await
+                    .ok_or(SourceError::Gone(why))?;
+                decode_segment(first, &body)?
+            }
+            r => r?,
+        };
         conn.quit().await;
         reborn_yenc::validate_name(&part.name)
             .map_err(|_| SourceError::Unexpected("invalid yEnc file name".into()))?;
@@ -115,6 +136,7 @@ impl NzbByteSource {
         let size = part.file_size;
         let source = Self {
             config,
+            fallbacks: Arc::new(fallbacks),
             segments: Arc::new(segments),
             size,
             name: name.clone(),
@@ -147,6 +169,7 @@ impl ByteSource for NzbByteSource {
         config.io_timeout_secs = config.io_timeout_secs.min(DOWNLOAD_IO_TIMEOUT_SECS);
         let pool = Arc::new(ConnPool {
             config,
+            fallbacks: Arc::clone(&self.fallbacks),
             idle: Mutex::new(Vec::new()),
             split: self.fetch.split.clone(),
         });
@@ -340,6 +363,7 @@ struct Pooled {
 /// together never exceed the account's limit.
 struct ConnPool {
     config: NntpConfig,
+    fallbacks: Arc<Vec<NntpConfig>>,
     idle: Mutex<Vec<Pooled>>,
     split: Option<Arc<ConnectionSplit>>,
 }
@@ -455,6 +479,11 @@ async fn fetch_batch(
                 pool.reconnect(&mut pooled).await.map_err(map_nntp_error)?;
                 body = pooled.conn.body(&segment.message_id).await;
             }
+            if matches!(body, Err(NntpError::NotFound))
+                && let Some(b) = from_fallbacks(&pool.fallbacks, &segment.message_id).await
+            {
+                body = Ok(b);
+            }
             // On error `pooled` is dropped: it may be mid-response.
             let body = body.map_err(map_nntp_error)?;
             parts.push(decode_segment(segment, &body)?);
@@ -462,6 +491,24 @@ async fn fetch_batch(
         pool.put(pooled).await;
         return Ok(parts);
     }
+}
+
+/// Asks each fallback account, in order, for one article the main account
+/// lacks (one short-lived connection per account: only paid for missing
+/// articles). Errors on a fallback just move on to the next one.
+async fn from_fallbacks(fallbacks: &[NntpConfig], message_id: &str) -> Option<Vec<u8>> {
+    for cfg in fallbacks {
+        let Ok(mut conn) = NntpConnection::connect(cfg).await else {
+            continue;
+        };
+        let body = conn.body(message_id).await;
+        conn.quit().await;
+        if let Ok(b) = body {
+            tracing::debug!("article found on a fallback download account");
+            return Some(b);
+        }
+    }
+    None
 }
 
 fn quoted_subject_name(subject: &str) -> Option<String> {

@@ -406,7 +406,8 @@ pub struct UploadVerification {
     /// The download account is a different server from the upload one, so
     /// the check also proves propagation.
     pub cross_server: bool,
-    /// Wall time the check took, in milliseconds.
+    /// Time the job waited for the check once posting ended, in
+    /// milliseconds (most of the check runs while posting).
     pub elapsed_ms: u64,
 }
 

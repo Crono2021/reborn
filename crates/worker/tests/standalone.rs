@@ -38,6 +38,7 @@ async fn env(schedule: schedule::SchedulePolicy) -> Env {
         newsgroups: vec!["alt.binaries.test".into()],
         segment_size: ByteSize(100_000),
         ca_pem: None,
+        role: None,
     });
     cfg.active_usenet_profile = Some("main".into());
     cfg.schedule = schedule;
@@ -55,6 +56,7 @@ async fn env(schedule: schedule::SchedulePolicy) -> Env {
         policy: NetPolicy::LOCAL_TESTING,
         retry_base: Duration::from_millis(10),
         schedule_tick: Duration::from_millis(50),
+        ..Default::default()
     };
     Env {
         _dir: dir,
@@ -369,4 +371,113 @@ async fn wrong_announced_size_uses_the_server_size() {
         .await
         .unwrap();
     assert_eq!(d.sha256, synthetic::sha256_hex(71, size));
+}
+
+/// Worker with an upload-only account and, optionally, a separate
+/// download-only account on another server.
+async fn env_roles(with_download: bool) -> (Env, Option<MockNntp>) {
+    let mut e = env(Default::default()).await;
+    let check = if with_download {
+        Some(MockNntp::start(MockNntpConfig::default()).await)
+    } else {
+        None
+    };
+    let mut cfg = e.ctx.config.clone();
+    cfg.usenet_profiles[0].role = Some(config::UsenetRole::Upload);
+    if let Some(m) = &check {
+        cfg.usenet_profiles.push(UsenetProfile {
+            name: "check".into(),
+            host: "127.0.0.1".into(),
+            port: m.addr.port(),
+            tls: false,
+            username: Some("user".into()),
+            max_connections: 4,
+            usage_percent: 100,
+            newsgroups: vec![],
+            segment_size: ByteSize(100_000),
+            ca_pem: None,
+            role: Some(config::UsenetRole::Download),
+        });
+        e.ctx
+            .secrets
+            .set(&names::usenet_password("check"), &Secret::new("pass"))
+            .unwrap();
+    }
+    cfg.validate().unwrap();
+    let overrides = e.ctx.overrides.clone();
+    let paths = e.ctx.paths.clone();
+    e.ctx = WorkerContext::open(paths, cfg, Arc::clone(&e.ctx.secrets)).unwrap();
+    e.ctx.overrides = Overrides {
+        verify_grace: Some(vec![Duration::from_millis(10)]),
+        verify_min_age: Some(Duration::ZERO),
+        ..overrides
+    };
+    (e, check)
+}
+
+fn add_link(e: &Env, link: &str, size: u64, seed: u64) {
+    let url = e
+        .origin
+        .add(link.rsplit('/').next().unwrap(), FileSpec::new(size, seed));
+    e.ad.add_link(
+        link,
+        MockLink {
+            filename: "Clip.mkv".into(),
+            size,
+            download_urls: vec![url],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+}
+
+#[tokio::test]
+async fn a_separate_download_account_checks_uploads_in_the_background() {
+    let (e, check) = env_roles(true).await;
+    let check = check.unwrap();
+    add_link(&e, "https://hoster.example/roles", 650_000, 12);
+    let r = e
+        .ctx
+        .run_link(
+            "https://hoster.example/roles",
+            &TransferControl::new(),
+            None,
+            3,
+        )
+        .await
+        .unwrap();
+    let v = r
+        .outcome
+        .verification
+        .expect("checked on the download account");
+    let total: u64 = r
+        .outcome
+        .nzb
+        .files
+        .iter()
+        .map(|f| f.segments.len() as u64)
+        .sum();
+    // The check server is another "backbone" the articles have not reached:
+    // they are found on the upload server, so nothing is reposted.
+    assert_eq!((v.checked, v.not_propagated, v.lost), (total, total, 0));
+    assert!(v.cross_server);
+    assert_eq!(check.article_count(), 0, "download accounts never post");
+    assert_eq!(e.nntp.article_count() as u64, total);
+}
+
+#[tokio::test]
+async fn without_a_download_account_there_is_no_check() {
+    let (e, _) = env_roles(false).await;
+    add_link(&e, "https://hoster.example/nocheck", 300_000, 13);
+    let r = e
+        .ctx
+        .run_link(
+            "https://hoster.example/nocheck",
+            &TransferControl::new(),
+            None,
+            3,
+        )
+        .await
+        .unwrap();
+    assert!(r.outcome.verification.is_none());
 }

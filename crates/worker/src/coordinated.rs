@@ -513,7 +513,12 @@ pub async fn run_loop(
                     source_id: observer.source_id.lock().unwrap().clone(),
                     bytes_downloaded: observer.totals().bytes_downloaded,
                     bytes_uploaded: observer.totals().bytes_uploaded,
-                    verification: None,
+                    verification: r.outcome.verification.map(|v| proto::UploadVerification {
+                        checked: v.checked,
+                        not_propagated: v.not_propagated,
+                        cross_server: v.cross_server,
+                        elapsed_ms: v.waited_ms,
+                    }),
                 };
                 // Completion is idempotent on the coordinator: retry on network errors.
                 let mut sent = false;

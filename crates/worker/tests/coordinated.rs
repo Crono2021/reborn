@@ -75,6 +75,7 @@ async fn worker(
         newsgroups: vec!["alt.binaries.test".into()],
         segment_size: ByteSize(100_000),
         ca_pem: None,
+        role: None,
     });
     cfg.active_usenet_profile = Some("main".into());
     cfg.limits.buffer_budget = ByteSize(4 * 1024 * 1024);
@@ -91,6 +92,7 @@ async fn worker(
         policy: NetPolicy::LOCAL_TESTING,
         retry_base: Duration::from_millis(10),
         schedule_tick: Duration::from_millis(100),
+        ..Default::default()
     };
     let enr = c
         .store
