@@ -11,6 +11,7 @@ pub mod nzb_source;
 pub mod runner;
 pub mod schedule;
 pub mod secrets;
+pub mod service;
 pub mod status;
 
 pub use config::{Paths, UsenetProfile, WorkerConfig};

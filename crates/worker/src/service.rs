@@ -1,0 +1,429 @@
+//! Local worker controls shared by the desktop and browser interfaces.
+
+use crate::config::{Paths, SourceKind, UsenetProfile};
+use crate::runner::{self, RunObserver, WorkerContext};
+use crate::secrets::{LayeredStore, SecretStore, names};
+use crate::{WorkerConfig, coordinated};
+use reborn_core::Secret;
+use reborn_transfer::ProgressSnapshot;
+use serde::Serialize;
+use std::sync::Arc;
+use tokio::sync::{Mutex, RwLock};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+pub type Res<T> = Result<T, String>;
+
+const DEFAULT_COORDINATOR: Option<&str> = option_env!("REBORN_DEFAULT_COORDINATOR");
+
+pub struct LocalService {
+    paths: Paths,
+    secrets: Arc<LayeredStore>,
+    ctx: RwLock<Arc<WorkerContext>>,
+    operations: Mutex<Lifecycle>,
+    worker_observer: Arc<Mutex<Option<Arc<RunObserver>>>>,
+    worker_error: Arc<Mutex<Option<String>>>,
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    worker: Option<RunningWorker>,
+    closed: bool,
+}
+
+struct RunningWorker {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl Lifecycle {
+    fn running(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|w| !w.task.is_finished() && !w.stop.is_cancelled())
+    }
+
+    async fn stop(&mut self) {
+        if let Some(worker) = &mut self.worker {
+            worker.stop.cancel();
+            // Keep the handle in place while awaiting so a cancelled caller
+            // cannot leave a previous loop running behind a subsequent start.
+            let _ = (&mut worker.task).await;
+        }
+        self.worker = None;
+    }
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    reborn_core::redact(&e.to_string())
+}
+
+impl LocalService {
+    pub fn new() -> Res<Self> {
+        let paths = Paths::resolve().map_err(err)?;
+        let config = WorkerConfig::load(&paths.config_file).map_err(err)?;
+        let secrets = Arc::new(LayeredStore::system());
+        let ctx = WorkerContext::open(paths, config, secrets.clone()).map_err(err)?;
+        Ok(Self::from_context(ctx, secrets))
+    }
+
+    pub fn from_context(ctx: WorkerContext, secrets: Arc<LayeredStore>) -> Self {
+        ctx.status.want_nick(ctx.config.nick.clone());
+        Self {
+            paths: ctx.paths.clone(),
+            secrets,
+            ctx: RwLock::new(Arc::new(ctx)),
+            operations: Mutex::default(),
+            worker_observer: Arc::default(),
+            worker_error: Arc::default(),
+        }
+    }
+
+    pub fn secrets(&self) -> Arc<LayeredStore> {
+        Arc::clone(&self.secrets)
+    }
+
+    pub async fn auto_start(&self) -> Res<()> {
+        let mut lifecycle = self.operations.lock().await;
+        let ctx = self.ctx.read().await.clone();
+        if self.readiness(&ctx)?.complete() {
+            self.start_worker(&mut lifecycle, ctx).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) {
+        let mut lifecycle = self.operations.lock().await;
+        lifecycle.closed = true;
+        lifecycle.stop().await;
+    }
+
+    /// Starts the coordinator pull loop if it is not running.
+    async fn start_worker(&self, lifecycle: &mut Lifecycle, ctx: Arc<WorkerContext>) -> Res<()> {
+        if lifecycle.closed {
+            return Err("worker service is shutting down".into());
+        }
+        if lifecycle.running() {
+            return Ok(());
+        }
+        lifecycle.stop().await;
+        let client = Arc::new(coordinated::client_for(&ctx).map_err(err)?);
+        let stop = CancellationToken::new();
+        *self.worker_error.lock().await = None;
+        let obs = Arc::clone(&self.worker_observer);
+        let werr = Arc::clone(&self.worker_error);
+        let task_stop = stop.clone();
+        let task = tokio::spawn(async move {
+            let result = coordinated::run_loop(
+                ctx,
+                client,
+                task_stop,
+                Default::default(),
+                Some(Arc::clone(&obs)),
+            )
+            .await;
+            *obs.lock().await = None;
+            if let Err(e) = result {
+                *werr.lock().await = Some(err(e));
+            }
+        });
+        lifecycle.worker = Some(RunningWorker { stop, task });
+        Ok(())
+    }
+
+    /// Restarts the loop after an account or coordinator change.
+    async fn restart_worker(&self, lifecycle: &mut Lifecycle) -> Res<()> {
+        let was_running = lifecycle.running();
+        lifecycle.stop().await;
+        let ctx = self.ctx.read().await.clone();
+        if was_running || self.readiness(&ctx)?.complete() {
+            self.start_worker(lifecycle, ctx).await?;
+        }
+        Ok(())
+    }
+    /// Rebuilds the context after a configuration change; live limits are
+    /// applied to the shared limiters so running transfers pick them up.
+    async fn reload(&self, config: WorkerConfig) -> Res<()> {
+        let old = self.ctx.read().await.clone();
+        let mut ctx =
+            WorkerContext::open(self.paths.clone(), config, self.secrets.clone()).map_err(err)?;
+        ctx.config.save(&self.paths.config_file).map_err(err)?;
+        old.limits.download.set_rate(ctx.config.limits.download);
+        old.limits.upload.set_rate(ctx.config.limits.upload);
+        ctx.overrides = old.overrides.clone();
+        // keep the same limiter objects so running transfers follow changes
+        ctx.limits = Arc::clone(&old.limits);
+        ctx.scheduler = Arc::clone(&old.scheduler);
+        ctx.job_slots = Arc::clone(&old.job_slots); // takes effect on restart
+        ctx.status = Arc::clone(&old.status);
+        ctx.scheduler.lock().await.policy = ctx.config.schedule.clone();
+        // a new nick is shared with the coordinator on the next contact
+        ctx.status.want_nick(ctx.config.nick.clone());
+        *self.ctx.write().await = Arc::new(ctx);
+        Ok(())
+    }
+
+    /// What is configured, from the config and the secret store.
+    fn readiness(&self, ctx: &WorkerContext) -> Res<Readiness> {
+        let has = |name: &str| -> Res<bool> { Ok(ctx.secrets.get(name).map_err(err)?.is_some()) };
+        let profile_ready = |p: Option<&UsenetProfile>| -> Res<bool> {
+            Ok(match p {
+                Some(p) => p.username.is_none() || has(&names::usenet_password(&p.name))?,
+                None => false,
+            })
+        };
+        let alldebrid = has(names::ALLDEBRID_API_KEY)?;
+        let destination = profile_ready(ctx.config.active_profile())?;
+        let source_usenet = profile_ready(ctx.config.source_profile())?;
+        let source = match ctx.config.source {
+            Some(SourceKind::Alldebrid) => alldebrid,
+            Some(SourceKind::Usenet) => source_usenet,
+            None => alldebrid || source_usenet,
+        };
+        let joined = ctx.config.coordinator.enabled
+            && ctx.config.coordinator.worker_id.is_some()
+            && has(names::COORDINATOR_TOKEN)?;
+        Ok(Readiness {
+            alldebrid,
+            source,
+            destination,
+            joined,
+        })
+    }
+
+    pub async fn overview(&self) -> Res<Overview> {
+        let ctx = self.ctx.read().await.clone();
+        let ready = self.readiness(&ctx)?;
+        let avail = ctx.availability().await;
+        let usage = serde_json::to_value(&ctx.scheduler.lock().await.counters).map_err(err)?;
+        let running = self.operations.lock().await.running();
+        let observer = self.worker_observer.lock().await.clone();
+        let job = observer.as_ref().map(|o| o.totals());
+        let current_file = observer
+            .as_ref()
+            .and_then(|o| o.files.lock().unwrap().first().map(|(n, _)| n.clone()));
+        let status = ctx.status.snapshot();
+        // Refresh the premium expiry in the background, at most every 6 h.
+        let stale = status
+            .premium_checked_at
+            .is_none_or(|t| reborn_core::now_unix() - t > PREMIUM_REFRESH_SECS);
+        if ready.alldebrid && ctx.config.accepts_hoster_links() && stale {
+            // mark as checked now so concurrent polls do not start more checks
+            ctx.status
+                .set_premium(status.premium.unwrap_or(false), status.premium_until);
+            let c = Arc::clone(&ctx);
+            tokio::spawn(async move {
+                if let Ok(a) = runner::check_alldebrid(&c).await {
+                    c.status.set_premium(a.is_premium, a.premium_until);
+                }
+            });
+        }
+        Ok(Overview {
+            alldebrid_configured: ready.alldebrid,
+            source: ctx.config.source,
+            source_configured: ready.source,
+            destination_configured: ready.destination,
+            coordinator_joined: ready.joined,
+            keyring_available: self.secrets.keyring_available(),
+            coordinator_url: ctx.config.coordinator.url.clone(),
+            default_coordinator_url: DEFAULT_COORDINATOR,
+            worker_running: running,
+            worker_error: self.worker_error.lock().await.clone(),
+            connections_open: job.map_or(0, |j| j.connections_open),
+            worker_job: job,
+            current_file,
+            availability: serde_json::to_value(&avail).map_err(err)?,
+            usage,
+            language: ctx.config.language.clone(),
+            setup_complete: ready.complete(),
+            bytes_down_total: ctx.limits.download.total(),
+            bytes_up_total: ctx.limits.upload.total(),
+            connections_max: ctx.config.active_profile().map_or(0, |p| p.connections()),
+            update_available: crate::status::update_available(status.network.as_ref()),
+            status,
+            app_version: crate::status::APP_VERSION,
+        })
+    }
+
+    /// Collaborators, ranking and catalog progress. `None` when not joined to a
+    /// coordinator or when the coordinator is older. The nick is shared first
+    /// if the coordinator does not have it yet.
+    pub async fn network_community(&self) -> Res<Option<reborn_protocol::CommunityOverview>> {
+        let ctx = self.ctx.read().await.clone();
+        if !ctx.config.coordinator.enabled {
+            return Ok(None);
+        }
+        let client = coordinated::client_for(&ctx).map_err(err)?;
+        if let Some(id) = &ctx.config.coordinator.worker_id
+            && let Err(e) = coordinated::sync_nick(&client, &ctx.status, id).await
+        {
+            tracing::debug!(error = %e, "nick not shared yet");
+        }
+        client.community().await.map_err(err)
+    }
+
+    pub async fn get_config(&self) -> Res<WorkerConfig> {
+        Ok(self.ctx.read().await.config.clone())
+    }
+
+    /// Saves the configuration. With `restart`, the worker is restarted so it
+    /// uses new accounts right away (it only reads them when it starts).
+    pub async fn save_config(&self, config: WorkerConfig, restart: Option<bool>) -> Res<()> {
+        let mut lifecycle = self.operations.lock().await;
+        config.validate().map_err(err)?;
+        self.reload(config).await?;
+        if restart.unwrap_or(false) {
+            self.restart_worker(&mut lifecycle).await?;
+        }
+        Ok(())
+    }
+
+    /// Stores a secret typed by the user. `kind`: "alldebrid" | "usenet".
+    pub async fn set_secret(
+        &self,
+        kind: String,
+        profile: Option<String>,
+        value: String,
+    ) -> Res<()> {
+        let name = match kind.as_str() {
+            "alldebrid" => names::ALLDEBRID_API_KEY.to_string(),
+            "usenet" => names::usenet_password(profile.as_deref().ok_or("profile required")?),
+            _ => return Err("unknown secret kind".into()),
+        };
+        let v = Secret::new(value.trim());
+        if v.is_empty() {
+            return Err("empty value".into());
+        }
+        match self.secrets.set(&name, &v) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                // No keyring: keep it for this session only, never on disk.
+                self.secrets.session.set(&name, &v).map_err(err)?;
+                Err("no_keyring".into())
+            }
+        }
+    }
+
+    pub async fn check_alldebrid(&self) -> Res<serde_json::Value> {
+        let ctx = self.ctx.read().await.clone();
+        let a = runner::check_alldebrid(&ctx).await.map_err(err)?;
+        Ok(
+            serde_json::json!({ "username": a.username, "premium": a.is_premium, "premium_until": a.premium_until }),
+        )
+    }
+
+    /// Checks the Usenet account of `role`: "destination" (default) or "source".
+    pub async fn check_usenet(&self, role: Option<String>) -> Res<reborn_nntp::ConnectionCheck> {
+        let ctx = self.ctx.read().await.clone();
+        let profile = match role.as_deref() {
+            Some("source") => ctx.source_profile(),
+            _ => ctx.profile(),
+        }
+        .map_err(err)?;
+        runner::check_usenet_profile(&ctx, profile)
+            .await
+            .map_err(err)
+    }
+
+    pub async fn set_manual_pause(&self, paused: bool) -> Res<()> {
+        let ctx = self.ctx.read().await.clone();
+        let mut s = ctx.scheduler.lock().await;
+        s.set_manual_pause(paused);
+        if !paused {
+            s.skip_break();
+        }
+        s.save(&ctx.paths.counters_file()).map_err(err)
+    }
+
+    /// Joins the coordinator with an uploader token and starts working.
+    pub async fn coordinator_join(
+        &self,
+        url: String,
+        token: String,
+        name: String,
+        consent: bool,
+    ) -> Res<String> {
+        let mut lifecycle = self.operations.lock().await;
+        let mut ctx = WorkerContext::open(
+            self.paths.clone(),
+            self.ctx.read().await.config.clone(),
+            self.secrets.clone(),
+        )
+        .map_err(err)?;
+        let id = coordinated::join(&mut ctx, &url, &Secret::new(token), &name, consent)
+            .await
+            .map_err(err)?;
+        self.reload(ctx.config.clone()).await?;
+        self.restart_worker(&mut lifecycle).await?;
+        Ok(id)
+    }
+
+    pub async fn coordinator_leave(&self) -> Res<()> {
+        let mut lifecycle = self.operations.lock().await;
+        lifecycle.stop().await;
+        let mut ctx = WorkerContext::open(
+            self.paths.clone(),
+            self.ctx.read().await.config.clone(),
+            self.secrets.clone(),
+        )
+        .map_err(err)?;
+        coordinated::leave(&mut ctx).map_err(err)?;
+        self.reload(ctx.config.clone()).await
+    }
+
+    pub async fn worker_start(&self) -> Res<()> {
+        let mut lifecycle = self.operations.lock().await;
+        let ctx = self.ctx.read().await.clone();
+        self.start_worker(&mut lifecycle, ctx).await
+    }
+
+    pub async fn worker_stop(&self) -> Res<()> {
+        self.operations.lock().await.stop().await;
+        Ok(())
+    }
+}
+
+struct Readiness {
+    alldebrid: bool,
+    source: bool,
+    destination: bool,
+    joined: bool,
+}
+
+impl Readiness {
+    fn complete(&self) -> bool {
+        self.source && self.destination && self.joined
+    }
+}
+
+#[derive(Serialize)]
+pub struct Overview {
+    alldebrid_configured: bool,
+    source: Option<SourceKind>,
+    source_configured: bool,
+    destination_configured: bool,
+    coordinator_joined: bool,
+    keyring_available: bool,
+    coordinator_url: Option<String>,
+    default_coordinator_url: Option<&'static str>,
+    worker_running: bool,
+    worker_error: Option<String>,
+    worker_job: Option<ProgressSnapshot>,
+    /// Name of the file being transferred (local only, never sent).
+    current_file: Option<String>,
+    availability: serde_json::Value,
+    usage: serde_json::Value,
+    language: String,
+    setup_complete: bool,
+    /// Bytes ever moved by this process (the UI derives speeds from deltas).
+    bytes_down_total: u64,
+    bytes_up_total: u64,
+    connections_open: u64,
+    connections_max: usize,
+    status: crate::status::StatusSnapshot,
+    app_version: &'static str,
+    update_available: Option<String>,
+}
+
+/// How often the AllDebrid premium expiry is re-checked.
+const PREMIUM_REFRESH_SECS: i64 = 6 * 3600;
