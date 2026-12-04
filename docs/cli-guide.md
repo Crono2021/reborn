@@ -1,0 +1,257 @@
+# Guía de uso desde consola (CLI `reborn`)
+
+Para quien usa reborn en un servidor, un NAS o desde la terminal. La
+[guía de usuario](user-guide.md) describe las pantallas que comparten la
+app de escritorio y el navegador.
+
+> Úsalo sólo con contenido que tengas derecho a descargar y redistribuir.
+
+## 1. Instalación
+
+Descarga `reborn-cli_<versión>_<sistema>.tar.gz` de la release, comprueba la
+suma en `SHA256SUMS.txt` y deja el binario `reborn` en tu `PATH`:
+
+```sh
+tar xzf reborn-cli_*_linux-x64.tar.gz
+sudo install reborn /usr/local/bin/
+reborn --version
+```
+
+`reborn --help` y `reborn <comando> --help` listan todas las opciones.
+
+## 2. Configuración inicial
+
+Las claves **nunca** se pasan como argumentos (quedarían en el historial):
+la CLI las pide sin mostrarlas y las guarda en el llavero del sistema.
+
+```sh
+reborn setup alldebrid
+reborn setup usenet --host news.example.com --user USUARIO
+reborn check
+```
+
+Opciones útiles de `setup usenet`:
+
+| Opción | Por defecto | Para qué |
+|---|---|---|
+| `--port` | `563` | Puerto (TLS) |
+| `--group` | `alt.binaries.flowed` | Grupo en el que puedes publicar |
+| `--connections` | `8` | Conexiones que permite tu cuenta |
+| `--usage-percent` | `75` | Parte de esas conexiones que usará reborn |
+| `--name` | `main` | Nombre del perfil (puedes tener varios) |
+
+`reborn check` comprueba AllDebrid y Usenet **sin publicar nada** e indica si
+el servidor permite publicar.
+
+### Servidores sin llavero (NAS, Docker, SSH sin sesión gráfica)
+
+Si no hay llavero, da las claves por variables de entorno. Mejor la variante
+`_FILE`, que apunta a un archivo legible sólo por ti (`chmod 600`):
+
+| Variable | Contenido |
+|---|---|
+| `REBORN_ALLDEBRID_API_KEY[_FILE]` | Clave de AllDebrid |
+| `REBORN_USENET_MAIN_PASSWORD[_FILE]` | Contraseña Usenet del perfil `main` (`REBORN_USENET_<PERFIL>_PASSWORD`) |
+| `REBORN_COORDINATOR_TOKEN[_FILE]` | Token de worker del coordinador |
+| `REBORN_HOME` | Carpeta para `worker.json` y los datos (por defecto, la del sistema) |
+| `REBORN_LOG` | Nivel de log, p. ej. `info` o `reborn=debug` |
+
+`reborn status` muestra dónde está la configuración, qué almacén de secretos
+se usa (sin mostrarlos) y si ahora mismo se puede trabajar.
+
+## 3. Uso independiente: transferir un enlace
+
+```sh
+reborn transfer "https://hoster.example/archivo"
+reborn transfer ENLACE1 ENLACE2 --out ~/nzb
+```
+
+Genera un `.nzb` y un **manifiesto privado** (`.manifest.json`) con los nombres
+originales y su SHA-256. Los archivos se publican siempre con nombres
+aleatorios. **No compartas el manifiesto.**
+
+Opciones de `transfer`:
+
+| Opción | Ejemplo | Para qué |
+|---|---|---|
+| `--max-download` / `--max-upload` | `"10 MB/s"`, `"80 Mbps"` | Límite sólo para esta transferencia |
+| `--out` | `~/nzb` | Carpeta del NZB y el manifiesto |
+| `--attempts` | `5` | Reanudaciones automáticas tras errores de red |
+| `--par2` | `5` | % de redundancia PAR2 (`0` = sin PAR2) |
+| `--obfuscate` | `strong` / `standard` | Ocultación de cabeceras por artículo o por trabajo |
+| `--no-sanitize-media` | | No limpiar los metadatos MKV |
+
+Si se corta (Ctrl-C, red, reinicio), vuelve a lanzar el mismo comando:
+continúa donde iba sin volver a publicar lo ya publicado.
+
+Antes de transferir algo grande puedes diagnosticar el enlace sin publicar ni
+escribir a disco:
+
+```sh
+reborn probe "https://hoster.example/archivo"          # primeros 512 MB
+reborn probe "https://hoster.example/archivo" --full   # todo
+```
+
+## 4. Recuperar archivos
+
+```sh
+reborn download salida.nzb --out ./recuperado          # verifica CRC32 y SHA-256
+reborn restore salida.manifest.json ./recuperado       # devuelve los nombres originales
+```
+
+`restore` también sirve tras descargar el NZB con otro cliente (SABnzbd,
+NZBGet…). Con NZBGet y varios archivos del mismo tipo, desactiva
+`RenameAfterUnpack` (ver [compatibilidad](compatibility.md)).
+
+## 5. Colaborar con un coordinador
+
+El administrador te da la dirección y un token de alta.
+
+```sh
+reborn coordinator join https://coordinador.example --name mi-nas
+reborn coordinator nick tu_apodo      # opcional; --clear para ser «Anónimo»
+reborn worker                         # trabaja hasta Ctrl-C
+```
+
+`join` explica qué implica y pide tu consentimiento; en instalaciones
+desatendidas añade `--i-consent`. El coordinador nunca recibe tus claves y
+sus límites sólo pueden reducir los tuyos. Para dejarlo:
+`reborn coordinator leave`.
+
+### Dejarlo funcionando como servicio (Linux, systemd)
+
+`/etc/systemd/system/reborn-worker.service`:
+
+```ini
+[Unit]
+Description=reborn worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=reborn
+Environment=REBORN_HOME=/var/lib/reborn
+Environment=REBORN_ALLDEBRID_API_KEY_FILE=/etc/reborn/alldebrid
+Environment=REBORN_USENET_MAIN_PASSWORD_FILE=/etc/reborn/usenet
+Environment=REBORN_COORDINATOR_TOKEN_FILE=/etc/reborn/coordinator
+ExecStart=/usr/local/bin/reborn worker
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Haz `setup` y `coordinator join` antes, como el usuario `reborn` y con el
+mismo `REBORN_HOME`. Después:
+
+```sh
+sudo systemctl enable --now reborn-worker
+journalctl -u reborn-worker -f
+```
+
+Con Docker, ver «Worker sin escritorio» en [despliegue](deployment.md).
+
+### Interfaz web
+
+```sh
+reborn web
+```
+
+Abre `http://127.0.0.1:8484/`. El asistente configura las cuentas y la
+colaboración. Desde Inicio puedes ver transferencias, pausar, reanudar y abrir
+Ajustes. El mismo proceso recoge los trabajos del coordinador, así que usa
+`reborn web` en lugar de `reborn worker` para ese perfil. Ctrl-C o SIGTERM
+detienen el proceso de forma ordenada y conservan los checkpoints.
+
+En un NAS, puedes acceder desde tu equipo por SSH y abrir la misma URL:
+
+```sh
+ssh -L 8484:localhost:8484 mi-nas
+```
+
+Para exigir contraseña, indica en el servicio
+`REBORN_WEB_PASSWORD_FILE=/etc/reborn/web-password` o usa
+`--password-file /etc/reborn/web-password`. El archivo debe ser legible
+por la cuenta del servicio. Fuera de loopback, la contraseña es obligatoria.
+Para acceso por red, coloca un proxy inverso HTTPS delante y autoriza el
+host que verá el navegador:
+
+```sh
+reborn web --listen 0.0.0.0:8484 --allowed-host reborn.example.com \
+  --password-file /etc/reborn/web-password --secure-cookie
+```
+
+Protege el puerto HTTP del backend con el cortafuegos o haz que escuche sólo
+en loopback si el proxy está en el mismo host. El proxy debe preservar
+`Host`, reenviar `Origin` y fijar `X-Forwarded-Proto: https`.
+
+Sin llavero, el asistente indica las variables `REBORN_*_FILE` que debe
+leer el proceso. Usa el nombre del perfil mostrado para la contraseña Usenet
+(por ejemplo, `REBORN_USENET_DESTINO_PASSWORD_FILE`). Para colaborar,
+`REBORN_COORDINATOR_TOKEN_FILE` debe contener el token de un worker ya
+registrado en ese coordinador. «Volver a comprobar» vuelve a leer los archivos
+configurados. Reinicia el servicio si cambias sus variables de entorno.
+
+Para systemd, usa la unidad de arriba con
+`ExecStart=/usr/local/bin/reborn web` y las variables de los perfiles
+configurados. Abre el asistente por SSH para completar la configuración.
+
+En una compilación local, genera primero el frontend:
+
+```sh
+pnpm --filter @reborn/desktop build
+cargo build -p reborn-cli --features web
+```
+
+## 6. Límites, descansos y horarios
+
+Velocidad y memoria, al momento:
+
+```sh
+reborn limits --download "20 MB/s" --upload "100 Mbps" --buffer "64 MiB"
+```
+
+`MB/s` son bytes (1 MB = 1 000 000 B); `Mbps` son bits (100 Mbps = 12,5 MB/s).
+`unlimited` = sin límite.
+
+Descansos, cuotas diarias y horarios aún no tienen comando: se editan en el
+bloque `schedule` de `worker.json` (ruta en `reborn status`). Los tamaños van
+en bytes. Ejemplo: sólo de 01:00 a 08:00 entre semana, máximo 200 GB de subida
+al día y 15 min de descanso cada 50 GB:
+
+```json
+"schedule": {
+  "allowed_windows": [{ "start": "01:00:00", "end": "08:00:00" }],
+  "allowed_days": ["mon", "tue", "wed", "thu", "fri"],
+  "timezone": "Europe/Madrid",
+  "daily_upload_limit": 200000000000,
+  "break_after_bytes": 50000000000,
+  "break_minutes": 15
+}
+```
+
+Otros campos: `break_after_job_minutes`, `break_after_active_minutes`,
+`max_active_minutes_per_day`, `daily_download_limit`. Reinicia el worker
+después de editar. Son preferencias tuyas: no garantizan que un proveedor no
+restrinja tu cuenta.
+
+## 7. Otros comandos
+
+| Comando | Qué hace |
+|---|---|
+| `reborn obfuscate entrada.mkv --out salida.mkv` | Limpia metadatos MKV/WebM sin recodificar (`--random-name` para nombre aleatorio) |
+| `reborn status` | Configuración (sin secretos) y disponibilidad |
+
+## 8. Problemas frecuentes
+
+| Mensaje | Qué hacer |
+|---|---|
+| `AUTH_BAD_APIKEY` | Revisa o regenera la clave de AllDebrid y repite `reborn setup alldebrid` |
+| `AUTH_BLOCKED` | Confirma la nueva ubicación desde el correo de AllDebrid |
+| `NO_SERVER` | AllDebrid no permite usarse desde servidores/VPN: usa otra IP |
+| «posting not permitted» | Tu cuenta Usenet no permite publicar |
+| «No secure keyring is available» | Usa las variables `REBORN_*_FILE` (apartado 2) |
+| «source content changed» | El archivo cambió en origen; se reinicia de forma controlada |
+
+Para más detalle al informar de un fallo: `REBORN_LOG=debug reborn …`. Los
+mensajes ocultan claves y tokens, pero revísalos antes de compartirlos.

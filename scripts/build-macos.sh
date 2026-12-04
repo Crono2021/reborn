@@ -31,9 +31,10 @@ arch_of() { case "$1" in aarch64-*) echo arm64 ;; x86_64-*) echo x64 ;; esac; }
 
 rustup target add "${targets[@]}" >/dev/null
 
-# The coordinator embeds the admin panel at compile time.
+# The coordinator and CLI embed their web interfaces at compile time.
 pnpm install --frozen-lockfile >/dev/null
 pnpm --filter @reborn/admin build >/dev/null
+pnpm --filter @reborn/desktop build >/dev/null
 
 # libmediainfo for the media renamer (universal, so one copy serves both).
 if [ "$skip_desktop" = 0 ]; then bash scripts/fetch-mediainfo.sh macos; fi
@@ -41,7 +42,7 @@ if [ "$skip_desktop" = 0 ]; then bash scripts/fetch-mediainfo.sh macos; fi
 for t in "${targets[@]}"; do
   a=$(arch_of "$t")
   echo "==> CLI + coordinator ($t)"
-  cargo build --release --locked --target "$t" -p reborn-cli -p reborn-coordinator
+  cargo build --release --locked --target "$t" -p reborn-cli -p reborn-coordinator --features reborn-cli/web
   tar -C "target/$t/release" -czf "$out/reborn-cli_${ver}_macos-$a.tar.gz" reborn reborn-coordinator
 
   if [ "$skip_desktop" = 0 ]; then

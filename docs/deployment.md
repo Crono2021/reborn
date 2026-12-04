@@ -119,6 +119,28 @@ docker run -d --name reborn-worker -v reborn-worker:/data \
 La configuración no secreta (`worker.json`) se crea con `reborn setup usenet`
 y `reborn coordinator join` dentro del volumen.
 
+### Interfaz web opcional del worker
+
+La imagen del worker incluye el frontend y conserva `worker` como comando
+predeterminado. Para usar la interfaz, inicia el contenedor con `web`. Monta
+los secretos de tus cuentas y el archivo de contraseña con permisos de
+lectura para UID 65532. Por ejemplo, si el proxy HTTPS se ejecuta en el host:
+
+```sh
+docker run -d --name reborn-web -v reborn-worker:/data \
+  -p 127.0.0.1:8484:8484 \
+  --mount type=bind,src=/etc/reborn/web-password,dst=/run/secrets/web-password,readonly \
+  -e REBORN_WEB_PASSWORD_FILE=/run/secrets/web-password \
+  reborn-worker web --listen 0.0.0.0:8484 \
+  --allowed-host reborn.example.com --secure-cookie
+```
+
+Añade los montajes y variables `REBORN_*_FILE` de los perfiles del
+contenedor. Configura el proxy para conservar el `Host` público y enviar
+`X-Forwarded-Proto: https`. Para acceso por túnel SSH a un binario instalado
+en el host, basta con el bind predeterminado. Consulta la
+[guía de la CLI](cli-guide.md#interfaz-web) para systemd y el asistente.
+
 > Estado: la imagen Docker no se ha podido construir en este equipo porque el
 > daemon de Docker no estaba en ejecución; el build está cubierto en CI.
 
@@ -132,6 +154,9 @@ y `reborn coordinator join` dentro del volumen.
   `reborn-cli_<versión>_macos-{arm64,x64}.tar.gz`,
   `reborn-desktop_<versión>_macos-{arm64,x64}.dmg` y `SHA256SUMS-macos.txt`.
   `--skip-desktop` compila sólo CLI y coordinador.
+
+Los artefactos de la CLI incluyen `reborn web`. Ambas rutas de compilación
+generan `apps/desktop/dist` antes de compilar el binario con la feature `web`.
 
 Las dos vías incluyen en la app de escritorio la `libmediainfo` 22.12 oficial
 de MediaArea (BSD-2) para el renombrador multimedia: `scripts/fetch-mediainfo.sh`

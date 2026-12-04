@@ -8,7 +8,9 @@ RUN corepack enable
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY packages ./packages
 COPY apps/admin ./apps/admin
-RUN pnpm install --frozen-lockfile --filter @reborn/admin... && pnpm --filter @reborn/admin build
+COPY apps/desktop ./apps/desktop
+RUN pnpm install --frozen-lockfile --filter @reborn/admin... --filter @reborn/desktop... \
+ && pnpm --filter @reborn/admin build && pnpm --filter @reborn/desktop build
 
 FROM rust:1-bookworm AS build
 WORKDIR /src
@@ -17,9 +19,10 @@ COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # Admin SPA, embedded into the coordinator binary at compile time.
 COPY --from=web /web/apps/admin/dist ./apps/admin/dist
+COPY --from=web /web/apps/desktop/dist ./apps/desktop/dist
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p reborn-coordinator -p reborn-cli \
+    cargo build --release --locked -p reborn-coordinator -p reborn-cli --features reborn-cli/web \
  && mkdir -p /out/data && cp target/release/reborn-coordinator target/release/reborn /out/
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS worker
@@ -28,6 +31,7 @@ COPY --from=build /out/reborn /usr/local/bin/reborn
 COPY --from=build --chown=65532:65532 /out/data /data
 ENV REBORN_HOME=/data
 VOLUME ["/data"]
+EXPOSE 8484
 USER nonroot
 ENTRYPOINT ["/usr/local/bin/reborn"]
 CMD ["worker"]

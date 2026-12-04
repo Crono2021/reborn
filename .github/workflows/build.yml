@@ -25,15 +25,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      # The coordinator embeds the admin panel (apps/admin/dist) at compile
-      # time; without this step it serves a "panel not built" placeholder.
+      # The coordinator embeds the admin panel and the CLI embeds the desktop UI.
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install --frozen-lockfile --filter @reborn/admin...
+      - run: pnpm install --frozen-lockfile --filter @reborn/admin... --filter @reborn/desktop...
       - run: pnpm --filter @reborn/admin build
+      - run: pnpm --filter @reborn/desktop build
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
@@ -42,7 +42,7 @@ jobs:
         run: |
           for t in ${{ matrix.target }}; do
             rustup target add "$t"
-            cargo build --release --locked --target "$t" -p reborn-cli -p reborn-coordinator
+            cargo build --release --locked --target "$t" -p reborn-cli -p reborn-coordinator --features reborn-cli/web
           done
       - name: Package with checksums
         shell: bash
