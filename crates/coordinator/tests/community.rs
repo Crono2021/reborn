@@ -61,6 +61,7 @@ fn complete(s: &Store, w: &str, a: &Assignment, files: &[(&str, u64)], uploaded:
                 publish_name: format!("p{i}"),
                 size: *size,
                 sha256: format!("{:064x}", i + 1),
+                sample_hash: None,
                 original_path: Vec::new(),
                 media_info: None,
             })

@@ -393,6 +393,16 @@ async fn claim(
     }))
 }
 
+async fn check_duplicate(
+    State(st): State<Shared>,
+    Extension(WorkerId(id)): Extension<WorkerId>,
+    Json(r): Json<proto::DuplicateCheckRequest>,
+) -> ApiResult<Json<proto::DuplicateCheckResponse>> {
+    let n = now();
+    let status = st.store.run(move |s| s.check_duplicate(&id, &r, n)).await?;
+    Ok(Json(proto::DuplicateCheckResponse { status }))
+}
+
 async fn heartbeat(
     State(st): State<Shared>,
     Extension(WorkerId(id)): Extension<WorkerId>,
@@ -1633,6 +1643,7 @@ pub fn router(state: Shared) -> Router {
     let worker = Router::new()
         .route("/status", post(worker_status))
         .route("/claim", post(claim))
+        .route("/check-duplicate", post(check_duplicate))
         .route("/heartbeat", post(heartbeat))
         .route("/fail", post(fail))
         .route("/overview", get(network_overview))

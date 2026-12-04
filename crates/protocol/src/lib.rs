@@ -11,6 +11,7 @@
 //! | `POST /api/v1/worker/register`    | enrollment token → worker id + token      |
 //! | `POST /api/v1/worker/status`      | report availability without a job         |
 //! | `POST /api/v1/worker/claim`       | ask for a job (may return none)           |
+//! | `POST /api/v1/worker/check-duplicate` | check binary duplicates before upload |
 //! | `POST /api/v1/worker/heartbeat`   | renew lease, report progress, learn cancel|
 //! | `POST /api/v1/worker/complete`    | submit NZB + file hashes (idempotent)     |
 //! | `POST /api/v1/worker/fail`        | report failure                            |
@@ -157,6 +158,43 @@ pub struct ResolvedInfo {
 pub struct ResolvedFile {
     pub name: String,
     pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DuplicateCheckFile {
+    pub size: u64,
+    /// Present in phase 2 (after `NeedSamples`): lowercase hex SHA-256 over
+    /// `(file_size, head 64 KiB, mid 64 KiB, tail 64 KiB)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_hash: Option<String>,
+}
+
+/// `POST /api/v1/worker/check-duplicate`: two-phase pre-upload duplicate check.
+///
+/// Phase 1 sends sizes only (zero source bytes read). Only if every file's size
+/// matches a healthy catalog entry does the coordinator ask for `NeedSamples`,
+/// and phase 2 sends the 192 KiB `sample_hash` per file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicateCheckRequest {
+    pub assignment_id: String,
+    pub lease_token: String,
+    pub files: Vec<DuplicateCheckFile>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicateStatus {
+    /// No healthy catalog entry matches: proceed with upload.
+    Unique,
+    /// Size candidates exist: compute `sample_hash` and re-check.
+    NeedSamples,
+    /// Exact binary match found: job marked `reused` and assignment released.
+    Reused,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DuplicateCheckResponse {
+    pub status: DuplicateStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -378,6 +416,10 @@ pub struct CompletedFile {
     pub publish_name: String,
     pub size: u64,
     pub sha256: String,
+    /// Fast 3-window content fingerprint (head/mid/tail 64 KiB + size) for
+    /// pre-upload binary deduplication across different links/providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_hash: Option<String>,
     /// Optional logical folder components (e.g. `["Dark (2017)", "Temporada 2"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub original_path: Vec<String>,

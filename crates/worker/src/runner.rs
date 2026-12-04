@@ -98,6 +98,86 @@ impl Default for Overrides {
     }
 }
 
+/// Pre-transfer duplicate hook: runs right after link resolution and
+/// `ByteSource` opening, before any NNTP connection or upload starts.
+#[async_trait::async_trait]
+pub(crate) trait DuplicateChecker: Send + Sync {
+    async fn is_duplicate(&self, inputs: &[FileInput]) -> bool;
+}
+
+/// Computes the 3-window [`reborn_core::SampleHasher`] fingerprint directly
+/// from a [`ByteSource`] using parallel HTTP `Range` reads (~192 KiB total).
+///
+/// Returns `None` without downloading the full file if the origin does not
+/// honour `Range` requests, if cancelled, or on any transient I/O error.
+pub(crate) async fn compute_source_sample_hash(
+    source: &dyn ByteSource,
+    file_size: u64,
+    control: &TransferControl,
+) -> Option<String> {
+    use futures::StreamExt;
+    let ranges = reborn_core::sample_ranges(file_size);
+    let slice = ranges.as_slice();
+    if slice.is_empty() {
+        return reborn_core::SampleHasher::new(0).finalize_hex();
+    }
+
+    async fn read_window(
+        source: &dyn ByteSource,
+        start: u64,
+        end: u64,
+        control: &TransferControl,
+    ) -> Option<Vec<u8>> {
+        let need = (end - start) as usize;
+        let timeout = std::time::Duration::from_secs(15);
+        let fut = async {
+            let mut opened = source.open(start).await.ok()?;
+            if opened.start_offset != start {
+                // Server ignored Range: abort immediately without reading the file.
+                return None;
+            }
+            let mut buf = Vec::with_capacity(need);
+            while buf.len() < need {
+                let next = tokio::select! {
+                    n = opened.stream.next() => n,
+                    _ = control.token().cancelled() => return None,
+                };
+                match next {
+                    Some(Ok(chunk)) => {
+                        let take = (need - buf.len()).min(chunk.len());
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                    _ => return None,
+                }
+            }
+            Some(buf)
+        };
+        tokio::time::timeout(timeout, fut).await.ok().flatten()
+    }
+
+    let mut hasher = reborn_core::SampleHasher::new(file_size);
+    match slice {
+        [(s0, e0)] => {
+            let b0 = read_window(source, *s0, *e0, control).await?;
+            hasher.update(*s0, &b0);
+        }
+        [(s0, e0), (s1, e1), (s2, e2)] => {
+            // Read head, mid, and tail in parallel: 1 RTT instead of 3.
+            let (b0, b1, b2) = tokio::join!(
+                read_window(source, *s0, *e0, control),
+                read_window(source, *s1, *e1, control),
+                read_window(source, *s2, *e2, control),
+            );
+            let (b0, b1, b2) = (b0?, b1?, b2?);
+            hasher.update(*s0, &b0);
+            hasher.update(*s1, &b1);
+            hasher.update(*s2, &b2);
+        }
+        _ => return None,
+    }
+    hasher.finalize_hex()
+}
+
 pub struct WorkerContext {
     pub paths: Paths,
     pub config: WorkerConfig,
@@ -383,13 +463,14 @@ impl WorkerContext {
         observer: Option<Arc<RunObserver>>,
         max_attempts: u32,
     ) -> Result<JobResult, WorkerError> {
-        self.run_link_with_options(link, control, observer, max_attempts, true, None)
+        self.run_link_with_options(link, control, observer, max_attempts, true, None, None)
             .await
     }
 
     /// Same as [`Self::run_link`], allowing coordinated runs to disable PAR2
     /// when connected to an older coordinator that does not advertise
     /// `accepts_par2_companions`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_link_with_options(
         &self,
         link: &str,
@@ -398,6 +479,7 @@ impl WorkerContext {
         max_attempts: u32,
         par2_allowed: bool,
         replica_generation: Option<(&str, u32)>,
+        dup_checker: Option<Arc<dyn DuplicateChecker>>,
     ) -> Result<JobResult, WorkerError> {
         let r = self
             .run_link_inner(
@@ -407,6 +489,7 @@ impl WorkerContext {
                 max_attempts,
                 par2_allowed,
                 replica_generation,
+                dup_checker,
             )
             .await;
         match &r {
@@ -418,6 +501,7 @@ impl WorkerContext {
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_link_inner(
         &self,
         link: &str,
@@ -426,6 +510,7 @@ impl WorkerContext {
         max_attempts: u32,
         par2_allowed: bool,
         replica_generation: Option<(&str, u32)>,
+        dup_checker: Option<Arc<dyn DuplicateChecker>>,
     ) -> Result<JobResult, WorkerError> {
         // Respect the simultaneous-transfer limit (queued until a slot frees).
         if let Some(o) = &observer {
@@ -512,6 +597,13 @@ impl WorkerContext {
                         size,
                         source: src,
                     });
+                }
+                if attempt == 0
+                    && !reset_done
+                    && let Some(checker) = &dup_checker
+                    && checker.is_duplicate(&inputs).await
+                {
+                    return Err(WorkerError::Transfer(TransferError::Cancelled));
                 }
                 match transfer_job(&engine, &job_id, inputs, control, &progress).await {
                     Ok(o) => return Ok(o),

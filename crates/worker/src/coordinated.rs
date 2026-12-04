@@ -225,6 +225,32 @@ impl CoordinatorClient {
         }
     }
 
+    pub async fn check_duplicate(
+        &self,
+        req: &proto::DuplicateCheckRequest,
+    ) -> Result<Option<proto::DuplicateCheckResponse>, CoordError> {
+        let r = self
+            .http
+            .post(format!("{}/api/v1/worker/check-duplicate", self.base))
+            .bearer_auth(self.token.expose())
+            .timeout(Duration::from_secs(15))
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| CoordError::Http(reborn_core::redact(&e.without_url().to_string())))?;
+        match r.status().as_u16() {
+            200 => r
+                .json()
+                .await
+                .map(Some)
+                .map_err(|_| CoordError::Http("invalid coordinator response".into())),
+            // Older coordinator without pre-upload dedup endpoint.
+            404 => Ok(None),
+            401 | 403 => Err(CoordError::Unauthorized),
+            s => Err(CoordError::Http(format!("HTTP {s}"))),
+        }
+    }
+
     pub async fn heartbeat(
         &self,
         req: &proto::HeartbeatRequest,
@@ -635,6 +661,15 @@ pub async fn run_loop(
                 "coordinator does not advertise PAR2 companion support; disabling PAR2 for this assignment"
             );
         }
+        let dup_checker: Arc<dyn crate::runner::DuplicateChecker> =
+            Arc::new(CoordinatorDuplicateChecker {
+                client: Arc::clone(&client),
+                job_id: a.job_id.clone(),
+                assignment_id: a.assignment_id.clone(),
+                lease_token: a.lease_token.clone(),
+                control: control.clone(),
+                stop_reason: Arc::clone(&stop_reason),
+            });
         let result = ctx
             .run_link_with_options(
                 &a.link,
@@ -643,6 +678,7 @@ pub async fn run_loop(
                 5,
                 claim.accepts_par2_companions,
                 Some((&a.job_id, a.replica_generation)),
+                Some(dup_checker),
             )
             .await;
         hb.abort();
@@ -670,6 +706,7 @@ pub async fn run_loop(
                             publish_name: f.record.publish_name.clone(),
                             size: f.record.size,
                             sha256: f.record.sha256.clone().unwrap_or_default(),
+                            sample_hash: f.record.sample_hash.clone(),
                             original_path: f.record.original_path.clone(),
                             media_info: f.media_info.as_ref().map(|m| proto::FileMediaInfo {
                                 width: m.width,
@@ -750,6 +787,78 @@ pub async fn run_loop(
                     tracing::warn!(error = %e, "job failed");
                 }
             }
+        }
+    }
+}
+
+struct CoordinatorDuplicateChecker {
+    client: Arc<CoordinatorClient>,
+    job_id: String,
+    assignment_id: String,
+    lease_token: String,
+    control: TransferControl,
+    stop_reason: Arc<std::sync::Mutex<Option<proto::StopReason>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::runner::DuplicateChecker for CoordinatorDuplicateChecker {
+    async fn is_duplicate(&self, inputs: &[reborn_transfer::engine::FileInput]) -> bool {
+        if inputs.is_empty() || self.control.is_cancelled() {
+            return false;
+        }
+        // Phase 1: check exact sizes only (0 source bytes downloaded).
+        let phase1 = proto::DuplicateCheckRequest {
+            assignment_id: self.assignment_id.clone(),
+            lease_token: self.lease_token.clone(),
+            files: inputs
+                .iter()
+                .map(|f| proto::DuplicateCheckFile {
+                    size: f.size,
+                    sample_hash: None,
+                })
+                .collect(),
+        };
+        let resp = match self.client.check_duplicate(&phase1).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return false,
+            Err(e) => {
+                tracing::debug!(job = %self.job_id, error = %e, "duplicate pre-check skipped");
+                return false;
+            }
+        };
+        if resp.status != proto::DuplicateStatus::NeedSamples {
+            return false;
+        }
+        // Phase 2: read 3 x 64 KiB windows per file in parallel and verify.
+        let mut files = Vec::with_capacity(inputs.len());
+        for f in inputs {
+            let Some(sample_hash) =
+                crate::runner::compute_source_sample_hash(f.source.as_ref(), f.size, &self.control)
+                    .await
+            else {
+                return false;
+            };
+            files.push(proto::DuplicateCheckFile {
+                size: f.size,
+                sample_hash: Some(sample_hash),
+            });
+        }
+        let phase2 = proto::DuplicateCheckRequest {
+            assignment_id: self.assignment_id.clone(),
+            lease_token: self.lease_token.clone(),
+            files,
+        };
+        match self.client.check_duplicate(&phase2).await {
+            Ok(Some(r)) if r.status == proto::DuplicateStatus::Reused => {
+                tracing::info!(
+                    job = %self.job_id,
+                    "exact binary duplicate detected before upload; reusing existing NZB"
+                );
+                *self.stop_reason.lock().unwrap() = Some(proto::StopReason::AlreadyAvailable);
+                self.control.cancel();
+                true
+            }
+            _ => false,
         }
     }
 }
