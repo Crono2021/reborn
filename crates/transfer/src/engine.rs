@@ -29,7 +29,7 @@ use crate::naming;
 use crate::split::{ConnectionSplit, LimitPermit};
 use bytes::{Buf, Bytes};
 use futures::StreamExt;
-use reborn_core::{ResumableSha256, Sha256State};
+use reborn_core::{ResumableSha256, SampleHasher, Sha256State};
 use reborn_media::MediaProbeInfo;
 use reborn_media::probe::StreamProbe;
 use reborn_nntp::{Article, NntpConfig, NntpConnection, NntpError};
@@ -775,6 +775,7 @@ impl Engine {
             sha_state: None,
             crc_state: None,
             sha256: None,
+            sample_hash: None,
             status: FileStatus::InProgress,
             resets: 0,
             media_info: None,
@@ -1036,10 +1037,11 @@ impl Engine {
         if let Some(e) = first_error {
             return Err(e);
         }
-        let (sha256, par2_volumes, par2_skipped, par2_capped, media_info) = match reader_result {
-            Ok(v) => v,
-            Err(e) => return Err(e),
-        };
+        let (sha256, sample_hash, par2_volumes, par2_skipped, par2_capped, media_info) =
+            match reader_result {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
         if control.is_cancelled() {
             return Err(TransferError::Cancelled);
         }
@@ -1097,12 +1099,14 @@ impl Engine {
             .and_then(|m| serde_json::to_string(m).ok());
         let id = ctx.file_id.clone();
         let sha = sha256.clone();
+        let sample = sample_hash.clone();
         let segs = self
             .store
             .run(move |s| {
-                s.complete_file_with_par2_and_media(
+                s.complete_file_full(
                     &id,
                     &sha,
+                    sample.as_deref(),
                     par2_record.as_ref().map(|(r, p)| (*r, p)),
                     media_info_json.as_deref(),
                 )?;
@@ -1186,6 +1190,7 @@ async fn open_source(
     }
 }
 
+#[allow(clippy::type_complexity)]
 async fn read_loop(
     ctx: &Ctx,
     source: Arc<dyn ByteSource>,
@@ -1193,7 +1198,17 @@ async fn read_loop(
     job_tx: mpsc::Sender<SegJob>,
     ev_tx: mpsc::UnboundedSender<Event>,
     budget: Arc<Semaphore>,
-) -> Result<(String, Vec<Par2Volume>, bool, bool, Option<MediaProbeInfo>), TransferError> {
+) -> Result<
+    (
+        String,
+        Option<String>,
+        Vec<Par2Volume>,
+        bool,
+        bool,
+        Option<MediaProbeInfo>,
+    ),
+    TransferError,
+> {
     let seg_size = ctx.cfg.segment_size;
     let k = rec.confirmed_contiguous.min(ctx.total);
     let k_bytes = (k * seg_size).min(ctx.size);
@@ -1257,6 +1272,10 @@ async fn read_loop(
     let mut reopens = 0u32;
     let mut sanitizer = (ctx.cfg.obfuscation.should_sanitize_media() && opened.start_offset == 0)
         .then(|| MkvSanitizer::new(ctx.identity.obfuscation_seed.media_uid(&ctx.file_id)));
+    // Streaming sample fingerprint runs on the original (unobfuscated) input bytes
+    // whenever we read from offset 0.
+    let mut sample_hasher =
+        (!ctx.is_in_memory && opened.start_offset == 0).then(|| SampleHasher::new(ctx.size));
     // Preserve already-persisted streaming probe metadata across mid-file resumes.
     let mut persisted_media_info: Option<reborn_media::MediaProbeInfo> = rec
         .media_info
@@ -1362,7 +1381,11 @@ async fn read_loop(
                                 .bytes_downloaded
                                 .fetch_add(b.len() as u64, Ordering::Relaxed);
                         }
+                        let chunk_offset = raw_pos;
                         raw_pos += b.len() as u64;
+                        if let Some(sh) = &mut sample_hasher {
+                            sh.update(chunk_offset, &b);
+                        }
                         if let Some(p) = &mut media_probe {
                             p.push(&b);
                             if p.is_done() {
@@ -1581,8 +1604,10 @@ async fn read_loop(
     let media_info = media_probe
         .and_then(StreamProbe::finish)
         .or(persisted_media_info);
+    let sample_hash = sample_hasher.and_then(SampleHasher::finalize_hex);
     Ok((
         sha.finalize_hex(),
+        sample_hash,
         par2_volumes,
         par2_skipped,
         par2_capped,

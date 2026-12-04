@@ -376,6 +376,15 @@ CREATE TABLE replica_fingerprints (
 );
 CREATE INDEX replica_fingerprints_spool ON replica_fingerprints(spool, measured_at, worker_id);
 "#,
+    // Fast pre-upload binary deduplication across different links/providers:
+    // 3-window sample hash indexed alongside exact byte size, plus index on
+    // `catalog_files(nzb_id)` for O(log N) multi-file NZB verification.
+    r#"
+ALTER TABLE catalog_files ADD COLUMN sample_hash TEXT;
+CREATE INDEX catalog_size_sample ON catalog_files(size, sample_hash)
+    WHERE sample_hash IS NOT NULL;
+CREATE INDEX catalog_nzb ON catalog_files(nzb_id);
+"#,
 ];
 
 mod external_nzb;
@@ -2224,6 +2233,215 @@ impl Store {
         Ok((expires, stop))
     }
 
+    /// Two-phase pre-upload binary duplicate detector.
+    ///
+    /// * **Phase 1** (sizes only, no `sample_hash` yet): runs read-only index
+    ///   lookups against `catalog_size_sample`. Returns `Unique` immediately if
+    ///   any file size has no healthy catalog match (zero source bytes read).
+    ///   Returns `NeedSamples` only when every file size matches at least one
+    ///   healthy catalog entry with a `sample_hash`.
+    /// * **Phase 2** (`sample_hash` supplied for every file): checks whether a
+    ///   single healthy NZB (`complete`/`verified`) has the exact same multiset
+    ///   of `(size, sample_hash)`. If so, marks the job `reused`, releases the
+    ///   assignment atomically, and returns `Reused`.
+    pub fn check_duplicate(
+        &self,
+        worker_id: &str,
+        req: &reborn_protocol::DuplicateCheckRequest,
+        now: i64,
+    ) -> Result<reborn_protocol::DuplicateStatus, StoreError> {
+        use reborn_protocol::DuplicateStatus;
+        if req.files.is_empty() {
+            return Ok(DuplicateStatus::Unique);
+        }
+        if req.files.len() > 1024 {
+            return Err(StoreError::Invalid("too many files".into()));
+        }
+        for f in &req.files {
+            if let Some(h) = &f.sample_hash
+                && (h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(StoreError::Invalid("invalid sample_hash".into()));
+            }
+        }
+
+        let all_have_samples = req.files.iter().all(|f| f.sample_hash.is_some());
+        if !all_have_samples {
+            // Phase 1: fast read-only check on exact file sizes.
+            let c = self.conn.lock().unwrap();
+            let job = Self::check_lease(&c, worker_id, &req.assignment_id, &req.lease_token, now)?;
+            let mut stmt = c.prepare_cached(
+                "SELECT 1 FROM catalog_files c
+                 JOIN nzbs n ON n.id = c.nzb_id
+                 WHERE c.size = ?1 AND c.sample_hash IS NOT NULL
+                   AND n.state IN ('complete','verified')
+                   AND (c.job_id IS NULL OR c.job_id != ?2)
+                 LIMIT 1",
+            )?;
+            for f in &req.files {
+                let exists = stmt
+                    .query_row(params![f.size as i64, job], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    return Ok(DuplicateStatus::Unique);
+                }
+            }
+            return Ok(DuplicateStatus::NeedSamples);
+        }
+
+        // Phase 2: exact multiset verification on (size, sample_hash).
+        let mut wanted: Vec<(i64, String)> = req
+            .files
+            .iter()
+            .map(|f| {
+                (
+                    f.size as i64,
+                    f.sample_hash.as_deref().unwrap().to_ascii_lowercase(),
+                )
+            })
+            .collect();
+        wanted.sort_unstable();
+        let (anchor_size, anchor_hash) = wanted.last().unwrap();
+
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
+
+        let candidates: Vec<String> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT DISTINCT c.nzb_id
+                 FROM catalog_files c
+                 JOIN nzbs n ON n.id = c.nzb_id
+                 WHERE c.size = ?1 AND c.sample_hash = ?2
+                   AND n.state IN ('complete','verified')
+                   AND (c.job_id IS NULL OR c.job_id != ?3)
+                 LIMIT 32",
+            )?;
+            let rows = stmt.query_map(params![anchor_size, anchor_hash, job], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut matched_nzb: Option<String> = None;
+        {
+            let mut files_stmt =
+                tx.prepare_cached("SELECT size, sample_hash FROM catalog_files WHERE nzb_id = ?1")?;
+            for cand_nzb in candidates {
+                let rows = files_stmt.query_map([&cand_nzb], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+                })?;
+                let mut cand_files = Vec::with_capacity(wanted.len());
+                let mut complete = true;
+                for row in rows {
+                    let (sz, sh) = row?;
+                    let Some(sh) = sh else {
+                        complete = false;
+                        break;
+                    };
+                    cand_files.push((sz, sh));
+                }
+                if !complete || cand_files.len() != wanted.len() {
+                    continue;
+                }
+                cand_files.sort_unstable();
+                if cand_files == wanted {
+                    matched_nzb = Some(cand_nzb);
+                    break;
+                }
+            }
+        }
+
+        let Some(matched_nzb) = matched_nzb else {
+            return Ok(DuplicateStatus::Unique);
+        };
+
+        // Check if job and matched catalog disagree on TMDB (informational warning only).
+        let job_tmdb: Option<i64> = tx
+            .query_row("SELECT tmdb_id FROM jobs WHERE id = ?1", [&job], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        #[derive(Default)]
+        struct CatMeta {
+            kind: Option<String>,
+            tmdb_id: Option<i64>,
+            season: Option<i64>,
+            episode: Option<i64>,
+            quality: Option<String>,
+            audio: Option<String>,
+        }
+        let cat_meta = tx
+            .query_row(
+                "SELECT kind, tmdb_id, season, episode, quality, audio
+                 FROM catalog_files WHERE nzb_id = ?1 LIMIT 1",
+                [&matched_nzb],
+                |r| {
+                    Ok(CatMeta {
+                        kind: r.get(0)?,
+                        tmdb_id: r.get(1)?,
+                        season: r.get(2)?,
+                        episode: r.get(3)?,
+                        quality: r.get(4)?,
+                        audio: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default();
+        if let (Some(jt), Some(ct)) = (job_tmdb, cat_meta.tmdb_id)
+            && jt != ct
+        {
+            Self::event(
+                &tx,
+                now,
+                Some(&job),
+                Some(worker_id),
+                "reused_tmdb_mismatch",
+                Some(&format!("job={jt} catalog={ct} nzb={matched_nzb}")),
+            );
+        }
+        let total_bytes: i64 = req
+            .files
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.size))
+            .min(i64::MAX as u64) as i64;
+        tx.execute(
+            "UPDATE jobs SET state = 'reused', nzb_id = ?2, completed_at = ?3, updated_at = ?3,
+                bytes_total = CASE WHEN bytes_total = 0 THEN ?10 ELSE bytes_total END,
+                kind = COALESCE(kind, ?4), tmdb_id = COALESCE(tmdb_id, ?5),
+                season = COALESCE(season, ?6), episode = COALESCE(episode, ?7),
+                quality = COALESCE(quality, ?8), audio = COALESCE(audio, ?9)
+             WHERE id = ?1",
+            params![
+                job,
+                matched_nzb,
+                now,
+                cat_meta.kind,
+                cat_meta.tmdb_id,
+                cat_meta.season,
+                cat_meta.episode,
+                cat_meta.quality,
+                cat_meta.audio,
+                total_bytes,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE assignments SET state = 'released', ended_at = ?2 WHERE id = ?1",
+            params![req.assignment_id, now],
+        )?;
+        Self::event(
+            &tx,
+            now,
+            Some(&job),
+            Some(worker_id),
+            "reused",
+            Some(&format!("sample:{matched_nzb}")),
+        );
+        tx.commit()?;
+        Ok(DuplicateStatus::Reused)
+    }
+
     /// Stores the NZB and completes the job. Idempotent: repeating the same
     /// completion for an already-completed assignment succeeds.
     pub fn complete(
@@ -2280,6 +2498,11 @@ impl Store {
         for f in &req.files {
             if f.sha256.len() != 64 || !f.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(StoreError::Invalid("invalid sha256".into()));
+            }
+            if let Some(sh) = &f.sample_hash
+                && (sh.len() != 64 || !sh.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(StoreError::Invalid("invalid sample_hash".into()));
             }
         }
         // Idempotency: already completed by this same assignment? Checked
@@ -2386,12 +2609,14 @@ impl Store {
                 } else {
                     ("unidentified", "unidentified")
                 };
+                let sha_lower = f.sha256.to_ascii_lowercase();
+                let sample_lower = f.sample_hash.as_deref().map(str::to_ascii_lowercase);
                 tx.execute(
-                "INSERT INTO catalog_files (job_id, nzb_id, original_name, publish_name, size, sha256, provenance,
+                "INSERT INTO catalog_files (job_id, nzb_id, original_name, publish_name, size, sha256, sample_hash, provenance,
                     confidence, worker_id, published_at, kind, tmdb_id, season, episode, quality, audio,
                     media_info_json, original_path_json, duration_secs, match_source, match_status)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'local_generated', 'confirmed', ?7, ?8,
-                    kind, tmdb_id, season, episode, quality, audio, ?9, ?10, ?11, ?12, ?13
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'local_generated', 'confirmed', ?8, ?9,
+                    kind, tmdb_id, season, episode, quality, audio, ?10, ?11, ?12, ?13, ?14
                  FROM jobs WHERE id = ?1",
                 params![
                     job,
@@ -2399,7 +2624,8 @@ impl Store {
                     f.original_name,
                     f.publish_name,
                     f.size as i64,
-                    f.sha256.to_ascii_lowercase(),
+                    sha_lower,
+                    sample_lower,
                     worker_id,
                     now,
                     media_json,
@@ -2410,6 +2636,15 @@ impl Store {
                 ],
             )?;
                 let catalog_file_id = tx.last_insert_rowid();
+                // Backfill sample_hash on legacy catalog rows sharing the exact
+                // cryptographic (sha256, size) using the existing `catalog_sha` index.
+                if let Some(sh) = &sample_lower {
+                    tx.execute(
+                        "UPDATE catalog_files SET sample_hash = ?1
+                         WHERE sha256 = ?2 AND size = ?3 AND sample_hash IS NULL",
+                        params![sh, sha_lower, f.size as i64],
+                    )?;
+                }
                 let detail = f.media_info.as_ref().map(|m| {
                     format!(
                         "{}x{} {} dur={:?}s title={:?}",
@@ -3267,6 +3502,7 @@ mod par2_match_tests {
                 publish_name: (*n).into(),
                 size: 10,
                 sha256: "a".repeat(64),
+                sample_hash: None,
                 original_path: Vec::new(),
                 media_info: None,
             })

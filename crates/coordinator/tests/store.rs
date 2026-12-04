@@ -34,6 +34,7 @@ fn complete_req(a: &reborn_protocol::Assignment, sha: &str) -> CompleteRequest {
             publish_name: "a.bin".into(),
             size: 10,
             sha256: sha.into(),
+            sample_hash: None,
             original_path: Vec::new(),
             media_info: None,
         }],
@@ -412,8 +413,9 @@ fn revoking_on_last_attempt_fails_the_job() {
 
 #[test]
 fn delete_job_keeps_catalog_and_frees_the_link() {
-    let s = Store::open_in_memory(settings()).unwrap();
     let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("c.db");
+    let s = Store::open(&db_path, settings()).unwrap();
     s.import_links("https://hoster.example/1\nhttps://hoster.example/2", 0, T0)
         .unwrap();
     let (w, _) = worker(&s, "w");
@@ -668,4 +670,254 @@ fn new_content_goes_before_repeated_content() {
         "pending",
         "not skipped, just later"
     );
+}
+
+#[test]
+fn binary_dedup_two_phase_reuses_different_origin_link() {
+    use reborn_coordinator::media::Kind;
+    use reborn_protocol::{DuplicateCheckFile, DuplicateCheckRequest, DuplicateStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("c.db");
+    let s = Store::open(&db_path, settings()).unwrap();
+    // Two completely different links and even different TMDB ids pointing to the same binary.
+    s.import_typed(
+        "100,https://host-a.example/movie-a,5,1080p,spa",
+        Kind::Movie,
+        T0,
+    )
+    .unwrap();
+    s.import_typed(
+        "200,https://host-b.example/movie-b,0,1080p,spa",
+        Kind::Movie,
+        T0 + 1,
+    )
+    .unwrap();
+    let (w, _) = worker(&s, "w1");
+
+    // Complete job 1 with a sample_hash.
+    let a1 = s.claim(&w, T0 + 2).unwrap().unwrap().assignment;
+    let sample_a = "11".repeat(32);
+    let mut req1 = complete_req(&a1, &"aa".repeat(32));
+    req1.files[0].size = 500_000;
+    req1.files[0].sample_hash = Some(sample_a.clone());
+    let nzb1 = s.complete(&w, &req1, dir.path(), T0 + 3).unwrap();
+
+    // Claim job 2.
+    let a2 = s.claim(&w, T0 + 4).unwrap().unwrap().assignment;
+
+    // Phase 1 with non-matching size -> Unique immediately.
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a2.assignment_id.clone(),
+                lease_token: a2.lease_token.clone(),
+                files: vec![DuplicateCheckFile {
+                    size: 500_001,
+                    sample_hash: None,
+                }],
+            },
+            T0 + 5,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::Unique);
+
+    // Phase 1 with matching size -> NeedSamples.
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a2.assignment_id.clone(),
+                lease_token: a2.lease_token.clone(),
+                files: vec![DuplicateCheckFile {
+                    size: 500_000,
+                    sample_hash: None,
+                }],
+            },
+            T0 + 5,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::NeedSamples);
+
+    // Phase 2 with same size but different sample_hash -> Unique (size collision).
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a2.assignment_id.clone(),
+                lease_token: a2.lease_token.clone(),
+                files: vec![DuplicateCheckFile {
+                    size: 500_000,
+                    sample_hash: Some("22".repeat(32)),
+                }],
+            },
+            T0 + 5,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::Unique);
+
+    // Phase 2 with matching (size, sample_hash) -> Reused.
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a2.assignment_id.clone(),
+                lease_token: a2.lease_token.clone(),
+                files: vec![DuplicateCheckFile {
+                    size: 500_000,
+                    sample_hash: Some(sample_a),
+                }],
+            },
+            T0 + 6,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::Reused);
+
+    let j2 = s.job(&a2.job_id).unwrap();
+    assert_eq!(j2.state, "reused");
+    assert_eq!(j2.nzb_id.as_deref(), Some(nzb1.as_str()));
+    // TMDB mismatch was logged as informational without blocking dedup.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mismatch_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE job_id = ?1 AND kind = 'reused_tmdb_mismatch'",
+            [&a2.job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(mismatch_count, 1);
+}
+
+#[test]
+fn binary_dedup_multifile_and_unavailable_nzb() {
+    use reborn_protocol::{DuplicateCheckFile, DuplicateCheckRequest, DuplicateStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("c.db");
+    let s = Store::open(&db_path, settings()).unwrap();
+    s.import_links(
+        "https://host-a.example/pack1\nhttps://host-b.example/pack2\nhttps://host-c.example/pack3",
+        0,
+        T0,
+    )
+    .unwrap();
+    let (w, _) = worker(&s, "w1");
+
+    // Complete a 2-file job.
+    let a1 = s.claim(&w, T0 + 1).unwrap().unwrap().assignment;
+    let xml = r#"<nzb><file poster="p" date="1" subject="&quot;f1.bin&quot; (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="100" number="1">m1@x.invalid</segment></segments></file><file poster="p" date="1" subject="&quot;f2.bin&quot; (1/1)"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="200" number="1">m2@x.invalid</segment></segments></file></nzb>"#;
+    let h1 = "33".repeat(32);
+    let h2 = "44".repeat(32);
+    let nzb1 = s
+        .complete(
+            &w,
+            &CompleteRequest {
+                assignment_id: a1.assignment_id.clone(),
+                lease_token: a1.lease_token.clone(),
+                nzb_xml: xml.into(),
+                files: vec![
+                    CompletedFile {
+                        original_name: "f1.bin".into(),
+                        publish_name: "f1.bin".into(),
+                        size: 300_000,
+                        sha256: "a1".repeat(32),
+                        sample_hash: Some(h1.clone()),
+                        original_path: vec![],
+                        media_info: None,
+                    },
+                    CompletedFile {
+                        original_name: "f2.bin".into(),
+                        publish_name: "f2.bin".into(),
+                        size: 400_000,
+                        sha256: "b2".repeat(32),
+                        sample_hash: Some(h2.clone()),
+                        original_path: vec![],
+                        media_info: None,
+                    },
+                ],
+                source_id: None,
+                bytes_downloaded: 700_000,
+                bytes_uploaded: 700_000,
+                verification: None,
+            },
+            dir.path(),
+            T0 + 2,
+        )
+        .unwrap();
+
+    // Job 2 with only 1 of the 2 files must NOT reuse the 2-file NZB.
+    let a2 = s.claim(&w, T0 + 3).unwrap().unwrap().assignment;
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a2.assignment_id.clone(),
+                lease_token: a2.lease_token.clone(),
+                files: vec![DuplicateCheckFile {
+                    size: 300_000,
+                    sample_hash: Some(h1.clone()),
+                }],
+            },
+            T0 + 4,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::Unique);
+
+    // Job 2 with both files (in reverse order) MUST reuse the 2-file NZB.
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a2.assignment_id.clone(),
+                lease_token: a2.lease_token.clone(),
+                files: vec![
+                    DuplicateCheckFile {
+                        size: 400_000,
+                        sample_hash: Some(h2.clone()),
+                    },
+                    DuplicateCheckFile {
+                        size: 300_000,
+                        sample_hash: Some(h1.clone()),
+                    },
+                ],
+            },
+            T0 + 4,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::Reused);
+    assert_eq!(
+        s.job(&a2.job_id).unwrap().nzb_id.as_deref(),
+        Some(nzb1.as_str())
+    );
+
+    // Mark nzb1 unavailable: job 3 must NOT match it.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE nzbs SET state = 'unavailable' WHERE id = ?1",
+        [&nzb1],
+    )
+    .unwrap();
+    let a3 = s.claim(&w, T0 + 6).unwrap().unwrap().assignment;
+    let st = s
+        .check_duplicate(
+            &w,
+            &DuplicateCheckRequest {
+                assignment_id: a3.assignment_id.clone(),
+                lease_token: a3.lease_token.clone(),
+                files: vec![
+                    DuplicateCheckFile {
+                        size: 300_000,
+                        sample_hash: None,
+                    },
+                    DuplicateCheckFile {
+                        size: 400_000,
+                        sample_hash: None,
+                    },
+                ],
+            },
+            T0 + 7,
+        )
+        .unwrap();
+    assert_eq!(st, DuplicateStatus::Unique);
 }

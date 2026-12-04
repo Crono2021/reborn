@@ -98,6 +98,10 @@ CREATE TABLE par2_sets (
     r#"
 ALTER TABLE files ADD COLUMN media_info TEXT;
 "#,
+    // Fast 3-window content fingerprint (head/mid/tail 64 KiB + size).
+    r#"
+ALTER TABLE files ADD COLUMN sample_hash TEXT;
+"#,
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -128,6 +132,7 @@ pub struct FileRecord {
     pub sha_state: Option<Sha256State>,
     pub crc_state: Option<u32>,
     pub sha256: Option<String>,
+    pub sample_hash: Option<String>,
     pub status: FileStatus,
     pub resets: u32,
     pub media_info: Option<String>,
@@ -369,7 +374,7 @@ impl CheckpointStore {
         let row = conn
             .query_row(
                 "SELECT file_id, job_id, file_index, original_name, original_path, publish_name, size, segment_size,
-                        total_segments, validators, confirmed_contiguous, sha_state, crc_state, sha256, status, resets, media_info
+                        total_segments, validators, confirmed_contiguous, sha_state, crc_state, sha256, status, resets, media_info, sample_hash
                  FROM files WHERE file_id = ?1",
                 [file_id],
                 |r| {
@@ -391,6 +396,7 @@ impl CheckpointStore {
                         r.get::<_, String>(14)?,
                         r.get::<_, i64>(15)?,
                         r.get::<_, Option<String>>(16)?,
+                        r.get::<_, Option<String>>(17)?,
                     ))
                 },
             )
@@ -420,6 +426,7 @@ impl CheckpointStore {
                 .map_err(|_| corrupt("sha_state"))?,
             crc_state: r.12.map(|c| c as u32),
             sha256: r.13,
+            sample_hash: r.17,
             status: FileStatus::parse(&r.14)?,
             resets: r.15 as u32,
             media_info: r.16,
@@ -552,6 +559,17 @@ impl CheckpointStore {
         par2: Option<(u32, &Par2SetRecord)>,
         media_info_json: Option<&str>,
     ) -> Result<(), StoreError> {
+        self.complete_file_full(file_id, sha256, None, par2, media_info_json)
+    }
+
+    pub fn complete_file_full(
+        &self,
+        file_id: &str,
+        sha256: &str,
+        sample_hash: Option<&str>,
+        par2: Option<(u32, &Par2SetRecord)>,
+        media_info_json: Option<&str>,
+    ) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let (total, confirmed): (i64, i64) = tx.query_row(
@@ -567,10 +585,10 @@ impl CheckpointStore {
         }
         let t = now();
         tx.execute(
-            "UPDATE files SET status = 'complete', sha256 = ?2, confirmed_contiguous = total_segments,
-                media_info = COALESCE(?3, media_info), updated_at = ?4
+            "UPDATE files SET status = 'complete', sha256 = ?2, sample_hash = COALESCE(?3, sample_hash),
+                confirmed_contiguous = total_segments, media_info = COALESCE(?4, media_info), updated_at = ?5
              WHERE file_id = ?1",
-            params![file_id, sha256, media_info_json, t],
+            params![file_id, sha256, sample_hash, media_info_json, t],
         )?;
         if let Some((parent_resets, set)) = par2 {
             let json = serde_json::to_string(&set.volume_file_ids)
@@ -648,7 +666,7 @@ impl CheckpointStore {
         }
         tx.execute("DELETE FROM par2_sets WHERE parent_file_id = ?1", [file_id])?;
         tx.execute(
-            "UPDATE files SET confirmed_contiguous = 0, sha_state = NULL, crc_state = NULL, sha256 = NULL,
+            "UPDATE files SET confirmed_contiguous = 0, sha_state = NULL, crc_state = NULL, sha256 = NULL, sample_hash = NULL,
                 validators = NULL, media_info = NULL, status = 'in_progress', resets = resets + 1, updated_at = ?2 WHERE file_id = ?1",
             params![file_id, t],
         )?;
@@ -798,6 +816,7 @@ mod tests {
             sha_state: None,
             crc_state: None,
             sha256: None,
+            sample_hash: None,
             status: FileStatus::InProgress,
             resets: 0,
             media_info: None,

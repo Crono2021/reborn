@@ -570,3 +570,113 @@ async fn background_replica_lease_uses_the_matching_reseller_account() {
     assert_eq!(replica.state.stat_commands.load(Ordering::Relaxed), 1);
     assert_eq!(replica.state.posts_received.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_reuses_binary_duplicate_from_different_link_without_posting() {
+    use std::sync::atomic::Ordering;
+
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let origin = HttpOrigin::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+
+    // 320 KiB (> 3 * 64 KiB) exercises all 3 parallel Range windows (head, mid, tail).
+    let file_size = 320_000u64;
+    let url_a = origin.add("mirror-a", FileSpec::new(file_size, 4242));
+    let url_b = origin.add("mirror-b", FileSpec::new(file_size, 4242));
+
+    let link_a = "https://host-alpha.example/release-a";
+    let link_b = "https://host-beta.example/release-b";
+    ad.add_link(
+        link_a,
+        MockLink {
+            filename: "movie_original.mkv".into(),
+            size: file_size,
+            download_urls: vec![url_a],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    ad.add_link(
+        link_b,
+        MockLink {
+            filename: "renamed_mirror.mkv".into(),
+            size: file_size,
+            download_urls: vec![url_b],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+
+    // Enqueue link_a first so it uploads and populates sample_hash.
+    assert_eq!(
+        c.store.import_links(link_a, 10, api::now()).unwrap().added,
+        1
+    );
+    let (w, _d) = worker(&c, &ad, &nntp, "dedup-worker").await;
+    let stop = CancellationToken::new();
+    let client = Arc::new(coordinated::client_for(&w).unwrap());
+    let run = tokio::spawn(coordinated::run_loop(
+        Arc::clone(&w),
+        client,
+        stop.clone(),
+        timing(),
+        None,
+    ));
+
+    // Wait for link_a to complete.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let jobs = c.store.list_jobs(None, None, 10, 0).unwrap();
+            if jobs
+                .iter()
+                .any(|j| j.link == link_a && j.state == "completed")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let posts_after_first = nntp.state.posts_received.load(Ordering::Relaxed);
+    assert!(
+        posts_after_first > 0,
+        "first link must have posted articles"
+    );
+
+    // Now enqueue link_b (different hoster, different filename, identical bytes).
+    assert_eq!(
+        c.store.import_links(link_b, 0, api::now()).unwrap().added,
+        1
+    );
+
+    // Wait for link_b to be marked reused.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let jobs = c.store.list_jobs(None, None, 10, 0).unwrap();
+            if jobs.iter().any(|j| j.link == link_b && j.state == "reused") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    stop.cancel();
+    run.await.unwrap().unwrap();
+
+    let jobs = c.store.list_jobs(None, None, 10, 0).unwrap();
+    let job_a = jobs.iter().find(|j| j.link == link_a).unwrap();
+    let job_b = jobs.iter().find(|j| j.link == link_b).unwrap();
+    assert_eq!(job_a.state, "completed");
+    assert_eq!(job_b.state, "reused");
+    assert_eq!(job_a.nzb_id, job_b.nzb_id);
+    assert_eq!(
+        nntp.state.posts_received.load(Ordering::Relaxed),
+        posts_after_first,
+        "second link must not post a single article to NNTP"
+    );
+}

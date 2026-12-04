@@ -10,7 +10,9 @@ pub mod secret;
 pub mod tls;
 pub mod units;
 
-pub use hash::{ResumableSha256, Sha256State};
+pub use hash::{
+    ResumableSha256, SAMPLE_WINDOW, SampleHasher, SampleRanges, Sha256State, sample_ranges,
+};
 
 /// Current Unix time in seconds (UTC).
 pub fn now_unix() -> i64 {

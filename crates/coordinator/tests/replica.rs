@@ -141,6 +141,7 @@ fn complete_job(
             publish_name: file_name.into(),
             size,
             sha256: "a".repeat(64),
+            sample_hash: None,
             original_path: vec![],
             media_info: None,
         }],

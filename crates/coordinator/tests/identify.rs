@@ -211,6 +211,7 @@ async fn identifies_normalizes_rescues_random_mkv_and_logs_audit_events() {
         publish_name: "rand1.mkv".into(),
         size: 4_294_967_296,
         sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        sample_hash: None,
         original_path: vec!["Peliculas".into()],
         media_info: Some(FileMediaInfo {
             width: 1920,
@@ -235,6 +236,7 @@ async fn identifies_normalizes_rescues_random_mkv_and_logs_audit_events() {
         publish_name: "rand2.bin".into(),
         size: 8_589_934_592,
         sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        sample_hash: None,
         original_path: vec!["Descargas".into()],
         media_info: Some(FileMediaInfo {
             width: 3840,
@@ -259,6 +261,7 @@ async fn identifies_normalizes_rescues_random_mkv_and_logs_audit_events() {
         publish_name: "rand3.mkv".into(),
         size: 1_073_741_824,
         sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
+        sample_hash: None,
         original_path: vec!["Series".into(), "Breaking Bad".into(), "Temporada 2".into()],
         media_info: Some(FileMediaInfo {
             width: 1920,
