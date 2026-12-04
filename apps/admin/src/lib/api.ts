@@ -101,7 +101,7 @@ export const api = {
   tmdbTest: () => req("POST", "/tmdb/test"),
   replicaAccounts: () => req<{ accounts: ReplicaAccount[]; max_accounts: number }>("GET", "/replica-accounts"),
   saveReplicaAccount: (input: ReplicaAccountInput) =>
-    req<{ account: ReplicaAccount; backfilled: number }>("POST", "/replica-accounts", input),
+    req<{ account: ReplicaAccount }>("POST", "/replica-accounts", input),
   deleteReplicaAccount: (label: string) =>
     req("DELETE", `/replica-accounts/${encodeURIComponent(label)}`),
   testReplicaAccount: (input: ReplicaAccountTestInput) =>
@@ -172,51 +172,47 @@ export interface ReplicaTestResult {
   latency_ms: number;
 }
 
-export interface ReplicaAccountStatus {
-  account_label: string;
-  status: "pending" | "ok" | "incomplete" | "corrupt" | "missing" | string;
+export interface ReplicaCheckerSummary {
+  worker_id: string;
+  coordinator: boolean;
+  worker: string;
+  checked_at: number;
+  tasks: number;
   segments_total: number;
   segments_present: number;
-  bodies_sampled: number;
-  bodies_ok: number;
-  attempts: number;
-  checked_at: number | null;
-  next_check_at: number | null;
-  last_error: string | null;
-  check_duration_ms: number | null;
 }
 
-export interface WorkerVerificationView {
-  checked: number;
-  not_propagated: number;
-  cross_server: boolean;
-  elapsed_ms: number;
-}
-
-export type ReplicaSummaryStatus = "verified" | "pending" | "incomplete" | "corrupt" | "unavailable" | "unchecked";
+export type ReplicaSummaryStatus = "verified" | "pending" | "incomplete" | "unavailable" | "unchecked";
 
 export interface NzbReplicaSummary {
   nzb_state: string;
   status: ReplicaSummaryStatus;
   segments_present: number;
   segments_total: number;
-  accounts: ReplicaAccountStatus[];
-  worker_verification?: WorkerVerificationView | null;
+  checked_at: number | null;
+  checks: ReplicaCheckerSummary[];
 }
 
 export interface ReplicaStats {
-  accounts_configured: number;
   verified: number;
   pending: number;
   incomplete: number;
-  corrupt: number;
   unavailable: number;
-  avg_check_ms: number | null;
+  queued_tasks: number;
+  leased_tasks: number;
+  gating: boolean;
+}
+
+export interface ReplicaSpool {
+  id: string;
+  omicron: boolean;
+  online_workers: number;
 }
 
 export interface Home {
   stats: Stats;
   replica?: ReplicaStats;
+  spools?: ReplicaSpool[];
   published_today: number;
   /** Sum of every active upload, bytes per second. */
   upload_bps: number;

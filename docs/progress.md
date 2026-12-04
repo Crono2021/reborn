@@ -5,43 +5,35 @@
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
 
-> **Varias cuentas Usenet y comprobación de subidas (D38, 2026-12-04)** — **Simulado**
-> salvo las medidas de `STAT`, hechas con servidores reales y sin publicar nada:
-> - Hasta 5 cuentas por equipo, cada una de **descarga**, **subida** o **ambas**
->   (CLI `reborn setup usenet --role`, Ajustes y tarjeta en Inicio). Las de
->   subida publican a la vez, con posters repartidos según sus conexiones; los
->   NZB se descargan de la primera de descarga, con las demás de respaldo.
->   Una cuenta sin rol (configuraciones anteriores, o la única cuenta) es
->   **sólo de subida**: no hay comprobación en el worker y los NZB se siguen
->   leyendo por ella. `--role` vale `upload` por defecto.
-> - Comprobación **opcional**: sólo si hay una cuenta de descarga. Con una
->   cuenta de otro proveedor corre **mientras se publica** (4 conexiones,
->   `STAT` encadenados por lotes de 500) y al acabar sólo queda el último
->   lote; si comparte cuenta con la subida, se hace al final con las
->   conexiones que dejan libres los posters. Los artículos que no tiene ningún
->   servidor se vuelven a comprobar 3 s / 10 s / 30 s y, si siguen sin
->   aparecer, se republican **sólo esos** (reintento automático del trabajo).
->   Los que tiene la cuenta de subida pero aún no la de descarga sólo se
->   informan (propagación). Un fallo de la cuenta de descarga nunca hace
->   fallar el trabajo. El worker envía el resultado al coordinador
->   (`CompleteRequest.verification`).
-> - Coste medido en el banco simulado (2 000 segmentos, `crates/transfer/tests/verification.rs`):
->   0 ms de espera tras publicar con la comprobación en segundo plano
->   (antes, al final: 208 ms en el mock y 40–190 s estimados en trabajos reales).
-> - **`STAT` medido con servidores reales** (2026-12-04, 40 000 artículos por
->   prueba), en artículos/s:
+> **Varias cuentas Usenet y detección de spool (D38, 2026-12-04)** — **Simulado**.
 >
-> | Proveedor | 1 conn, lote 200 | 1 conn, lote 1 000 | 4 conn, lote 200 | 4 conn, lote 500 | 4 conn, lote 1 000 | 10 conn, lote 200 |
-> |---|---|---|---|---|---|---|
+> - Hasta cinco cuentas por equipo con rol de subida, descarga o ambos. Las
+>   cuentas de subida publican a la vez. Un trabajo NZB usa la primera cuenta
+>   de descarga o la principal de subida. Los trabajos terminan al confirmar
+>   la publicación de sus segmentos. La comprobación de Omicron se ejecuta en
+>   segundo plano con conexiones de lectura propias.
+> - El worker toma la huella al guardar una cuenta y al iniciar si falta una
+>   medida fresca. Actualiza la medida a diario. El coordinador recibe los
+>   números de artículo, la fecha, un indicador Highwinds y un identificador
+>   aleatorio por cuenta. El dominio y el nombre de usuario quedan en el equipo.
+> - **`GROUP` medido con servidores reales** en el mismo momento, según
+>   las mediciones de referencia aportadas. Los números
+>   corresponden a Tweaknews (`newshosting.tweaknews.eu`), Newshosting y
+>   Easynews, respectivamente.
+>
+> | Grupo | Tweaknews | Newshosting | Easynews |
+> |---|---:|---:|---:|
+> | `alt.binaries.boneless` | …36851580 | …36851580 | …36851581 |
+> | `alt.binaries.misc` | …62518494377 | …62518494376 | …62518494378 |
+> | `alt.binaries.test` | …28467488505 | …28467488505 | …28467488507 |
+>
+> - **`STAT` medido con servidores reales** (40 000 artículos por prueba),
+>   en artículos/s. El tamaño de lote de producción es 500.
+>
+> | Proveedor | 1 conn, lote 200 | 1 conn, lote 1 000 | 4 conn, lote 200 | 4 conn, lote 500 | 4 conn, lote 1 000 | 10 conn |
+> |---|---:|---:|---:|---:|---:|---:|
 > | Easynews | 478 | 450 | 2 155 | 3 506 | 3 968 | 6 304 |
 > | Newshosting | 51 | 136 | — | — | — | ~1 000 |
->
-> - Comprobación manual de lo ya subido (2026-12-04): los 189 396 segmentos
->   de una subida de 140 GB y una muestra de 30 NZB (64 788 segmentos) están
->   al 100 % en Newshosting y Easynews; las muestras `BODY` con CRC coinciden.
-> - El coordinador comprueba además cada NZB con sus propias cuentas (D39,
->   ver más abajo) y la API Newznab sólo sirve los verificados si hay alguna.
-> - **Pendiente**: validación del flujo completo con publicación real.
 
 > **Validado real (AllDebrid, 2026-11-29)** — sin publicar nada en Usenet:
 > - Autenticación con la API (`reborn check`): cuenta premium reconocida; error
@@ -376,33 +368,44 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   compilación cruzada `x86_64-pc-windows-msvc`. Pendiente: validación con
   publicación real en Usenet y ejecución nativa en Windows/x86_64.
 
-- **Verificación opcional de réplicas en el coordinador** (D39, 2026-12-04) — **Simulado**:
-  - Migración SQLite 9 (`nzb_replicas` con índice en `next_check_at`, más
-    `worker_checked`, `worker_not_propagated`, `worker_cross_server`,
-    `worker_check_ms` en `nzbs`).
-  - Hasta 5 cuentas Usenet de comprobación en *Ajustes* (contraseñas en
-    `reborn_core::Secret`, solo escritura, nunca devueltas por la API; endpoints
-    con CSRF para listar, guardar, borrar y probar conexión con login + `STAT`).
-  - Verificador en segundo plano (`crates/coordinator/src/replica.rs`): sin
-    bloquear el store durante E/S o red, un NZB a la vez por cuenta, `STAT`
-    pipelined en lotes de 500 (`stat_all`) + muestra pequeña `BODY`
-    (primer/último segmento de cada archivo + hasta 6 al azar, máx. 16)
-    validada con `reborn_yenc::decode_part` (CRC32 + tamaño + offset). Reintento
-    incremental de segmentos ausentes a 10 min, 30 min, 2 h, 6 h y paso a
-    `unavailable` + auditoría + reencolado a las 24 h; mantenimiento semanal
-    (32 `STAT` al azar con tope horario) para detectar retiradas DMCA; adelanto
-    a 30 s cuando el worker reporta `cross_server=true` y `not_propagated=0`.
-  - Puerta en Newznab (`store/public_catalog.rs` y `GET /api?t=get`): con 0
-    cuentas comportamiento idéntico al previo; con ≥ 1 cuenta solo expone
-    `verified`. Panel admin actualizado en *Ajustes*, *Catálogo* (estado de
-    réplica, detalle por cuenta y «Comprobar ahora», en consultas SQL por lotes
-    sin N+1) e *Inicio* (contadores y tiempo medio de comprobación).
-  - **Rendimiento medido contra `MockNntp`** (`cargo test --release -p reborn-coordinator --test replica benchmark_50k -- --nocapture`,
-    50 000 segmentos, 10 conexiones): **1 110 ms (~45 037 STAT/s)** en *release*
-    (1 229 ms / ~40 695 STAT/s en *debug*), descargando solo **8 segmentos
-    `BODY`** (sin descarga completa). Referencia en proveedores reales:
-    ~1 000–5 000 STAT/s con 10 conexiones (~480 STAT/s con 1 conexión).
-  - **Pendiente de validación real** contra cuentas Usenet reales (Omicron/Easynews/Newshosting).
+- **Verificación distribuida de réplicas en Omicron** (D39, 2026-12-04) —
+  **Simulado**.
+  - La migración 10 encola los NZB existentes para comprobarlos en Omicron.
+    Mantiene las cuentas opcionales del coordinador para el respaldo. Los
+    workers con acceso a Omicron reciben tareas con hasta 20 000 segmentos
+    comprimidos con zstd. El planificador reduce el tamaño a 5 000 segmentos
+    por conexión disponible, con un máximo de cuatro y un lease de 150 s.
+  - `STAT` comprueba cada segmento. Una muestra de hasta 16 `BODY` comprueba
+    CRC32, tamaño y parte yEnc. Si hay un segundo worker disponible, comprueba
+    esa muestra y algunos segmentos al azar. Un tercero resuelve las
+    discrepancias. Sin veredicto de desempate, los segmentos en disputa se
+    consideran pendientes de confirmar. Se conserva el historial por worker,
+    tarea e índices comprobados.
+  - El primer pase se programa a +1 h. Se reintentan los segmentos que
+    fallaron a +3 h, +6 h, +12 h y +24 h desde la publicación. Un fallo
+    confirmado al final de la ventana marca el NZB `unavailable` y reencola
+    su trabajo con un checkpoint nuevo. El mantenimiento toma 32 segmentos
+    diarios por NZB verificado y admite hasta 600 muestras por hora en toda
+    la red.
+  - Newznab aplica el mismo filtro a búsquedas y descargas. Con un comprobador
+    de Omicron visto en las últimas 24 h, sirve sólo NZB `verified`. Sin
+    comprobadores recientes, también sirve NZB `complete`. El panel muestra
+    el estado de cada NZB, segmentos presentes, workers, hora de comprobación,
+    tareas en cola y spools detectados.
+  - **Rendimiento simulado**, medido en el PC de pruebas en modo
+    `release` (`cargo test --release -p reborn-coordinator benchmark_replica
+    -- --ignored --nocapture`). Un worker con cuatro conexiones a
+    `MockNntp` completó **118,06 tareas/min** de 20 000 segmentos
+    (**39 353 STAT/s**), con muestras `BODY` incluidas. Una asignación
+    con Message-ID aleatorios ocupó **887 936 bytes** en el JSON de
+    transporte, de los que **665 822 bytes** corresponden al bloque zstd
+    antes de codificarlo en base64url.
+  - Con **10 000 NZB** en SQLite en memoria, seleccionar 16 planes
+    vencidos costó **31,9 µs**. Seleccionar e instalar un plan de prueba
+    costó **106 µs**. Asignar, codificar y liberar una tarea corta
+    costó **91,7 µs**. Estas cifras excluyen la lectura de NZB y la red.
+  - **Pendiente** la validación del flujo distribuido completo con
+    proveedores reales.
 
 ## Pendiente (sin bloqueo)
 

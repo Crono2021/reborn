@@ -25,20 +25,17 @@ interface Group {
 }
 
 const CONF_ORDER = ["unverified", "probable", "confirmed"];
-const REPLICA_ORDER: ReplicaSummaryStatus[] = ["unavailable", "corrupt", "incomplete", "pending", "unchecked", "verified"];
+const REPLICA_ORDER: ReplicaSummaryStatus[] = ["unavailable", "incomplete", "pending", "unchecked", "verified"];
 
 function replicaTone(status: string): Tone {
   switch (status) {
     case "verified":
-    case "ok":
       return "good";
     case "pending":
       return "info";
     case "incomplete":
       return "warn";
-    case "corrupt":
     case "unavailable":
-    case "missing":
       return "bad";
     default:
       return "neutral";
@@ -47,9 +44,6 @@ function replicaTone(status: string): Tone {
 
 function replicaSummaryLabel(t: TFunction, rep?: NzbReplicaSummary | null): string {
   const st = rep?.status ?? "unchecked";
-  if (st === "incomplete" && rep && rep.segments_total > 0) {
-    return t("catalog.replica.incomplete", { present: rep.segments_present, total: rep.segments_total });
-  }
   if (st === "incomplete") return t("catalog.replica.incompleteShort");
   return t(`catalog.replica.${st}`, st);
 }
@@ -219,18 +213,9 @@ function FileRow({ r, reload, onError }: { r: CatalogRow; reload: () => Promise<
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-semibold text-muted">{t("catalog.replicaColumn")}:</span>
               <Status tone={replicaTone(r.replica?.status ?? "unchecked")}>{replicaSummaryLabel(t, r.replica)}</Status>
-              {r.replica?.worker_verification && (
-                <span className="text-[11px] text-muted">
-                  {t("catalog.replicaWorker", {
-                    checked: r.replica.worker_verification.checked,
-                    mode: r.replica.worker_verification.cross_server
-                      ? t("catalog.replicaWorkerCross")
-                      : t("catalog.replicaWorkerSame"),
-                    ms: r.replica.worker_verification.elapsed_ms,
-                  })}
-                  {r.replica.worker_verification.not_propagated > 0
-                    ? t("catalog.replicaWorkerNotProp", { n: r.replica.worker_verification.not_propagated })
-                    : ""}
+              {r.replica && r.replica.segments_total > 0 && (
+                <span className="text-muted">
+                  {t("catalog.replicaSegments", { present: r.replica.segments_present, total: r.replica.segments_total })}
                 </span>
               )}
               <Button
@@ -242,54 +227,18 @@ function FileRow({ r, reload, onError }: { r: CatalogRow; reload: () => Promise<
                 <ShieldCheck size={13} /> {t("catalog.replicaCheckNow")}
               </Button>
             </div>
-            {r.replica && r.replica.accounts.length > 0 && (
-              <div className="mt-2 overflow-x-auto">
-                <table className="w-full text-left text-[11px]">
-                  <thead className="text-muted">
-                    <tr className="border-b border-line/70">
-                      <th className="py-1 pr-2 font-medium">{t("catalog.replicaAccountCol")}</th>
-                      <th className="py-1 pr-2 font-medium">{t("catalog.replicaStatusCol")}</th>
-                      <th className="py-1 pr-2 font-medium">{t("catalog.replicaDetailCol")}</th>
-                      <th className="py-1 text-right font-medium">{t("catalog.replicaCheckedCol")}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-line/50">
-                    {r.replica.accounts.map((acc) => (
-                      <tr key={acc.account_label}>
-                        <td className="py-1 pr-2 font-medium">{acc.account_label}</td>
-                        <td className="py-1 pr-2">
-                          <Status tone={replicaTone(acc.status)}>
-                            {acc.status === "incomplete" && acc.segments_total > 0
-                              ? t("catalog.replica.incomplete", { present: acc.segments_present, total: acc.segments_total })
-                              : t(`catalog.replica.${acc.status}`, acc.status)}
-                          </Status>
-                        </td>
-                        <td className="py-1 pr-2 text-muted">
-                          {acc.segments_total > 0 && (
-                            <span>
-                              {t("catalog.replicaSegments", { present: acc.segments_present, total: acc.segments_total })}
-                            </span>
-                          )}
-                          {acc.bodies_sampled > 0 && (
-                            <span>
-                              {acc.segments_total > 0 ? " · " : ""}
-                              {t("catalog.replicaBodies", { ok: acc.bodies_ok, sampled: acc.bodies_sampled })}
-                            </span>
-                          )}
-                          {acc.last_error && (
-                            <span className="block truncate text-bad" title={acc.last_error}>
-                              {acc.last_error}
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-1 text-right whitespace-nowrap text-muted">
-                          {ago(acc.checked_at, i18n.language)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+            {r.replica && r.replica.checks.length > 0 && (
+              <ul className="mt-2 divide-y divide-line/50 text-[11px]">
+                {r.replica.checks.map((check) => (
+                  <li key={check.worker_id} className="flex flex-wrap items-center justify-between gap-x-3 py-1">
+                    <span className="font-medium">{check.coordinator ? t("catalog.replicaCoordinator") : check.worker}</span>
+                    <span className="text-muted">{t("catalog.replicaReports", { count: check.tasks })}</span>
+                    <span className="text-muted" title={new Date(check.checked_at * 1000).toLocaleString(i18n.language)}>
+                      {ago(check.checked_at, i18n.language)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
             )}
           </div>
         </div>

@@ -20,6 +20,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod replica;
+pub use replica::*;
+
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_NZB_BYTES: usize = 64 * 1024 * 1024;
 
@@ -94,6 +97,9 @@ pub struct ClaimRequest {
     /// Missing in older workers, which always could: defaults to true.
     #[serde(default = "yes")]
     pub supports_hoster_source: bool,
+    /// Worker can use a fresh checkpoint for a replica repair.
+    #[serde(default)]
+    pub supports_replica_generation: bool,
 }
 
 fn yes() -> bool {
@@ -111,6 +117,9 @@ pub struct Assignment {
     pub assigned_at: i64,
     pub lease_expires_at: i64,
     pub heartbeat_interval_secs: u64,
+    /// A replica loss requires a fresh publication, including on the prior worker.
+    #[serde(default)]
+    pub replica_generation: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,9 +395,7 @@ pub struct CompleteRequest {
     pub source_id: Option<String>,
     pub bytes_downloaded: u64,
     pub bytes_uploaded: u64,
-    /// Post-upload check done by the worker, when it has a Usenet account
-    /// for downloading (optional: workers without one skip it, and older
-    /// workers never send it).
+    /// Legacy worker telemetry. Accepted for wire compatibility and ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<UploadVerification>,
 }

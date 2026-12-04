@@ -271,22 +271,130 @@ ALTER TABLE nzbs ADD COLUMN worker_not_propagated INTEGER;
 ALTER TABLE nzbs ADD COLUMN worker_cross_server INTEGER;
 ALTER TABLE nzbs ADD COLUMN worker_check_ms INTEGER;
 "#,
+    // Distributed Omicron checks and private spool fingerprints.
+    r#"
+ALTER TABLE jobs ADD COLUMN replica_generation INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX assignments_worker_job ON assignments(worker_id, job_id);
+-- Legacy verified rows may have been checked on a different backbone.
+UPDATE nzbs SET state = 'complete' WHERE state = 'verified';
+-- Keep historic account checks and worker telemetry for existing databases.
+ALTER TABLE assignments ADD COLUMN completed_nzb_id TEXT;
+
+CREATE TABLE replica_checks (
+    nzb_id TEXT PRIMARY KEY REFERENCES nzbs(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'pending',
+    -- Non-NULL until the planner has materialized the first tasks or the next
+    -- maintenance sample. NULL means the current round has tasks or is closed.
+    plan_at INTEGER,
+    version INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    present INTEGER NOT NULL DEFAULT 0,
+    checked_at INTEGER,
+    force_full INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX replica_plan_due ON replica_checks(plan_at, nzb_id)
+    WHERE plan_at IS NOT NULL AND (status != 'verified' OR force_full = 1);
+CREATE INDEX replica_maintenance_due ON replica_checks(plan_at, nzb_id)
+    WHERE plan_at IS NOT NULL AND status = 'verified' AND force_full = 0;
+INSERT INTO replica_checks(nzb_id, status, plan_at)
+    SELECT id, CASE state WHEN 'unavailable' THEN 'unavailable' ELSE 'pending' END,
+           CASE state WHEN 'complete' THEN created_at + 3600 END
+    FROM nzbs WHERE state IN ('complete', 'unavailable');
+
+CREATE TABLE replica_shards (
+    id INTEGER PRIMARY KEY,
+    nzb_id TEXT NOT NULL REFERENCES replica_checks(nzb_id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    first_segment INTEGER NOT NULL,
+    segments BLOB NOT NULL,
+    segment_count INTEGER NOT NULL,
+    bodies TEXT NOT NULL
+);
+CREATE INDEX replica_shards_nzb ON replica_shards(nzb_id, version);
+
+CREATE TABLE replica_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shard_id INTEGER NOT NULL REFERENCES replica_shards(id) ON DELETE CASCADE,
+    first_idx INTEGER NOT NULL,
+    end_idx INTEGER NOT NULL,
+    subset TEXT,
+    maintenance INTEGER NOT NULL,
+    stage TEXT NOT NULL DEFAULT 'primary',
+    due_at INTEGER NOT NULL,
+    available_at INTEGER,
+    checker TEXT,
+    account_id TEXT,
+    token_hash TEXT,
+    primary_checker TEXT,
+    primary_bad TEXT,
+    audit_checker TEXT,
+    audit_bad TEXT,
+    present INTEGER NOT NULL DEFAULT 0,
+    bad_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX replica_tasks_due ON replica_tasks(available_at, id) WHERE available_at IS NOT NULL;
+CREATE INDEX replica_tasks_shard ON replica_tasks(shard_id);
+CREATE INDEX replica_tasks_checker ON replica_tasks(checker, available_at) WHERE checker IS NOT NULL;
+
+CREATE TABLE replica_reports (
+    id INTEGER PRIMARY KEY,
+    task_id INTEGER NOT NULL,
+    nzb_id TEXT NOT NULL REFERENCES replica_checks(nzb_id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    first_segment INTEGER NOT NULL,
+    stage TEXT NOT NULL,
+    first_idx INTEGER NOT NULL,
+    end_idx INTEGER NOT NULL,
+    subset TEXT,
+    checker TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    checked_at INTEGER NOT NULL,
+    segments_present INTEGER NOT NULL,
+    segments_total INTEGER NOT NULL,
+    bodies_ok INTEGER NOT NULL,
+    bodies_sampled INTEGER NOT NULL,
+    result TEXT NOT NULL,
+    elapsed_ms INTEGER NOT NULL
+);
+CREATE INDEX replica_reports_nzb ON replica_reports(nzb_id, version, id DESC);
+
+CREATE TABLE replica_peers (
+    worker_id TEXT PRIMARY KEY,
+    seen_at INTEGER NOT NULL
+);
+CREATE TABLE replica_fingerprints (
+    worker_id TEXT NOT NULL REFERENCES replica_peers(worker_id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    measured_at INTEGER NOT NULL,
+    high TEXT NOT NULL,
+    rates TEXT NOT NULL,
+    known INTEGER NOT NULL,
+    capacity INTEGER NOT NULL,
+    spool TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (worker_id, account_id)
+);
+CREATE INDEX replica_fingerprints_spool ON replica_fingerprints(spool, measured_at, worker_id);
+"#,
 ];
 
 mod external_nzb;
 mod public_catalog;
 mod replica;
+mod replica_tasks;
 mod rounds;
+mod spools;
 mod tmdb;
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
 pub use public_catalog::{PublicItem, PublicQuery};
 pub use replica::{
-    DEFAULT_REPLICA_CONNECTIONS, IncompleteOutcome, KEY_REPLICA_ACCOUNTS, MAX_REPLICA_ACCOUNTS,
-    MAX_REPLICA_CONNECTIONS, NzbReplicaSummary, ReplicaAccount, ReplicaAccountInput,
-    ReplicaAccountStatus, ReplicaAccountTestInput, ReplicaAccountView, ReplicaStats,
-    ReplicaWorkItem, WorkerVerificationView,
+    MAX_REPLICA_ACCOUNTS, ReplicaAccount, ReplicaAccountInput, ReplicaAccountTestInput,
+};
+pub use replica_tasks::{
+    NzbReplicaSummary, ReplicaLease, ReplicaPlan, ReplicaShard, enqueue_replica,
 };
 pub use rounds::MAX_ROUNDS;
+pub(crate) use spools::FALLBACK;
 pub use tmdb::{MediaKey, WorkerActivity};
 
 /// Setting that hides the community view from workers (absent = shown).
@@ -1733,6 +1841,7 @@ impl Store {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction()?;
         let n = tx.execute("UPDATE workers SET revoked = 1 WHERE id = ?1", [id])?;
+        Self::remove_replica_peer(&tx, id, now)?;
         if n == 0 {
             return Err(StoreError::NotFound);
         }
@@ -1801,8 +1910,10 @@ impl Store {
     /// match instead of sorting every pending job.
     fn next_job(
         tx: &Connection,
+        worker_id: &str,
         supports_nzb_source: bool,
         supports_hoster_source: bool,
+        fresh_checkpoint: bool,
     ) -> Result<Option<(String, String, i64)>, StoreError> {
         let compatible_source = match (supports_nzb_source, supports_hoster_source) {
             (true, true) => "",
@@ -1822,11 +1933,14 @@ impl Store {
                     "SELECT priority, created_at, id, link, attempts FROM jobs
                      WHERE state = ?1 AND attempts < max_attempts
                        AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.job_id = jobs.id AND a.state = 'active')
+                       AND (?2 OR replica_generation = 0 OR NOT EXISTS (
+                           SELECT 1 FROM assignments old WHERE old.worker_id = ?3 AND old.job_id = jobs.id
+                       ))
                        {new_filter} {compatible_source}
                      ORDER BY priority DESC, created_at ASC LIMIT 1"
                 );
                 let row: Option<(i64, i64, String, String, i64)> = tx
-                    .query_row(&sql, [state], |r| {
+                    .query_row(&sql, params![state, fresh_checkpoint, worker_id], |r| {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                     })
                     .optional()?;
@@ -1876,6 +1990,25 @@ impl Store {
         supports_nzb_source: bool,
         supports_hoster_source: bool,
     ) -> Result<Option<ClaimedAssignment>, StoreError> {
+        self.claim_with_replica(
+            worker_id,
+            now,
+            supports_nzb_source,
+            supports_hoster_source,
+            true,
+        )
+    }
+
+    /// Old workers can still take fresh jobs and repair jobs they have never
+    /// held. A repair must not reuse a completed checkpoint on its old worker.
+    pub fn claim_with_replica(
+        &self,
+        worker_id: &str,
+        now: i64,
+        supports_nzb_source: bool,
+        supports_hoster_source: bool,
+        fresh_checkpoint: bool,
+    ) -> Result<Option<ClaimedAssignment>, StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Workers only report their status while they can't work, so a claim
@@ -1910,11 +2043,22 @@ impl Store {
         if busy > 0 {
             return Ok(None);
         }
-        let job = Self::next_job(&tx, supports_nzb_source, supports_hoster_source)?;
+        let job = Self::next_job(
+            &tx,
+            worker_id,
+            supports_nzb_source,
+            supports_hoster_source,
+            fresh_checkpoint,
+        )?;
         let Some((job_id, link, attempts)) = job else {
             tx.commit()?;
             return Ok(None);
         };
+        let replica_generation = tx.query_row(
+            "SELECT replica_generation FROM jobs WHERE id = ?1",
+            [&job_id],
+            |r| r.get(0),
+        )?;
         let assignment_id = new_id();
         let lease_token = format!("lse_{}", random_token());
         let attempt = attempts + 1;
@@ -1951,13 +2095,14 @@ impl Store {
                 assigned_at: now,
                 lease_expires_at: expires,
                 heartbeat_interval_secs: self.settings.heartbeat_secs,
+                replica_generation,
             },
         }))
     }
 
-    /// Validates the fencing triple inside `tx`; returns the job id.
+    /// Validates the fencing triple and returns the job id.
     fn check_lease(
-        tx: &rusqlite::Transaction<'_>,
+        tx: &Connection,
         worker_id: &str,
         assignment_id: &str,
         lease_token: &str,
@@ -2050,7 +2195,9 @@ impl Store {
         if let Some(sid) = source_id {
             let other: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM jobs WHERE source_id = ?1 AND id != ?2 AND state IN ('completed','reused') LIMIT 1",
+                    "SELECT j.id FROM jobs j JOIN nzbs n ON n.id = j.nzb_id
+                     WHERE j.source_id = ?1 AND j.id != ?2 AND j.state IN ('completed','reused')
+                       AND n.state IN ('complete','verified') LIMIT 1",
                     params![sid, job],
                     |r| r.get(0),
                 )
@@ -2099,7 +2246,8 @@ impl Store {
     ) -> Result<Option<String>, StoreError> {
         let done: Option<(String, String)> = c
             .query_row(
-                "SELECT a.state, j.nzb_id FROM assignments a JOIN jobs j ON j.id = a.job_id
+                "SELECT a.state, COALESCE(a.completed_nzb_id, j.nzb_id)
+                 FROM assignments a JOIN jobs j ON j.id = a.job_id
                  WHERE a.id = ?1 AND a.lease_token_hash = ?2 AND a.worker_id = ?3",
                 params![req.assignment_id, hash_token(&req.lease_token), worker_id],
                 |r| {
@@ -2124,21 +2272,6 @@ impl Store {
         nzb_dir: &Path,
         now: i64,
     ) -> Result<(String, bool), StoreError> {
-        self.complete_once_with_replica_delays(worker_id, req, nzb_dir, now, 120, 30)
-    }
-
-    /// Like [`Store::complete_once`], with configurable first-check delays
-    /// (`first_delay_secs` by default, `fast_delay_secs` when the worker
-    /// already confirmed cross-server propagation with 0 missing articles).
-    pub fn complete_once_with_replica_delays(
-        &self,
-        worker_id: &str,
-        req: &reborn_protocol::CompleteRequest,
-        nzb_dir: &Path,
-        now: i64,
-        first_delay_secs: i64,
-        fast_delay_secs: i64,
-    ) -> Result<(String, bool), StoreError> {
         let nzb = reborn_nzb::Nzb::parse(req.nzb_xml.as_bytes())
             .map_err(|e| StoreError::Invalid(format!("NZB: {e}")))?;
         if !nzb_matches_completed_files(&nzb, &req.files) {
@@ -2152,122 +2285,108 @@ impl Store {
         // Idempotency: already completed by this same assignment? Checked
         // before compressing too, so a worker retrying after a timeout gets
         // its answer at once instead of waiting for another compression.
-        if let Some(nzb_id) = Self::completed_nzb(&self.conn.lock().unwrap(), worker_id, req)? {
-            return Ok((nzb_id, false));
+        {
+            let c = self.conn.lock().unwrap();
+            if let Some(nzb_id) = Self::completed_nzb(&c, worker_id, req)? {
+                return Ok((nzb_id, false));
+            }
+            Self::check_lease(&c, worker_id, &req.assignment_id, &req.lease_token, now)?;
         }
         // Compressed outside the database lock (0.05 s for the NZB of a
         // 10 GB file, 0.6 s for a 215 GB upload; see `nzb_storage`).
         let stored = crate::nzb_storage::compress(req.nzb_xml.as_bytes())
             .map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
-        let mut c = self.conn.lock().unwrap();
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(nzb_id) = Self::completed_nzb(&tx, worker_id, req)? {
-            return Ok((nzb_id, false));
-        }
-        let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
         let nzb_id = new_id();
         let xml_sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(req.nzb_xml.as_bytes()));
         std::fs::create_dir_all(nzb_dir)
             .map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
         let path = nzb_dir.join(crate::nzb_storage::file_name(&nzb_id));
         std::fs::write(&path, &stored).map_err(|e| StoreError::Invalid(format!("storage: {e}")))?;
-        let (w_checked, w_not_prop, w_cross, w_ms) = match req.verification {
-            Some(v) => (
-                Some(saturating_i64(v.checked)),
-                Some(saturating_i64(v.not_propagated)),
-                Some(i64::from(v.cross_server)),
-                Some(saturating_i64(v.elapsed_ms)),
-            ),
-            None => (None, None, None, None),
-        };
-        tx.execute(
-            "INSERT INTO nzbs (id, job_id, provenance, state, size, xml_sha256, created_at,
-                worker_checked, worker_not_propagated, worker_cross_server, worker_check_ms)
-             VALUES (?1, ?2, 'local_generated', 'complete', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                nzb_id,
-                job,
-                req.nzb_xml.len() as i64,
-                xml_sha,
-                now,
-                w_checked,
-                w_not_prop,
-                w_cross,
-                w_ms,
-            ],
-        )?;
-        let replica_delay = match req.verification {
-            Some(v) if v.cross_server && v.not_propagated == 0 => fast_delay_secs.max(0),
-            _ => first_delay_secs.max(0),
-        };
-        replica::enqueue_nzb_replicas_tx(&tx, &nzb_id, now.saturating_add(replica_delay))?;
-        // The catalog entries take what the job is (set at import), plus any
-        // streaming container probe metadata the worker extracted before sanitization.
-        let job_has_tmdb: Option<i64> = tx
-            .query_row("SELECT tmdb_id FROM jobs WHERE id = ?1", [&job], |r| {
-                r.get(0)
-            })
-            .optional()?
-            .flatten();
-        fn clip_str(s: &str, max_chars: usize) -> String {
-            s.chars().take(max_chars).collect()
-        }
-        fn sanitize_media_info(
-            m: &reborn_protocol::FileMediaInfo,
-        ) -> reborn_protocol::FileMediaInfo {
-            reborn_protocol::FileMediaInfo {
-                width: m.width.clamp(0, 65535),
-                height: m.height.clamp(0, 65535),
-                video_codec: clip_str(&m.video_codec, 64),
-                hdr_format: clip_str(&m.hdr_format, 64),
-                audio: m
-                    .audio
-                    .iter()
-                    .take(32)
-                    .map(|a| reborn_protocol::AudioStreamInfo {
-                        codec: clip_str(&a.codec, 64),
-                        channels: a.channels.clamp(0, 64),
-                        language: clip_str(&a.language, 32),
-                    })
-                    .collect(),
-                subtitles: m
-                    .subtitles
-                    .iter()
-                    .take(64)
-                    .map(|s| reborn_protocol::SubtitleStreamInfo {
-                        language: clip_str(&s.language, 32),
-                        forced: s.forced,
-                    })
-                    .collect(),
-                duration_secs: m.duration_secs.filter(|&d| d <= 864_000),
-                container_title: clip_str(&m.container_title, 512),
-                container_ext: clip_str(&m.container_ext, 16),
+        let result = (|| {
+            let mut c = self.conn.lock().unwrap();
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(id) = Self::completed_nzb(&tx, worker_id, req)? {
+                return Ok((id, false));
             }
-        }
-        for f in &req.files {
-            let safe_media = f.media_info.as_ref().map(sanitize_media_info);
-            let safe_path: Vec<String> = f
-                .original_path
-                .iter()
-                .take(8)
-                .map(|p| clip_str(p, 256))
-                .collect();
-            let media_json = safe_media
-                .as_ref()
-                .and_then(|m| serde_json::to_string(m).ok());
-            let path_json = (!safe_path.is_empty())
-                .then(|| serde_json::to_string(&safe_path).ok())
-                .flatten();
-            let duration_secs = safe_media
-                .as_ref()
-                .and_then(|m| m.duration_secs)
-                .map(|d| d as i64);
-            let (match_source, match_status) = if job_has_tmdb.is_some() {
-                ("csv", "confirmed")
-            } else {
-                ("unidentified", "unidentified")
-            };
+            let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
             tx.execute(
+                "INSERT INTO nzbs (id, job_id, provenance, state, size, xml_sha256, created_at)
+                 VALUES (?1, ?2, 'local_generated', 'complete', ?3, ?4, ?5)",
+                params![nzb_id, job, req.nzb_xml.len() as i64, xml_sha, now],
+            )?;
+            enqueue_replica(
+                &tx,
+                &nzb_id,
+                nzb.files.iter().map(|f| f.segments.len()).sum(),
+                now.saturating_add(3600),
+            )?;
+            // The catalog entries take what the job is (set at import), plus any
+            // streaming container probe metadata the worker extracted before sanitization.
+            let job_has_tmdb: Option<i64> = tx
+                .query_row("SELECT tmdb_id FROM jobs WHERE id = ?1", [&job], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            fn clip_str(s: &str, max_chars: usize) -> String {
+                s.chars().take(max_chars).collect()
+            }
+            fn sanitize_media_info(
+                m: &reborn_protocol::FileMediaInfo,
+            ) -> reborn_protocol::FileMediaInfo {
+                reborn_protocol::FileMediaInfo {
+                    width: m.width.clamp(0, 65535),
+                    height: m.height.clamp(0, 65535),
+                    video_codec: clip_str(&m.video_codec, 64),
+                    hdr_format: clip_str(&m.hdr_format, 64),
+                    audio: m
+                        .audio
+                        .iter()
+                        .take(32)
+                        .map(|a| reborn_protocol::AudioStreamInfo {
+                            codec: clip_str(&a.codec, 64),
+                            channels: a.channels.clamp(0, 64),
+                            language: clip_str(&a.language, 32),
+                        })
+                        .collect(),
+                    subtitles: m
+                        .subtitles
+                        .iter()
+                        .take(64)
+                        .map(|s| reborn_protocol::SubtitleStreamInfo {
+                            language: clip_str(&s.language, 32),
+                            forced: s.forced,
+                        })
+                        .collect(),
+                    duration_secs: m.duration_secs.filter(|&d| d <= 864_000),
+                    container_title: clip_str(&m.container_title, 512),
+                    container_ext: clip_str(&m.container_ext, 16),
+                }
+            }
+            for f in &req.files {
+                let safe_media = f.media_info.as_ref().map(sanitize_media_info);
+                let safe_path: Vec<String> = f
+                    .original_path
+                    .iter()
+                    .take(8)
+                    .map(|p| clip_str(p, 256))
+                    .collect();
+                let media_json = safe_media
+                    .as_ref()
+                    .and_then(|m| serde_json::to_string(m).ok());
+                let path_json = (!safe_path.is_empty())
+                    .then(|| serde_json::to_string(&safe_path).ok())
+                    .flatten();
+                let duration_secs = safe_media
+                    .as_ref()
+                    .and_then(|m| m.duration_secs)
+                    .map(|d| d as i64);
+                let (match_source, match_status) = if job_has_tmdb.is_some() {
+                    ("csv", "confirmed")
+                } else {
+                    ("unidentified", "unidentified")
+                };
+                tx.execute(
                 "INSERT INTO catalog_files (job_id, nzb_id, original_name, publish_name, size, sha256, provenance,
                     confidence, worker_id, published_at, kind, tmdb_id, season, episode, quality, audio,
                     media_info_json, original_path_json, duration_secs, match_source, match_status)
@@ -2290,14 +2409,14 @@ impl Store {
                     match_status,
                 ],
             )?;
-            let catalog_file_id = tx.last_insert_rowid();
-            let detail = f.media_info.as_ref().map(|m| {
-                format!(
-                    "{}x{} {} dur={:?}s title={:?}",
-                    m.width, m.height, m.video_codec, m.duration_secs, m.container_title
-                )
-            });
-            tx.execute(
+                let catalog_file_id = tx.last_insert_rowid();
+                let detail = f.media_info.as_ref().map(|m| {
+                    format!(
+                        "{}x{} {} dur={:?}s title={:?}",
+                        m.width, m.height, m.video_codec, m.duration_secs, m.container_title
+                    )
+                });
+                tx.execute(
                 "INSERT INTO catalog_events (catalog_file_id, nzb_id, event_type, original_name, match_source, detail, created_at)
                  VALUES (?1, ?2, 'registered', ?3, ?4, ?5, ?6)",
                 params![
@@ -2309,38 +2428,43 @@ impl Store {
                     now,
                 ],
             )?;
-        }
-        tx.execute(
-            "UPDATE assignments SET state = 'completed', ended_at = ?2 WHERE id = ?1",
-            params![req.assignment_id, now],
-        )?;
-        // Display title: the main (largest) file, unless a heartbeat set one.
-        let title = req
-            .files
-            .iter()
-            .max_by_key(|f| f.size)
-            .and_then(|f| clean_title(&f.original_name));
-        tx.execute(
+            }
+            tx.execute(
+                "UPDATE assignments SET state = 'completed', ended_at = ?2, completed_nzb_id = ?3 WHERE id = ?1",
+                params![req.assignment_id, now, nzb_id],
+            )?;
+            // Display title: the main (largest) file, unless a heartbeat set one.
+            let title = req
+                .files
+                .iter()
+                .max_by_key(|f| f.size)
+                .and_then(|f| clean_title(&f.original_name));
+            tx.execute(
             "UPDATE jobs SET state = 'completed', nzb_id = ?2, completed_at = ?3, updated_at = ?3,
                 source_id = COALESCE(?4, source_id), bytes_confirmed = bytes_total,
                 title = COALESCE(title, ?5) WHERE id = ?1",
             params![job, nzb_id, now, req.source_id, title],
         )?;
-        tx.execute(
+            tx.execute(
             "UPDATE workers SET jobs_completed = jobs_completed + 1, bytes_downloaded = bytes_downloaded + ?2,
                 bytes_uploaded = bytes_uploaded + ?3, status = 'available' WHERE id = ?1",
             params![worker_id, req.bytes_downloaded as i64, req.bytes_uploaded as i64],
         )?;
-        Self::event(
-            &tx,
-            now,
-            Some(&job),
-            Some(worker_id),
-            "completed",
-            Some(&nzb_id),
-        );
-        tx.commit()?;
-        Ok((nzb_id, true))
+            Self::event(
+                &tx,
+                now,
+                Some(&job),
+                Some(worker_id),
+                "completed",
+                Some(&nzb_id),
+            );
+            tx.commit()?;
+            Ok((nzb_id, true))
+        })();
+        if !matches!(&result, Ok((_, true))) {
+            let _ = std::fs::remove_file(path);
+        }
+        result
     }
 
     pub fn fail(
@@ -2411,15 +2535,9 @@ impl Store {
             .query_row("SELECT id FROM nzbs WHERE id = ?1", [id], |r| r.get(0))
             .optional()?;
         let id = exists.ok_or(StoreError::NotFound)?;
+        drop(c);
         // ids are generated by us ([a-z2-7]); never derived from user input.
-        // NZBs stored by older versions are plain `{id}.nzb`.
-        let stored = nzb_dir.join(crate::nzb_storage::file_name(&id));
-        let legacy = nzb_dir.join(format!("{id}.nzb"));
-        Ok(if !stored.exists() && legacy.exists() {
-            legacy
-        } else {
-            stored
-        })
+        Ok(crate::nzb_storage::stored_path(nzb_dir, &id))
     }
 
     /// Imports an NZB that was not generated by our workers. `provenance` is
@@ -2454,7 +2572,12 @@ impl Store {
             "INSERT INTO nzbs (id, provenance, state, indexer, size, xml_sha256, created_at) VALUES (?1, ?2, 'complete', ?3, ?4, ?5, ?6)",
             params![id, provenance, indexer, xml.len() as i64, data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(xml.as_bytes())), now],
         )?;
-        replica::enqueue_nzb_replicas_tx(&tx, &id, now)?;
+        enqueue_replica(
+            &tx,
+            &id,
+            nzb.files.iter().map(|f| f.segments.len()).sum(),
+            now.saturating_add(3600),
+        )?;
         for f in &nzb.files {
             let name = f
                 .subject

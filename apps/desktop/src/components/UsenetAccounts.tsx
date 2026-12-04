@@ -1,6 +1,6 @@
 // Up to five Usenet accounts, each for downloading, uploading or both.
 // Every upload account posts at once; a download account (optional) is used
-// for NZB sources and to check that uploads arrived whole.
+// for NZB sources.
 import { ArrowDown, ArrowDownUp, ArrowUp, ChevronDown, Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { MAX_USENET_ACCOUNTS, PROFILE, roleDownloads, roleUploads, type UsenetProfile, type UsenetRole, type WorkerConfig } from "../lib/ipc";
@@ -78,9 +78,7 @@ export function UsenetAccounts({
 }) {
   const { t } = useTranslation();
   const set = (i: number, p: Partial<AccountDraft>) => onChange(value.map((a, j) => (j === i ? { ...a, ...p } : a)));
-  const downloads = value.filter((a) => roleDownloads(a.role));
   const uploads = value.filter((a) => roleUploads(a.role));
-  const separate = downloads.find((d) => !uploads.some((u) => u.draft.host.trim().toLowerCase() === d.draft.host.trim().toLowerCase() && u.draft.port === d.draft.port && u.draft.user.trim() === d.draft.user.trim()));
   return (
     <div className="space-y-3">
       {value.map((a, i) => {
@@ -144,15 +142,7 @@ export function UsenetAccounts({
           {t("accounts.add")}
         </Button>
       </div>
-      {!uploads.length ? (
-        <Notice tone="bad">{t("accounts.needUpload")}</Notice>
-      ) : !downloads.length ? (
-        <Notice tone="info">{t("accounts.checkOff")}</Notice>
-      ) : separate ? (
-        <Notice tone="good">{t("accounts.checkBackground", { host: separate.draft.host || "—" })}</Notice>
-      ) : (
-        <Notice tone="info">{t("accounts.checkEnd")}</Notice>
-      )}
+      {!uploads.length && <Notice tone="bad">{t("accounts.needUpload")}</Notice>}
     </div>
   );
 }

@@ -1798,15 +1798,19 @@ dependencies = [
  "axum",
  "data-encoding",
  "futures",
+ "getrandom 0.4.3",
  "jiff",
  "mime_guess",
  "reborn-core",
  "reborn-indexers",
  "reborn-media",
+ "reborn-nntp",
  "reborn-nzb",
  "reborn-protocol",
  "reborn-provider-alldebrid",
  "reborn-providers",
+ "reborn-testkit",
+ "reborn-yenc",
  "reqwest",
  "rusqlite",
  "rusqlite_migration",
@@ -1870,8 +1874,10 @@ dependencies = [
 name = "reborn-nntp"
 version = "0.1.12"
 dependencies = [
+ "futures",
  "jiff",
  "reborn-core",
+ "reborn-protocol",
  "reborn-testkit",
  "reborn-yenc",
  "rustls",
@@ -1919,8 +1925,10 @@ dependencies = [
 name = "reborn-protocol"
 version = "0.1.12"
 dependencies = [
+ "data-encoding",
  "serde",
  "serde_json",
+ "zstd",
 ]
 
 [[package]]

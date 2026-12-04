@@ -60,25 +60,15 @@ Requiere salida HTTPS hacia `api.telegram.org`.
 
 ## Verificación de réplicas Usenet (opcional)
 
-En el panel → *Ajustes → Verificación de réplicas*: hasta 5 cuentas Usenet de
-solo lectura/comprobación (etiqueta, host, puerto, TLS, usuario, contraseña de
-solo escritura y conexiones de 1 a 20, por defecto 4). Sin cuentas configuradas
-no se realizan comprobaciones y la API Newznab pública sigue exponiendo los NZB
-en estado `complete` y `verified`. Al añadir la primera cuenta, los NZB ya
-completados se encolan repartidos en el tiempo y la API Newznab pasa a exponer
-únicamente los NZB en estado `verified` (confirmados en todas las cuentas).
+La comprobación de Omicron se activa automáticamente al detectar cuentas
+de workers con acceso a ese spool. El panel permite guardar hasta cinco
+cuentas de respaldo en *Ajustes → Cuentas Omicron de respaldo*. El
+coordinador usa una cuenta reconocida como Omicron si ningún worker toma
+la tarea en el primer minuto. Cada comprobación usa hasta cuatro conexiones.
 
-Variables de entorno de ajuste (todas opcionales):
-
-| Variable | Por defecto | Descripción |
-|---|---|---|
-| `REBORN_REPLICA_FIRST_DELAY_SECS` | `120` | Espera tras `complete` antes de la primera comprobación (s). |
-| `REBORN_REPLICA_FAST_DELAY_SECS` | `30` | Espera reducida cuando el worker informó `cross_server=true` y `not_propagated=0` (s). |
-| `REBORN_REPLICA_MAINT_PER_HOUR` | `60` | Tope de NZB verificados comprobados por hora en el mantenimiento semanal (32 `STAT` al azar). |
-| `REBORN_REPLICA_POLL_SECS` | `15` | Periodo de espera del verificador cuando no hay filas vencidas (s). |
-
-Requiere salida NNTP/NNTPS (puerto 563 con TLS recomendado) hacia los
-proveedores configurados.
+Durante la actualización, la migración programa los NZB existentes para
+comprobarlos en Omicron. El coordinador necesita salida NNTP/NNTPS (puerto
+563 con TLS recomendado) si se configuran cuentas de respaldo.
 
 ## Copias de seguridad
 

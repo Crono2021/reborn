@@ -325,7 +325,15 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
             let ctx =
                 WorkerContext::open(paths.clone(), config.clone(), secrets.clone()).map_err(e2s)?;
-            let chk = runner::check_usenet(&ctx).await.map_err(e2s)?;
+            let saved = ctx
+                .config
+                .usenet_profiles
+                .iter()
+                .find(|p| p.name == name)
+                .expect("profile just added");
+            let chk = runner::check_usenet_profile(&ctx, saved)
+                .await
+                .map_err(e2s)?;
             println!(
                 "✓ Connected{}.",
                 if chk.authenticated {
@@ -347,6 +355,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 save_secret(&secrets, &names::usenet_password(&name), p)?;
             }
             config.save(&paths.config_file).map_err(|e| e.to_string())?;
+            ctx.refresh_usenet_fingerprint(&name).await;
             println!("Profile '{name}' saved.");
         }
         Cmd::Check => {

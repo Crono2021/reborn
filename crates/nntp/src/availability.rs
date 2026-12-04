@@ -11,7 +11,6 @@
 //! connections; a 1 GB episode about a second.
 
 use crate::{NntpConfig, NntpConnection, NntpError};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `STAT` commands sent per write (~30 KB of commands and of replies, well
@@ -33,71 +32,52 @@ pub async fn stat_all(
     }
     let batches = message_ids.len().div_ceil(STAT_BATCH);
     let workers = connections.clamp(1, batches);
-    let ids: Arc<Vec<String>> = Arc::new(message_ids.to_vec());
-    let next = Arc::new(AtomicUsize::new(0));
-    let mut tasks = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        let cfg = cfg.clone();
-        let ids = Arc::clone(&ids);
-        let next = Arc::clone(&next);
-        tasks.push(tokio::spawn(async move {
-            let mut found: Vec<(usize, Vec<bool>)> = Vec::new();
-            let mut conn: Option<NntpConnection> = None;
-            loop {
-                let b = next.fetch_add(1, Ordering::Relaxed);
-                if b >= batches {
-                    break;
-                }
-                let start = b * STAT_BATCH;
-                let end = (start + STAT_BATCH).min(ids.len());
-                let batch: Vec<&str> = ids[start..end].iter().map(String::as_str).collect();
-                let mut attempt = 0u32;
-                let flags = loop {
-                    attempt += 1;
-                    let c = match conn.as_mut() {
-                        Some(c) => c,
-                        None => conn.insert(NntpConnection::connect(&cfg).await?),
-                    };
-                    match c.stat_pipelined(&batch).await {
-                        Ok(flags) => break flags,
-                        Err(e) if e.is_transient() && attempt < 3 => {
-                            // The connection may be mid-response: never reuse it.
-                            conn = None;
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                500 * u64::from(attempt),
-                            ))
-                            .await;
-                        }
-                        Err(e) => return Err(e),
-                    }
+    let next = AtomicUsize::new(0);
+    // Keep connection futures in this task so cancellation closes every
+    // socket before the worker hands the account back to a transfer.
+    let tasks = (0..workers).map(|_| async {
+        let mut found: Vec<(usize, Vec<bool>)> = Vec::new();
+        let mut conn: Option<NntpConnection> = None;
+        loop {
+            let b = next.fetch_add(1, Ordering::Relaxed);
+            if b >= batches {
+                break;
+            }
+            let start = b * STAT_BATCH;
+            let end = (start + STAT_BATCH).min(message_ids.len());
+            let batch: Vec<&str> = message_ids[start..end].iter().map(String::as_str).collect();
+            let mut attempt = 0u32;
+            let flags = loop {
+                attempt += 1;
+                let c = match conn.as_mut() {
+                    Some(c) => c,
+                    None => conn.insert(NntpConnection::connect(cfg).await?),
                 };
-                found.push((start, flags));
-            }
-            if let Some(c) = conn {
-                c.quit().await;
-            }
-            Ok::<_, NntpError>(found)
-        }));
-    }
-    let mut out = vec![false; ids.len()];
-    let mut first_err = None;
-    for t in tasks {
-        match t.await {
-            Ok(Ok(parts)) => {
-                for (start, flags) in parts {
-                    out[start..start + flags.len()].copy_from_slice(&flags);
+                match c.stat_pipelined(&batch).await {
+                    Ok(flags) => break flags,
+                    Err(e) if e.is_transient() && attempt < 3 => {
+                        // The connection may be mid-response: never reuse it.
+                        conn = None;
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            500 * u64::from(attempt),
+                        ))
+                        .await;
+                    }
+                    Err(e) => return Err(e),
                 }
-            }
-            Ok(Err(e)) => {
-                first_err.get_or_insert(e);
-            }
-            Err(e) => {
-                first_err.get_or_insert(NntpError::Protocol(format!("stat task: {e}")));
-            }
+            };
+            found.push((start, flags));
+        }
+        if let Some(c) = conn {
+            c.quit().await;
+        }
+        Ok::<_, NntpError>(found)
+    });
+    let mut out = vec![false; message_ids.len()];
+    for parts in futures::future::try_join_all(tasks).await? {
+        for (start, flags) in parts {
+            out[start..start + flags.len()].copy_from_slice(&flags);
         }
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(out),
-    }
+    Ok(out)
 }

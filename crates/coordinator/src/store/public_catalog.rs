@@ -52,7 +52,11 @@ fn like_escape(s: &str) -> String {
 impl Store {
     /// Published NZBs matching `q`, newest first, and how many match in all.
     /// Only usable NZBs (`complete`/`verified`) with TMDB metadata are listed.
-    pub fn public_search(&self, q: &PublicQuery) -> Result<(Vec<PublicItem>, i64), StoreError> {
+    pub fn public_search(
+        &self,
+        q: &PublicQuery,
+        now: i64,
+    ) -> Result<(Vec<PublicItem>, i64), StoreError> {
         let mut filters = vec![
             "c.tmdb_id IS NOT NULL",
             "c.kind IS NOT NULL",
@@ -81,7 +85,7 @@ impl Store {
             args.push(Value::Text(like_escape(t)));
         }
         let c = self.conn.lock().unwrap();
-        let state_filter = if super::replica::has_replica_accounts_conn(&c)? {
+        let state_filter = if super::spools::omicron_available(&c, now)? {
             "n.state = 'verified'"
         } else {
             "n.state IN ('complete','verified')"

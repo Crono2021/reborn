@@ -142,10 +142,6 @@ pub enum TransferError {
     Config(String),
     #[error("internal error: {0}")]
     Internal(String),
-    /// The post-upload check found articles the server accepted but does not
-    /// have. They were reopened in the checkpoint: a retry reposts only them.
-    #[error("{lost} articles missing after upload; they will be reposted")]
-    LostArticles { lost: u64 },
 }
 
 impl TransferError {
@@ -168,7 +164,7 @@ impl TransferError {
         match self {
             TransferError::Source(e) => e.is_transient() || matches!(e, SourceError::Expired),
             TransferError::Nntp(e) => e.is_transient(),
-            TransferError::Truncated { .. } | TransferError::LostArticles { .. } => true,
+            TransferError::Truncated { .. } => true,
             _ => false,
         }
     }
@@ -216,8 +212,6 @@ pub struct Engine {
     /// Every upload account with the posters it gets (sums to
     /// `cfg.nntp_connections`).
     pub accounts: Vec<PostAccount>,
-    /// Post-upload availability check (`None`: no download account).
-    pub verifier: Option<crate::verify::VerifyTarget>,
     pub store: CheckpointStore,
     pub limits: Arc<Limits>,
 }
@@ -279,7 +273,6 @@ enum Event {
         len: u64,
         snapshot: (Sha256State, u32),
         posted: bool,
-        message_id: String,
     },
     Fatal(TransferError),
 }
@@ -394,16 +387,9 @@ impl Engine {
             cfg,
             nntp: first.nntp.clone(),
             accounts,
-            verifier: None,
             store,
             limits,
         })
-    }
-
-    /// Enables the post-upload check (see [`crate::verify::VerifyTarget`]).
-    pub fn with_verifier(mut self, target: Option<crate::verify::VerifyTarget>) -> Self {
-        self.verifier = target;
-        self
     }
 
     /// Transfers (or resumes) one file. Idempotent: a completed file returns
@@ -414,20 +400,7 @@ impl Engine {
         control: &TransferControl,
         progress: Arc<Progress>,
     ) -> Result<FileOutcome, TransferError> {
-        self.transfer_file_inner(input, FileMode::DATA, control, progress, None)
-            .await
-    }
-
-    /// Like [`Engine::transfer_file`], sending every confirmed article to a
-    /// post-upload check while the file is transferred.
-    pub async fn transfer_file_checked(
-        &self,
-        input: FileInput,
-        control: &TransferControl,
-        progress: Arc<Progress>,
-        verify: Option<crate::verify::ArticleSender>,
-    ) -> Result<FileOutcome, TransferError> {
-        self.transfer_file_inner(input, FileMode::DATA, control, progress, verify)
+        self.transfer_file_inner(input, FileMode::DATA, control, progress)
             .await
     }
 
@@ -442,7 +415,6 @@ impl Engine {
         vol: Par2Volume,
         control: &TransferControl,
         upload_sink: Arc<Progress>,
-        verify: Option<crate::verify::ArticleSender>,
     ) -> Result<NzbFile, TransferError> {
         let size = vol.len();
         let name = vol.file_name;
@@ -467,7 +439,6 @@ impl Engine {
                 },
                 control,
                 par2_progress,
-                verify,
             )
             .await?;
         Ok(outcome.nzb_file)
@@ -782,7 +753,6 @@ impl Engine {
         mode: FileMode,
         control: &TransferControl,
         progress: Arc<Progress>,
-        verify: Option<crate::verify::ArticleSender>,
     ) -> Result<FileOutcome, TransferError> {
         let FileMode {
             publish_name: publish_name_override,
@@ -909,11 +879,6 @@ impl Engine {
                 .segments_confirmed
                 .store(segs.len() as u64, Ordering::Relaxed);
             progress.bytes_confirmed.store(rec.size, Ordering::Relaxed);
-            if let Some(tx) = &verify {
-                for s in &segs {
-                    let _ = tx.send((rec.file_id.clone(), s.idx, s.message_id.clone()));
-                }
-            }
             let nzb_file = build_nzb_file(&ctx, &segs);
             let media_info = rec
                 .media_info
@@ -1021,11 +986,7 @@ impl Engine {
                     len,
                     snapshot,
                     posted: p,
-                    message_id,
                 } => {
-                    if let Some(tx) = &verify {
-                        let _ = tx.send((ctx.file_id.clone(), idx, message_id));
-                    }
                     if p {
                         posted += 1;
                     } else {
@@ -1532,7 +1493,6 @@ async fn read_loop(
                     len: len as u64,
                     snapshot,
                     posted: false,
-                    message_id: s.message_id,
                 });
                 continue;
             }
@@ -1926,7 +1886,6 @@ async fn post_loop(
                 len: job.data.len() as u64,
                 snapshot: job.snapshot.clone(),
                 posted: true,
-                message_id: job.message_id.clone(),
             });
             drop(job); // releases the memory budget
         }
