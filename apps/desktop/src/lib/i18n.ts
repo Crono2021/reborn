@@ -67,7 +67,7 @@ const es = {
   accounts: {
     title: "Cuentas Usenet",
     text: "Hasta 5 cuentas. Las de subida publican a la vez; una de descarga (opcional) sirve como origen y para comprobar que lo subido está entero.",
-    sourceHint: "Se usan tus cuentas Usenet marcadas como descarga (abajo).",
+    sourceHint: "Se descarga con tus cuentas Usenet de descarga (abajo) o, si no tienes, con la de subida.",
     unnamed: "Cuenta {{n}}", missing: "Faltan datos", summary: "{{user}} · {{n}} conexiones",
     role: "Uso de la cuenta",
     roles: { download: "Descarga", upload: "Subida", both: "Ambas" },
@@ -78,7 +78,6 @@ const es = {
     },
     remove: "Quitar", add: "Añadir cuenta", count: "{{n}} de {{max}} cuentas",
     needUpload: "Hace falta al menos una cuenta de subida.",
-    needDownload: "Para descargar desde Usenet hace falta una cuenta de descarga.",
     incomplete: "Completa los datos de todas las cuentas.",
     checkOff: "Sin cuenta de descarga no se comprueba lo subido (es opcional).",
     checkBackground: "Lo subido se comprueba en {{host}} mientras se publica, sin frenar la subida.",
@@ -227,7 +226,7 @@ const en: typeof es = {
   accounts: {
     title: "Usenet accounts",
     text: "Up to 5 accounts. Upload accounts post at the same time; a download account (optional) is used as a source and to check that uploads arrived whole.",
-    sourceHint: "Your Usenet accounts marked as download (below) are used.",
+    sourceHint: "Downloads use your download accounts (below) or, without one, the upload account.",
     unnamed: "Account {{n}}", missing: "Details missing", summary: "{{user}} · {{n}} connections",
     role: "Account use",
     roles: { download: "Download", upload: "Upload", both: "Both" },
@@ -238,7 +237,6 @@ const en: typeof es = {
     },
     remove: "Remove", add: "Add account", count: "{{n}} of {{max}} accounts",
     needUpload: "At least one upload account is needed.",
-    needDownload: "Downloading from Usenet needs a download account.",
     incomplete: "Fill in the details of every account.",
     checkOff: "Without a download account uploads are not checked (optional).",
     checkBackground: "Uploads are checked on {{host}} while posting, without slowing the upload.",

@@ -11,7 +11,9 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 >   (CLI `reborn setup usenet --role`, Ajustes y tarjeta en Inicio). Las de
 >   subida publican a la vez, con posters repartidos según sus conexiones; los
 >   NZB se descargan de la primera de descarga, con las demás de respaldo.
->   Las configuraciones anteriores se interpretan igual que antes.
+>   Una cuenta sin rol (configuraciones anteriores, o la única cuenta) es
+>   **sólo de subida**: no hay comprobación en el worker y los NZB se siguen
+>   leyendo por ella. `--role` vale `upload` por defecto.
 > - Comprobación **opcional**: sólo si hay una cuenta de descarga. Con una
 >   cuenta de otro proveedor corre **mientras se publica** (4 conexiones,
 >   `STAT` encadenados por lotes de 500) y al acabar sólo queda el último

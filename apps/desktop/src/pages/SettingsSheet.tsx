@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 import { accountsFrom, accountsProblem, profilesFrom, UsenetAccounts, type AccountDraft } from "../components/UsenetAccounts";
 import { Button, Choice, Field, Input, More, Notice, PasswordInput, Section, Sheet } from "../components/ui";
 import { explain, type FixTarget } from "../lib/errors";
-import { ipc, normalizeNick, roleDownloads, roleUploads, type Overview, type SourceKind, type WorkerConfig } from "../lib/ipc";
+import { ipc, normalizeNick, roleUploads, type Overview, type SourceKind, type WorkerConfig } from "../lib/ipc";
 
 export default function SettingsSheet({ ov, open, focus, onClose }: { ov: Overview; open: boolean; focus: FixTarget; onClose: () => void }) {
   const { t, i18n } = useTranslation();
@@ -77,7 +77,6 @@ export default function SettingsSheet({ ov, open, focus, onClose }: { ov: Overvi
     if (normalizeNick(nick) === undefined) return setMsg({ tone: "bad", text: t("err.nick") });
     const problem = accountsProblem(accounts);
     if (problem) return setMsg({ tone: "bad", text: t(problem) });
-    if (source === "usenet" && !accounts.some((a) => roleDownloads(a.role))) return setMsg({ tone: "bad", text: t("accounts.needDownload") });
     setBusy(true);
     setMsg(null);
     try {

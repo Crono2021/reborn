@@ -16,12 +16,12 @@ export interface AccountDraft {
   open: boolean;
 }
 
-/** Same inference as the backend (`WorkerConfig::role_of`) for old configs. */
+/** Same inference as the backend (`WorkerConfig::role_of`) for old configs:
+ * the publishing account only uploads, a separate source account downloads. */
 function roleOf(c: WorkerConfig, p: UsenetProfile): UsenetRole | null {
   if (p.role) return p.role;
-  const src = c.source_usenet_profile ?? null;
-  if (p.name === c.active_usenet_profile) return src === null || src === p.name ? "both" : "upload";
-  return p.name === src ? "download" : null;
+  if (p.name === c.active_usenet_profile) return "upload";
+  return p.name === c.source_usenet_profile ? "download" : null;
 }
 
 export function accountsFrom(c: WorkerConfig): AccountDraft[] {
@@ -29,7 +29,7 @@ export function accountsFrom(c: WorkerConfig): AccountDraft[] {
     .map((p) => ({ p, role: roleOf(c, p) }))
     .filter((x): x is { p: UsenetProfile; role: UsenetRole } => x.role !== null)
     .map(({ p, role }) => ({ name: p.name, role, draft: draftFrom(p), kept: true, open: false }));
-  return list.length ? list : [{ name: PROFILE.destination, role: "both", draft: draftFrom(), kept: false, open: true }];
+  return list.length ? list : [{ name: PROFILE.destination, role: "upload", draft: draftFrom(), kept: false, open: true }];
 }
 
 function freeName(list: AccountDraft[]): string {

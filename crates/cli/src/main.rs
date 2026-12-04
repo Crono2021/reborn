@@ -176,8 +176,10 @@ enum Setup {
         usage_percent: u8,
         #[arg(long, default_value = "700 KiB")]
         segment_size: ByteSize,
-        /// What the account is used for: upload, download or both.
-        #[arg(long, value_enum, default_value_t = RoleArg::Both)]
+        /// What the account is used for: upload, download or both. Only
+        /// download (or both) accounts check uploads; without one, NZBs are
+        /// read through the upload account.
+        #[arg(long, value_enum, default_value_t = RoleArg::Upload)]
         role: RoleArg,
     },
 }
