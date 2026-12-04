@@ -45,7 +45,7 @@ fn full_usage() -> u8 {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum UsenetRole {
-    /// Reading only: NZB sources and the post-upload check.
+    /// Reading only: NZB sources.
     Download,
     /// Posting only.
     Upload,
@@ -344,7 +344,7 @@ impl WorkerConfig {
     }
 
     /// Role of `p`: its explicit one, or, for configs from before roles,
-    /// the publishing profile only uploads (so it gets no upload check) and
+    /// the publishing profile only uploads and
     /// a separate source profile downloads. Any other profile without a role
     /// is unused.
     pub fn role_of(&self, p: &UsenetProfile) -> Option<UsenetRole> {
@@ -365,7 +365,7 @@ impl WorkerConfig {
         self.with_role(UsenetRole::uploads, self.active_usenet_profile.as_deref())
     }
 
-    /// Profiles that read (NZB sources, upload check), the preferred one
+    /// Profiles that read for NZB sources, the preferred one
     /// (`source_usenet_profile`) first.
     pub fn download_profiles(&self) -> Vec<&UsenetProfile> {
         self.with_role(UsenetRole::downloads, self.source_usenet_profile.as_deref())
@@ -388,7 +388,6 @@ impl WorkerConfig {
 
     /// Main profile NZB articles are read from: the first download profile
     /// or, without one, the main upload profile (as before roles existed).
-    /// Only download profiles check uploads.
     pub fn source_profile(&self) -> Option<&UsenetProfile> {
         self.download_profiles()
             .into_iter()

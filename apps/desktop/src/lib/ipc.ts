@@ -79,7 +79,6 @@ export interface Overview {
   /** Usenet accounts and what each is used for. */
   usenet_accounts?: AccountView[];
   /** Download account uploads are checked on (null: no check). */
-  upload_check?: string | null;
 }
 export type UsenetRole = "download" | "upload" | "both";
 export interface AccountView {

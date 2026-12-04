@@ -76,6 +76,7 @@ impl App {
         ctx.limits = Arc::clone(&old.limits);
         ctx.scheduler = Arc::clone(&old.scheduler);
         ctx.job_slots = Arc::clone(&old.job_slots); // takes effect on restart
+        ctx.replica = Arc::clone(&old.replica);
         ctx.status = Arc::clone(&old.status);
         ctx.scheduler.lock().await.policy = ctx.config.schedule.clone();
         // a new nick is shared with the coordinator on the next contact
@@ -209,8 +210,6 @@ struct Overview {
     update_available: Option<String>,
     /// Usenet accounts with what each is used for.
     usenet_accounts: Vec<AccountView>,
-    /// Download account uploads are checked on (`None`: no check).
-    upload_check: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -297,15 +296,6 @@ async fn overview(app: State<'_, Arc<App>>) -> Res<Overview> {
                     ),
             })
             .collect(),
-        upload_check: {
-            let uploads = ctx.config.upload_profiles();
-            let downloads = ctx.config.download_profiles();
-            downloads
-                .iter()
-                .find(|d| !uploads.iter().any(|u| u.same_account(d)))
-                .or(downloads.first())
-                .map(|d| d.name.clone())
-        },
         update_available: reborn_worker::status::update_available(status.network.as_ref()),
         status,
         app_version: reborn_worker::status::APP_VERSION,
@@ -350,6 +340,10 @@ async fn save_config(
     if restart.unwrap_or(false) {
         app.restart_worker().await?;
     }
+    let ctx = app.ctx.read().await.clone();
+    tauri::async_runtime::spawn(async move {
+        ctx.refresh_missing_usenet_fingerprints().await;
+    });
     Ok(())
 }
 
@@ -370,14 +364,20 @@ async fn set_secret(
     if v.is_empty() {
         return Err("empty value".into());
     }
-    match app.secrets.set(&name, &v) {
+    let result = match app.secrets.set(&name, &v) {
         Ok(()) => Ok(()),
         Err(_) => {
             // No keyring: keep it for this session only, never on disk.
             app.secrets.session.set(&name, &v).map_err(err)?;
             Err("no_keyring".into())
         }
+    };
+    if kind == "usenet"
+        && let Some(profile) = profile
+    {
+        app.ctx.read().await.invalidate_usenet_fingerprint(&profile);
     }
+    result
 }
 
 #[tauri::command]

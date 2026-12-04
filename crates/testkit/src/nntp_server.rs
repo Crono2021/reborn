@@ -52,6 +52,7 @@ pub struct MockNntpConfig {
     /// storage). Pipelined commands on one connection are served in order,
     /// so this adds up per connection like on a real server.
     pub body_delay: std::time::Duration,
+    pub group_high: HashMap<String, u64>,
 }
 
 impl Default for MockNntpConfig {
@@ -65,6 +66,7 @@ impl Default for MockNntpConfig {
             max_connections: 64,
             tls: false,
             body_delay: std::time::Duration::ZERO,
+            group_high: HashMap::new(),
         }
     }
 }
@@ -94,6 +96,8 @@ pub struct State {
     pub bytes_received: AtomicU64,
     /// `BODY` commands answered with an article.
     pub bodies_served: AtomicU64,
+    pub stat_commands: AtomicU64,
+    pub group_commands: AtomicU64,
 }
 
 pub struct MockNntp {
@@ -274,7 +278,15 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
             }
+        } else if upper.starts_with("GROUP ") {
+            st.group_commands.fetch_add(1, Ordering::Relaxed);
+            let group = &cmd[6..];
+            match cfg.group_high.get(group) {
+                Some(high) => format!("211 1 {high} {high} {group}"),
+                None => "411 no such newsgroup".into(),
+            }
         } else if let Some(id) = upper.strip_prefix("STAT ").map(|_| msgid_arg(cmd)) {
+            st.stat_commands.fetch_add(1, Ordering::Relaxed);
             if st.articles.lock().unwrap().contains_key(&id) {
                 format!("223 0 <{id}>")
             } else {
@@ -333,9 +345,6 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 _ => "430 no such article".into(),
             }
-        } else if upper.starts_with("GROUP ") {
-            let g = cmd.split_whitespace().nth(1).unwrap_or("");
-            format!("211 0 0 0 {g}")
         } else if upper == "DATE" {
             "111 20261129000000".into()
         } else if upper == "MODE READER" {

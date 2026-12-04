@@ -1,6 +1,6 @@
 // The one screen: what the app is doing, one main button, and the network.
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { AlertTriangle, ArrowDown, ArrowDownUp, ArrowUp, Moon, Pause, Play, Plug, Radio, RotateCw, Search, Server, Settings2, ShieldCheck, Trophy, Users } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowDownUp, ArrowUp, Moon, Pause, Play, Plug, Radio, RotateCw, Search, Server, Settings2, Trophy, Users } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card, Logo, Notice, ProgressBar } from "../components/ui";
@@ -175,12 +175,11 @@ function Stat({ icon, label, value, sub, accent }: { icon: React.ReactNode; labe
 
 const roleIcon = { download: ArrowDown, upload: ArrowUp, both: ArrowDownUp };
 
-/** Usenet accounts in use and where uploads are checked. Hidden with a single account. */
+/** Usenet accounts in use. Hidden with a single account. */
 function Accounts({ ov, onSettings }: { ov: Overview; onSettings: () => void }) {
   const { t } = useTranslation();
   const list = (ov.usenet_accounts ?? []).filter((a) => a.role);
-  if (list.length < 2 && !ov.upload_check) return null;
-  const check = list.find((a) => a.name === ov.upload_check);
+  if (list.length < 2) return null;
   return (
     <div className="rounded-2xl border border-line bg-card px-4 py-3.5 shadow-card">
       <div className="flex items-center justify-between gap-2">
@@ -188,10 +187,6 @@ function Accounts({ ov, onSettings }: { ov: Overview; onSettings: () => void }) 
           <Server size={15} />
           {t("accounts.dashTitle")}
         </button>
-        <span className={`flex items-center gap-1 text-xs ${check ? "text-emerald-600 dark:text-emerald-400" : "text-muted"}`}>
-          <ShieldCheck size={13} />
-          {check ? t("accounts.checkOn", { name: check.host || check.name }) : t("accounts.checkNone")}
-        </span>
       </div>
       <ul className="mt-2 flex flex-wrap gap-2">
         {list.map((a) => {

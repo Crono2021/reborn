@@ -58,7 +58,6 @@ export function installMocks() {
           usenet_accounts: (cfg.usenet_profiles as { name: string; host: string; role?: string; max_connections: number; usage_percent: number }[]).map((p) => ({
             name: p.name, host: p.host, role: p.role ?? null, connections: Math.max(1, Math.floor((p.max_connections * p.usage_percent) / 100)), ready: true,
           })),
-          upload_check: (cfg.usenet_profiles as { name: string; role?: string }[]).find((p) => p.role === "download" || p.role === "both")?.name ?? null,
           status: {
             last_error: null, coordinator_last_contact: now - 20, coordinator_unreachable_since: null, lease_expires_at: now + 240,
             network: null, network_at: null, premium: true, premium_until: now + 40 * 86400, premium_checked_at: now,

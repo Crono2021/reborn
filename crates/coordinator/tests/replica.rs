@@ -1,30 +1,15 @@
-//! End-to-end tests and 50k-segment efficiency benchmark for optional NZB
-//! replica verification against `reborn_testkit::MockNntp`.
-//!
-//! Covers:
-//! * Complete NZB -> `verified` across single and multiple accounts.
-//! * Missing segments -> `incomplete` -> incremental retries at 10 m, 30 m,
-//!   2 h, 6 h -> 24 h cutoff -> `unavailable` + audit event + job requeue
-//!   (clock-driven, no real waiting).
-//! * Corrupt body (yEnc CRC32 mismatch and offset mismatch) -> `corrupt`.
-//! * Weekly maintenance (32 random STATs) -> DMCA loss -> `unavailable` +
-//!   requeue, respecting the hourly maintenance cap.
-//! * Worker `UploadVerification` persistence and 30 s fast-path when
-//!   `cross_server = true && not_propagated == 0`.
-//! * Backfill on first account save, `check-now`, admin API CSRF, max 5
-//!   accounts, write-only passwords (never leaked), and public Newznab gating.
-//! * 50,000-segment mock benchmark verifying pipelined STAT speed and tiny
-//!   BODY sample (`<= 16`).
+//! Distributed replica tests using only the in-process coordinator and MockNntp.
 
 use reborn_coordinator::media::{Kind, MediaMeta};
-use reborn_coordinator::replica::{MaintenanceBudget, ReplicaConfig, run_due_all};
-use reborn_coordinator::store::{QueueSettings, ReplicaAccountInput, Store};
+use reborn_coordinator::replica::{materialize, prepare_shards};
+use reborn_coordinator::store::{QueueSettings, Store, StoreError};
 use reborn_coordinator::{api, serve};
 use reborn_nzb::{Nzb, NzbFile, Segment};
-use reborn_protocol::{CompleteRequest, CompletedFile, UploadVerification};
+use reborn_protocol::*;
 use reborn_testkit::nntp_server::{MockNntp, MockNntpConfig, StoredArticle};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 const ADMIN_PW: &str = "correct horse battery staple";
@@ -289,34 +274,394 @@ impl AdminClient {
     }
 }
 
-#[tokio::test]
-async fn complete_nzb_verifies_across_all_accounts_and_gates_newznab() {
-    let srv = AdminClient::start().await;
-    let mock_a = MockNntp::start(MockNntpConfig {
-        credentials: Some(("user-a".into(), ACCOUNT_SECRET_A.into())),
-        ..Default::default()
-    })
-    .await;
-    let mock_b = MockNntp::start(MockNntpConfig {
-        credentials: Some(("user-b".into(), ACCOUNT_SECRET_B.into())),
-        ..Default::default()
-    })
-    .await;
+const HIGHWINDS: [Option<u64>; 3] = [Some(36_851_580), Some(62_518_494_377), Some(28_467_488_505)];
+const OTHER: [Option<u64>; 3] = [
+    Some(4_000_000_000),
+    Some(12_000_000_000),
+    Some(80_000_000_000),
+];
 
-    let t0 = api::now();
-    let worker = register_worker(&srv.state.store, t0);
-    // Mock A has all 12 segments; Mock B is initially missing segments 5 and 11.
-    let file_a = populate_file(&mock_a, "m1", "Matrix.1999.mkv", 12, 256, &[]);
-    let _file_b = populate_file(&mock_b, "m1", "Matrix.1999.mkv", 12, 256, &[5, 11]);
-    let xml = nzb_xml_for(vec![file_a]);
-    let (_job_id, nzb_id) = complete_job(
+fn fp(id: &str, high: [Option<u64>; 3], known: bool, at: i64) -> SpoolFingerprint {
+    SpoolFingerprint {
+        account_id: id.into(),
+        measured_at: at,
+        high,
+        known_highwinds: known,
+    }
+}
+
+fn poll(store: &Store, worker: &str, f: &SpoolFingerprint, capacity: u8, now: i64) {
+    store
+        .record_replica_poll(
+            worker,
+            &ReplicaPoll {
+                fingerprints: vec![f.clone()],
+                ready: vec![ReplicaCapacity {
+                    account_id: f.account_id.clone(),
+                    connections: capacity,
+                }],
+            },
+            now,
+        )
+        .unwrap();
+}
+
+fn lease(store: &Store, worker: &str, at: i64) -> ReplicaAssignment {
+    store
+        .claim_replica(worker, at)
+        .unwrap()
+        .expect("replica lease")
+        .assignment()
+        .unwrap()
+}
+
+fn reply(store: &Store, worker: &str, a: &ReplicaAssignment, data: ReplicaResult, at: i64) {
+    store.report_replica(worker, &report(a, data), at).unwrap();
+}
+
+fn report(a: &ReplicaAssignment, data: ReplicaResult) -> ReplicaReport {
+    ReplicaReport {
+        task_id: a.task_id,
+        lease_token: a.lease_token.clone(),
+        result: Some(data),
+    }
+}
+
+fn verdict(a: &ReplicaAssignment, lost: &[u32]) -> ReplicaResult {
+    ReplicaResult {
+        missing: lost.into(),
+        samples: decode_replica(&a.segments)
+            .unwrap()
+            .iter()
+            .filter(|s| s.body.is_some())
+            .map(|s| ReplicaSample {
+                index: s.index,
+                status: if lost.contains(&s.index) {
+                    ReplicaBodyStatus::Missing
+                } else {
+                    ReplicaBodyStatus::Ok
+                },
+            })
+            .collect(),
+        elapsed_ms: 10,
+    }
+}
+
+fn fixture_xml(parts: u32) -> String {
+    nzb_xml_for(vec![NzbFile {
+        poster: "poster@mock.invalid".into(),
+        date: 1,
+        subject: "\"video.mkv\"".into(),
+        groups: vec!["alt.binaries.test".into()],
+        segments: (1..=parts)
+            .map(|p| Segment {
+                number: p,
+                bytes: 64,
+                message_id: format!("msg-{p}@mock.invalid"),
+            })
+            .collect(),
+    }])
+}
+
+async fn plan_next(store: &Store, dir: &std::path::Path, at: i64) {
+    let plans = store.next_replica_plans(at, 10).unwrap();
+    assert_eq!(plans.len(), 1);
+    materialize(store, dir, &plans[0], at).await.unwrap();
+}
+
+fn status(store: &Store, id: &str) -> String {
+    store.nzb_replica_summaries(&[id.into()]).unwrap()[id]
+        .status
+        .clone()
+}
+
+fn mock_config(m: &MockNntp) -> reborn_nntp::NntpConfig {
+    reborn_nntp::NntpConfig::new("127.0.0.1", m.addr.port(), false)
+        .with_credentials("user", reborn_core::Secret::new("pass"))
+}
+
+#[test]
+fn uses_two_overlapping_groups_and_learns_growth_for_resellers() {
+    let store = Store::open_in_memory(Default::default()).unwrap();
+    let t = 100_000;
+    let seed = register_worker(&store, t);
+    let reseller = register_worker(&store, t);
+    let different = register_worker(&store, t);
+    let overlap = register_worker(&store, t);
+    let account = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+    poll(&store, &seed, &fp(account, HIGHWINDS, true, t), 4, t);
+    let later = HIGHWINDS.map(|v| v.map(|h| h + 30_000));
+    poll(
+        &store,
+        &seed,
+        &fp(account, later, true, t + 300),
+        4,
+        t + 300,
+    );
+    let mut reseller_high = later.map(|v| v.map(|h| h + 60_000));
+    reseller_high[1] = None;
+    poll(
+        &store,
+        &reseller,
+        &fp(account, reseller_high, false, t + 900),
+        4,
+        t + 900,
+    );
+    poll(
+        &store,
+        &different,
+        &fp(account, OTHER, false, t + 900),
+        4,
+        t + 900,
+    );
+    let mut almost = reseller_high;
+    almost[2] = OTHER[2];
+    poll(
+        &store,
+        &overlap,
+        &fp(account, almost, false, t + 900),
+        4,
+        t + 900,
+    );
+    poll(
+        &store,
+        &seed,
+        &fp(account, later, true, t + 300),
+        4,
+        t + 900,
+    );
+    let spools = store.replica_spools(t + 900).unwrap();
+    assert_eq!(spools.len(), 3);
+    assert!(spools[0].omicron);
+    assert_eq!(spools[0].online_workers, 2);
+    assert_eq!(spools[1].online_workers, 1);
+}
+
+#[tokio::test]
+async fn splits_on_capacity_and_expired_leases_are_fenced() {
+    let store = Store::open_in_memory(Default::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let t = 100_000;
+    let id = store
+        .import_nzb(
+            &fixture_xml(20_001),
+            "manual_import",
+            None,
+            "probable",
+            dir.path(),
+            t,
+        )
+        .unwrap();
+    let one = register_worker(&store, t);
+    let four = register_worker(&store, t);
+    let other = register_worker(&store, t);
+    let a = fp("aaaaaaaaaaaaaaaaaaaaaaaaaa", HIGHWINDS, true, t);
+    poll(&store, &one, &a, 1, t + 3600);
+    poll(&store, &four, &a, 4, t + 3600);
+    poll(
+        &store,
+        &other,
+        &fp(&a.account_id, OTHER, false, t),
+        4,
+        t + 3600,
+    );
+    assert!(store.next_replica_plans(t + 3599, 1).unwrap().is_empty());
+    plan_next(&store, dir.path(), t + 3600).await;
+    assert_eq!(store.replica_stats(t + 3600).unwrap().queued_tasks, 2);
+    let small = lease(&store, &one, t + 3600);
+    assert_eq!(decode_replica(&small.segments).unwrap().len(), 5_000);
+    assert_eq!(store.replica_stats(t + 3600).unwrap().queued_tasks, 2);
+    assert!(store.claim_replica(&one, t + 3601).unwrap().is_none());
+    assert!(store.claim_replica(&other, t + 3601).unwrap().is_none());
+    let last = lease(&store, &four, t + 3600);
+    assert_eq!(decode_replica(&last.segments).unwrap().len(), 1);
+    let at = small.lease_expires_at;
+    poll(&store, &four, &a, 4, at);
+    let remainder = lease(&store, &four, at);
+    assert_eq!(decode_replica(&remainder.segments).unwrap().len(), 15_000);
+    reply(&store, &four, &remainder, verdict(&remainder, &[]), at);
+    // Expiration authorizes a different worker to process the same slice.
+    let reassigned = lease(&store, &four, at);
+    assert_eq!(small.task_id, reassigned.task_id);
+    assert_ne!(small.lease_token, reassigned.lease_token);
+    assert!(matches!(
+        store.report_replica(&one, &report(&small, verdict(&small, &[])), at),
+        Err(StoreError::LeaseInvalid)
+    ));
+    assert_eq!(status(&store, &id), "pending");
+}
+
+#[tokio::test]
+async fn retries_only_missing_or_corrupt_segments_and_requeues_at_24_hours() {
+    let store = Store::open_in_memory(Default::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockNntp::start(Default::default()).await;
+    let t = 100_000;
+    let worker = register_worker(&store, t);
+    let file = populate_file(&mock, "retry", "video.mkv", 3, 64, &[2]);
+    // The last part exists but the yEnc body is corrupt.
+    {
+        let mut articles = mock.state.articles.lock().unwrap();
+        let body = articles
+            .get_mut(&file.segments[2].message_id)
+            .unwrap()
+            .body
+            .as_mut()
+            .unwrap();
+        let crc = body.windows(7).rposition(|w| w == b"pcrc32=").unwrap() + 7;
+        body[crc] = if body[crc] == b'0' { b'1' } else { b'0' };
+    }
+    let (job, id) = complete_job(
+        &store,
+        dir.path(),
+        &worker,
+        "https://hoster.example/retry",
+        "video.mkv",
+        3 * 64,
+        nzb_xml_for(vec![file]),
+        None,
+        Some(UploadVerification {
+            checked: 3,
+            cross_server: true,
+            ..Default::default()
+        }),
+        t,
+    );
+    let mut f = fp("aaaaaaaaaaaaaaaaaaaaaaaaaa", HIGHWINDS, true, t);
+    poll(&store, &worker, &f, 4, t + 3600);
+    plan_next(&store, dir.path(), t + 3600).await;
+    for hours in [1, 3, 6, 12, 24] {
+        let now = t + hours * 3600;
+        f.measured_at = now - 1;
+        poll(&store, &worker, &f, 4, now);
+        assert!(store.claim_replica(&worker, now - 1).unwrap().is_none());
+        let a = lease(&store, &worker, now);
+        let segments = decode_replica(&a.segments).unwrap();
+        assert_eq!(segments.len(), if hours == 1 { 3 } else { 2 });
+        if hours > 1 {
+            assert_eq!(
+                segments.iter().map(|s| s.index).collect::<Vec<_>>(),
+                vec![1, 2]
+            );
+        }
+        let result = reborn_nntp::replica::check(&mock_config(&mock), segments, 4)
+            .await
+            .unwrap();
+        assert_eq!(result.missing, vec![1]);
+        assert!(
+            result
+                .samples
+                .iter()
+                .any(|s| s.index == 2 && s.status == ReplicaBodyStatus::Corrupt)
+        );
+        reply(&store, &worker, &a, result, now);
+        assert_eq!(
+            status(&store, &id),
+            if hours == 24 {
+                "unavailable"
+            } else {
+                "incomplete"
+            }
+        );
+    }
+    assert!(
+        store
+            .claim_with_replica(&worker, t + 86_400, false, true, false)
+            .unwrap()
+            .is_none()
+    );
+    let assignment = store
+        .claim(&worker, t + 86_400)
+        .unwrap()
+        .unwrap()
+        .assignment;
+    assert_eq!(assignment.job_id, job);
+    assert_eq!(assignment.replica_generation, 1);
+    assert!(!store.public_nzb_visible_at(&id, t + 86_400).unwrap());
+}
+
+#[tokio::test]
+async fn cross_check_disagreement_goes_to_an_independent_third_checker() {
+    let store = Store::open_in_memory(Default::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let t = 100_000;
+    let at = t + 3600;
+    let workers: Vec<_> = (0..3).map(|_| register_worker(&store, t)).collect();
+    let id = store
+        .import_nzb(
+            &fixture_xml(2),
+            "manual_import",
+            None,
+            "probable",
+            dir.path(),
+            t,
+        )
+        .unwrap();
+    let f = fp("aaaaaaaaaaaaaaaaaaaaaaaaaa", HIGHWINDS, true, t);
+    for worker in &workers {
+        poll(&store, worker, &f, 4, at);
+    }
+    plan_next(&store, dir.path(), at).await;
+    let first = lease(&store, &workers[0], at);
+    let good = verdict(&first, &[]);
+    reply(&store, &workers[0], &first, good.clone(), at);
+    reply(&store, &workers[0], &first, good, at);
+    assert!(store.claim_replica(&workers[0], at).unwrap().is_none());
+    let audit = lease(&store, &workers[1], at);
+    assert_eq!(decode_replica(&audit.segments).unwrap().len(), 2);
+    reply(&store, &workers[1], &audit, verdict(&audit, &[0]), at);
+    assert_eq!(status(&store, &id), "pending");
+    assert!(store.claim_replica(&workers[0], at).unwrap().is_none());
+    assert!(store.claim_replica(&workers[1], at).unwrap().is_none());
+    let tie = lease(&store, &workers[2], at);
+    assert_eq!(decode_replica(&tie.segments).unwrap().len(), 1);
+    reply(&store, &workers[2], &tie, verdict(&tie, &[]), at);
+    let s = &store
+        .nzb_replica_summaries(std::slice::from_ref(&id))
+        .unwrap()[&id];
+    assert_eq!(s.status, "verified");
+    assert_eq!(s.checks.len(), 3);
+    assert_eq!(s.segments_present, 2);
+
+    let tomorrow = at + 86_400;
+    poll(
+        &store,
+        &workers[0],
+        &fp(&f.account_id, HIGHWINDS, true, tomorrow),
+        4,
+        tomorrow,
+    );
+    plan_next(&store, dir.path(), tomorrow).await;
+    let maintenance = lease(&store, &workers[0], tomorrow);
+    assert!(
+        decode_replica(&maintenance.segments)
+            .unwrap()
+            .iter()
+            .all(|s| s.body.is_none())
+    );
+    reply(
+        &store,
+        &workers[0],
+        &maintenance,
+        verdict(&maintenance, &[0]),
+        tomorrow,
+    );
+    assert_eq!(status(&store, &id), "unavailable");
+}
+
+#[tokio::test]
+async fn newznab_gates_search_and_get_only_when_omicron_is_available() {
+    let srv = AdminClient::start().await;
+    let at = api::now();
+    let worker = register_worker(&srv.state.store, at);
+    let (_, id) = complete_job(
         &srv.state.store,
         &srv.state.cfg.nzb_dir,
         &worker,
         "https://hoster.example/matrix1",
-        "Matrix.1999.mkv",
-        12 * 256,
-        xml,
+        "video.mkv",
+        64,
+        fixture_xml(1),
         Some(MediaMeta {
             kind: Kind::Movie,
             tmdb_id: 603,
@@ -326,819 +671,183 @@ async fn complete_nzb_verifies_across_all_accounts_and_gates_newznab() {
             audio: "esp,eng".into(),
         }),
         None,
-        t0,
+        at,
     );
+    let query = "t=movie&tmdbid=603";
+    let get = format!("t=get&id={id}");
+    assert!(srv.newznab(query).await.1.contains("<item>"));
+    assert!(srv.newznab(&get).await.1.contains("<nzb"));
+    let f = fp("aaaaaaaaaaaaaaaaaaaaaaaaaa", HIGHWINDS, true, at);
+    poll(&srv.state.store, &worker, &f, 4, at);
+    assert!(!srv.newznab(query).await.1.contains("<item>"));
+    assert!(!srv.newznab(&get).await.1.contains("<nzb"));
+    assert!(
+        srv.state
+            .store
+            .public_nzb_visible_at(&id, at + FINGERPRINT_MAX_AGE + 1)
+            .unwrap()
+    );
+    assert_eq!(
+        srv.post_admin(&format!("/nzbs/{id}/check-now"), json!({}))
+            .await
+            .status(),
+        200
+    );
+    plan_next(&srv.state.store, &srv.state.cfg.nzb_dir, api::now()).await;
+    let a = lease(&srv.state.store, &worker, api::now());
+    reply(&srv.state.store, &worker, &a, verdict(&a, &[]), api::now());
+    assert!(srv.newznab(query).await.1.contains("<item>"));
+    assert!(srv.newznab(&get).await.1.contains("<nzb"));
+    let home = srv.get_admin("/home").await;
+    assert_eq!(home["replica"]["verified"], 1);
+    assert_eq!(home["spools"][0]["online_workers"], 1);
+}
 
-    // 0 replica accounts configured: Newznab exposes `complete` NZB as before.
-    let (code, rss) = srv.newznab("t=movie&tmdbid=603").await;
-    assert_eq!(code, 200);
-    assert_eq!(rss.matches("<item>").count(), 1);
-    let (get_code, nzb_dl) = srv.newznab(&format!("t=get&id={nzb_id}")).await;
-    assert_eq!(get_code, 200);
-    assert!(nzb_dl.contains("<nzb"));
-
-    // CSRF must be enforced on replica account mutations.
-    let no_csrf = srv
+#[tokio::test]
+async fn fallback_waits_for_workers_and_account_passwords_remain_write_only() {
+    let srv = AdminClient::start().await;
+    let t = api::now();
+    let mock = MockNntp::start(MockNntpConfig {
+        credentials: Some(("user-a".into(), ACCOUNT_SECRET_A.into())),
+        ..Default::default()
+    })
+    .await;
+    let account = json!({
+        "label": "fallback-A", "host": "127.0.0.1", "port": mock.addr.port(),
+        "tls": false, "username": "user-a", "password": ACCOUNT_SECRET_A, "connections": 4,
+    });
+    let missing_csrf = srv
         .http
         .post(format!("{}/api/v1/admin/replica-accounts", srv.base))
         .header("cookie", &srv.cookie)
-        .json(&json!({
-            "label": "Omicron-A",
-            "host": "127.0.0.1",
-            "port": mock_a.addr.port(),
-            "tls": false,
-            "username": "user-a",
-            "password": ACCOUNT_SECRET_A,
-            "connections": 4
-        }))
+        .json(&account)
         .send()
         .await
         .unwrap();
-    assert_eq!(no_csrf.status(), 403);
-
-    // Save Account A -> backfills the existing `complete` NZB.
-    let r = srv
-        .post_admin(
-            "/replica-accounts",
-            json!({
-                "label": "Omicron-A",
-                "host": "127.0.0.1",
-                "port": mock_a.addr.port(),
-                "tls": false,
-                "username": "user-a",
-                "password": ACCOUNT_SECRET_A,
-                "connections": 4
-            }),
-        )
-        .await;
-    assert_eq!(r.status(), 200);
-    let body_text = r.text().await.unwrap();
-    assert!(!body_text.contains(ACCOUNT_SECRET_A), "password leaked!");
-    let body: Value = serde_json::from_str(&body_text).unwrap();
-    assert_eq!(body["backfilled"], 1);
-    assert_eq!(body["account"]["password_set"], true);
-
-    // Test connection with saved password (password omitted in payload).
-    let test_res = srv
-        .post_admin(
-            "/replica-accounts/test",
-            json!({
-                "label": "Omicron-A",
-                "host": "127.0.0.1",
-                "port": mock_a.addr.port(),
-                "tls": false,
-                "username": "user-a"
-            }),
-        )
-        .await;
-    assert_eq!(test_res.status(), 200);
-    let tj: Value = test_res.json().await.unwrap();
-    assert_eq!(tj["connected"], true);
-    assert_eq!(tj["authenticated"], true);
-    assert_eq!(tj["stat_ok"], true);
-
-    // Update Account A with empty password -> must preserve saved password.
-    let upd = srv
-        .post_admin(
-            "/replica-accounts",
-            json!({
-                "original_label": "Omicron-A",
-                "label": "Omicron-A",
-                "host": "127.0.0.1",
-                "port": mock_a.addr.port(),
-                "tls": false,
-                "username": "user-a",
-                "password": "",
-                "connections": 6
-            }),
-        )
-        .await;
-    assert_eq!(upd.status(), 200);
-    // Test again without password -> still authenticates!
-    let test_res2 = srv
-        .post_admin(
-            "/replica-accounts/test",
-            json!({
-                "label": "Omicron-A",
-                "host": "127.0.0.1",
-                "port": mock_a.addr.port(),
-                "tls": false,
-                "username": "user-a"
-            }),
-        )
-        .await;
-    assert_eq!(test_res2.status(), 200);
-
-    // Save Account B as well (2 accounts configured).
-    let r = srv
-        .post_admin(
-            "/replica-accounts",
-            json!({
-                "label": "Omicron-B",
-                "host": "127.0.0.1",
-                "port": mock_b.addr.port(),
-                "tls": false,
-                "username": "user-b",
-                "password": ACCOUNT_SECRET_B,
-                "connections": 4
-            }),
-        )
-        .await;
-    assert_eq!(r.status(), 200);
-
-    // List accounts: passwords must NEVER be returned.
-    let listed = srv.get_admin("/replica-accounts").await;
-    assert_eq!(listed["accounts"].as_array().unwrap().len(), 2);
-    assert!(listed["accounts"][0].get("password").is_none());
-
-    // Now accounts are configured, and NZB is still `complete` (not `verified`):
-    // Newznab must hide it from search AND `t=get`!
-    let (_, rss_hidden) = srv.newznab("t=movie&tmdbid=603").await;
-    assert_eq!(rss_hidden.matches("<item>").count(), 0);
-    let (_, get_hidden) = srv.newznab(&format!("t=get&id={nzb_id}")).await;
-    assert!(get_hidden.contains("code=\"300\""), "{get_hidden}");
-
-    // Run due replica checks: A -> ok, B -> incomplete (10 of 12).
-    let cfg = ReplicaConfig::default();
-    let budget = Arc::new(Mutex::new(MaintenanceBudget::new()));
-    let n = run_due_all(
-        &srv.state.store,
-        &srv.state.cfg.nzb_dir,
-        &cfg,
-        t0 + 10_000,
-        &budget,
-    )
-    .await
-    .unwrap();
-    assert_eq!(n, 2);
-
-    // Still NOT verified because Account B is incomplete!
-    let (_, rss_still_hidden) = srv.newznab("t=movie&tmdbid=603").await;
-    assert_eq!(rss_still_hidden.matches("<item>").count(), 0);
-
-    let cat = srv.get_admin("/catalog").await;
-    let rep = &cat["files"][0]["replica"];
-    assert_eq!(rep["status"], "incomplete");
-    assert_eq!(rep["segments_present"], 10);
-    assert_eq!(rep["segments_total"], 12);
-
-    // Now the missing 2 segments propagate to Account B.
-    {
-        let arts_a = mock_a.state.articles.lock().unwrap();
-        let mut arts_b = mock_b.state.articles.lock().unwrap();
-        for p in [5, 11] {
-            let id = format!("m1-p{p}@mock.invalid");
-            arts_b.insert(id.clone(), arts_a.get(&id).unwrap().clone());
-        }
-    }
-
-    // Advance clock by 10 min: Account B retries only the 2 missing segments + BODY sample -> ok!
-    let n2 = run_due_all(
-        &srv.state.store,
-        &srv.state.cfg.nzb_dir,
-        &cfg,
-        t0 + 10_000 + 600,
-        &budget,
-    )
-    .await
-    .unwrap();
-    assert_eq!(n2, 1);
-
-    // Both accounts are ok -> nzbs.state == 'verified' -> Newznab serves it!
-    let (_, rss_ok) = srv.newznab("t=movie&tmdbid=603").await;
-    assert_eq!(rss_ok.matches("<item>").count(), 1);
-    let (get_ok_code, nzb_dl2) = srv.newznab(&format!("t=get&id={nzb_id}")).await;
-    assert_eq!(get_ok_code, 200);
-    assert!(nzb_dl2.contains("<nzb"));
-
-    // Dashboard `/home` shows replica counters and average check time.
-    let home = srv.get_admin("/home").await;
-    assert_eq!(home["replica"]["accounts_configured"], 2);
-    assert_eq!(home["replica"]["verified"], 1);
-    assert_eq!(home["replica"]["pending"], 0);
-    assert_eq!(home["replica"]["incomplete"], 0);
-    assert_eq!(home["replica"]["unavailable"], 0);
-    assert!(home["replica"]["avg_check_ms"].is_i64());
-
-    // Admin HTTP `check-now` endpoint re-queues verification across both accounts.
-    let cn = srv
-        .post_admin(&format!("/nzbs/{nzb_id}/check-now"), json!({}))
-        .await;
-    assert_eq!(cn.status(), 200);
-    let cnj: Value = cn.json().await.unwrap();
-    assert_eq!(cnj["queued"], 2);
-
-    // Delete both accounts -> max_accounts limit test + back to legacy behavior.
-    for i in 3..=5 {
-        let r = srv
-            .post_admin(
-                "/replica-accounts",
-                json!({
-                    "label": format!("Acc-{i}"),
-                    "host": "127.0.0.1",
-                    "port": mock_a.addr.port(),
-                    "tls": false,
-                    "connections": 2
-                }),
-            )
-            .await;
-        assert_eq!(r.status(), 200);
-    }
-    // 6th account must be rejected.
-    let r6 = srv
-        .post_admin(
-            "/replica-accounts",
-            json!({
-                "label": "Acc-6",
-                "host": "127.0.0.1",
-                "port": mock_a.addr.port(),
-                "tls": false,
-                "connections": 2
-            }),
-        )
-        .await;
-    assert_eq!(r6.status(), 400);
-
-    for lbl in ["Omicron-A", "Omicron-B", "Acc-3", "Acc-4", "Acc-5"] {
-        let d = srv.delete_admin(&format!("/replica-accounts/{lbl}")).await;
-        assert_eq!(d.status(), 204);
-    }
+    assert_eq!(missing_csrf.status(), 403);
+    let response = srv.post_admin("/replica-accounts", account.clone()).await;
+    assert_eq!(response.status(), 200);
+    assert!(!response.text().await.unwrap().contains(ACCOUNT_SECRET_A));
     assert_eq!(
-        srv.get_admin("/replica-accounts").await["accounts"]
-            .as_array()
+        srv.get_admin("/replica-accounts").await["accounts"][0]["password_set"],
+        true
+    );
+    let response = srv.post_admin("/replica-accounts/test", account).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.json::<Value>().await.unwrap()["stat_ok"], true);
+
+    let store = &srv.state.store;
+    let id = store
+        .import_nzb(
+            &fixture_xml(1),
+            "manual_import",
+            None,
+            "probable",
+            &srv.state.cfg.nzb_dir,
+            t,
+        )
+        .unwrap();
+    let at = t + 3600;
+    // The fallback account has already completed its GROUP probe.
+    poll(
+        store,
+        "@coordinator",
+        &fp("aaaaaaaaaaaaaaaaaaaaaaaaaa", HIGHWINDS, true, t),
+        4,
+        at,
+    );
+    plan_next(store, &srv.state.cfg.nzb_dir, at).await;
+    assert!(!store.public_nzb_visible_at(&id, at).unwrap());
+    assert!(
+        store
+            .claim_replica("@coordinator", at + 59)
             .unwrap()
-            .len(),
-        0
+            .is_none()
     );
-}
-
-#[tokio::test]
-async fn missing_segments_retry_schedule_then_unavailable_and_requeue() {
-    let dir = tempfile::tempdir().unwrap();
-    let nzb_dir = dir.path().join("nzb");
-    let store = Store::open(&dir.path().join("c.db"), QueueSettings::default()).unwrap();
-    let mock = MockNntp::start(MockNntpConfig {
-        credentials: Some(("u".into(), "p".into())),
-        ..Default::default()
-    })
-    .await;
-
-    let t0 = 2_000_000_000i64;
-    store
-        .save_replica_account(
-            ReplicaAccountInput {
-                original_label: None,
-                label: "Backbone".into(),
-                host: "127.0.0.1".into(),
-                port: mock.addr.port(),
-                tls: false,
-                username: Some("u".into()),
-                password: Some("p".into()),
-                connections: 4,
-            },
-            t0,
-            15,
-        )
-        .unwrap();
-
-    let worker = register_worker(&store, t0);
-    // 2 of 10 segments are missing (simulating lost propagation / AcceptButLose).
-    let file = populate_file(&mock, "miss", "Lost.mkv", 10, 200, &[3, 8]);
-    let xml = nzb_xml_for(vec![file]);
-    let (job_id, nzb_id) = complete_job(
-        &store,
-        &nzb_dir,
-        &worker,
-        "https://hoster.example/lost",
-        "Lost.mkv",
-        2000,
-        xml,
-        None,
-        None,
-        t0,
-    );
-
-    let cfg = ReplicaConfig::default(); // first=120, retries=[600,1800,7200,21600], unavail=86400
-    let budget = Arc::new(Mutex::new(MaintenanceBudget::new()));
-
-    // Before t0 + 120: nothing due yet.
+    let a = lease(store, "@coordinator", at + 60);
+    reply(store, "@coordinator", &a, verdict(&a, &[]), at + 60);
+    assert_eq!(status(store, &id), "verified");
     assert_eq!(
-        run_due_all(&store, &nzb_dir, &cfg, t0 + 119, &budget)
+        srv.delete_admin("/replica-accounts/fallback-A")
             .await
-            .unwrap(),
-        0
+            .status(),
+        204
     );
-
-    // Step through exact retry schedule:
-    // 1) t0 + 120 -> incomplete, next = +600 (10 min)
-    // 2) +600     -> incomplete, next = +1800 (30 min)
-    // 3) +1800    -> incomplete, next = +7200 (2 h)
-    // 4) +7200    -> incomplete, next = +21600 (6 h)
-    // 5) +21600   -> incomplete, next = first_failed + 86400 (24 h)
-    let first_check = t0 + 120;
-    let checkpoints = [
-        (first_check, first_check + 600),
-        (first_check + 600, first_check + 600 + 1800),
-        (first_check + 2400, first_check + 2400 + 7200),
-        (first_check + 9600, first_check + 9600 + 21_600),
-        (first_check + 31_200, first_check + 86_400),
-    ];
-    for (idx, (at, expected_next)) in checkpoints.into_iter().enumerate() {
-        let ran = run_due_all(&store, &nzb_dir, &cfg, at, &budget)
-            .await
-            .unwrap();
-        assert_eq!(ran, 1, "step {idx} at {at}");
-        let sum = store
-            .nzb_replica_summaries(std::slice::from_ref(&nzb_id))
-            .unwrap();
-        let s = &sum[&nzb_id];
-        assert_eq!(s.nzb_state, "complete", "step {idx}");
-        assert_eq!(s.status, "incomplete", "step {idx}");
-        assert_eq!(s.segments_present, 8, "step {idx}");
-        assert_eq!(s.segments_total, 10, "step {idx}");
-        assert_eq!(
-            s.accounts[0].next_check_at,
-            Some(expected_next),
-            "step {idx}"
-        );
-        assert_eq!(store.job(&job_id).unwrap().state, "completed", "step {idx}");
-    }
-
-    // 6) At 24 h (first_check + 86_400): marked `unavailable`, audited, and job requeued!
-    let final_at = first_check + 86_400;
-    let ran = run_due_all(&store, &nzb_dir, &cfg, final_at, &budget)
-        .await
-        .unwrap();
-    assert_eq!(ran, 1);
-
-    let sum = store
-        .nzb_replica_summaries(std::slice::from_ref(&nzb_id))
-        .unwrap();
-    let s = &sum[&nzb_id];
-    assert_eq!(s.nzb_state, "unavailable");
-    assert_eq!(s.status, "unavailable");
-    assert_eq!(s.accounts[0].status, "missing");
-    assert_eq!(s.accounts[0].next_check_at, None);
-
-    // Audit event recorded in catalog_events.
-    let evs = store.catalog_events(None, 50).unwrap();
-    assert!(
-        evs.iter()
-            .any(|e| e.nzb_id.as_deref() == Some(nzb_id.as_str())
-                && e.event_type == "replica_unavailable"),
-        "expected replica_unavailable catalog event: {evs:?}"
-    );
-
-    // Originating job was requeued to `pending` and can immediately be claimed!
-    let job = store.job(&job_id).unwrap();
-    assert_eq!(job.state, "pending");
-    assert_eq!(job.attempts, 0);
-    assert_eq!(job.nzb_id, None);
-    let reclaimed = store.claim(&worker, final_at + 1).unwrap();
-    assert_eq!(reclaimed.map(|c| c.assignment.job_id), Some(job_id));
-}
-
-#[tokio::test]
-async fn corrupt_body_crc_and_offset_mismatch_marked_corrupt() {
-    let dir = tempfile::tempdir().unwrap();
-    let nzb_dir = dir.path().join("nzb");
-    let store = Store::open(&dir.path().join("c.db"), QueueSettings::default()).unwrap();
-    let mock = MockNntp::start(MockNntpConfig {
-        credentials: Some(("u".into(), "p".into())),
-        ..Default::default()
-    })
-    .await;
-
-    let t0 = 2_100_000_000i64;
-    store
-        .save_replica_account(
-            ReplicaAccountInput {
-                original_label: None,
-                label: "Ref".into(),
-                host: "127.0.0.1".into(),
-                port: mock.addr.port(),
-                tls: false,
-                username: Some("u".into()),
-                password: Some("p".into()),
-                connections: 4,
-            },
-            t0,
-            15,
-        )
-        .unwrap();
-
-    let worker = register_worker(&store, t0);
-    let cfg = ReplicaConfig::default();
-    let budget = Arc::new(Mutex::new(MaintenanceBudget::new()));
-
-    // Case 1: flip a data byte in segment 1 (CRC32 mismatch).
-    let f1 = populate_file(&mock, "crc", "CorruptCrc.mkv", 4, 256, &[]);
-    {
-        let mut arts = mock.state.articles.lock().unwrap();
-        let art = arts.get_mut("crc-p1@mock.invalid").unwrap();
-        let body = art.body.as_mut().unwrap();
-        // Find the first payload line after `=ypart ...\r\n` and mutate a byte.
-        let p = body.windows(7).position(|w| w == b"=ypart ").unwrap();
-        let nl = body[p..].iter().position(|&b| b == b'\n').unwrap() + p + 1;
-        body[nl] = body[nl].wrapping_add(1);
-    }
-    let (_, nzb1) = complete_job(
-        &store,
-        &nzb_dir,
-        &worker,
-        "https://hoster.example/crc",
-        "CorruptCrc.mkv",
-        1024,
-        nzb_xml_for(vec![f1]),
-        None,
-        None,
-        t0,
-    );
-
-    // Case 2: valid CRC32 on segment 4, but wrong yEnc offset (does not reach file_size).
-    let f2 = populate_file(&mock, "off", "CorruptOff.mkv", 4, 256, &[]);
-    {
-        let mut arts = mock.state.articles.lock().unwrap();
-        let art = arts.get_mut("off-p4@mock.invalid").unwrap();
-        // Re-encode part 4 with bogus offset 500 instead of 768.
-        let bad = encode_segment("CorruptOff.mkv", 4, 4, 1024, 500, &[42u8; 256]);
-        art.body = Some(bad);
-    }
-    let (_, nzb2) = complete_job(
-        &store,
-        &nzb_dir,
-        &worker,
-        "https://hoster.example/off",
-        "CorruptOff.mkv",
-        1024,
-        nzb_xml_for(vec![f2]),
-        None,
-        None,
-        t0,
-    );
-
-    let ran = run_due_all(&store, &nzb_dir, &cfg, t0 + 120, &budget)
-        .await
-        .unwrap();
-    assert_eq!(ran, 2);
-
-    let sums = store
-        .nzb_replica_summaries(&[nzb1.clone(), nzb2.clone()])
-        .unwrap();
-    assert_eq!(sums[&nzb1].status, "corrupt");
-    assert_eq!(sums[&nzb1].nzb_state, "complete");
-    assert_eq!(sums[&nzb1].accounts[0].status, "corrupt");
-    assert!(
-        sums[&nzb1].accounts[0]
-            .last_error
-            .as_deref()
-            .unwrap_or("")
-            .contains("CRC"),
-        "{:?}",
-        sums[&nzb1].accounts[0].last_error
-    );
-
-    assert_eq!(sums[&nzb2].status, "corrupt");
-    assert_eq!(sums[&nzb2].nzb_state, "complete");
-    assert_eq!(sums[&nzb2].accounts[0].status, "corrupt");
-    assert!(
-        sums[&nzb2].accounts[0]
-            .last_error
-            .as_deref()
-            .unwrap_or("")
-            .contains("ends at"),
-        "{:?}",
-        sums[&nzb2].accounts[0].last_error
-    );
-
-    // Fix nzb1 on server and trigger "Check now" -> recovers to `verified`!
-    let _ = populate_file(&mock, "crc", "CorruptCrc.mkv", 4, 256, &[]);
-    store.trigger_replica_check_now(&nzb1, t0 + 200).unwrap();
-    let ran2 = run_due_all(&store, &nzb_dir, &cfg, t0 + 200, &budget)
-        .await
-        .unwrap();
-    assert_eq!(ran2, 1);
-    let sums2 = store
-        .nzb_replica_summaries(std::slice::from_ref(&nzb1))
-        .unwrap();
-    assert_eq!(sums2[&nzb1].status, "verified");
-    assert_eq!(sums2[&nzb1].nzb_state, "verified");
-}
-
-#[tokio::test]
-async fn weekly_maintenance_detects_dmca_and_respects_hourly_cap() {
-    let dir = tempfile::tempdir().unwrap();
-    let nzb_dir = dir.path().join("nzb");
-    let store = Store::open(&dir.path().join("c.db"), QueueSettings::default()).unwrap();
-    let mock = MockNntp::start(MockNntpConfig {
-        credentials: Some(("u".into(), "p".into())),
-        ..Default::default()
-    })
-    .await;
-
-    let t0 = 2_200_000_000i64;
-    store
-        .save_replica_account(
-            ReplicaAccountInput {
-                original_label: None,
-                label: "Ref".into(),
-                host: "127.0.0.1".into(),
-                port: mock.addr.port(),
-                tls: false,
-                username: Some("u".into()),
-                password: Some("p".into()),
-                connections: 4,
-            },
-            t0,
-            15,
-        )
-        .unwrap();
-
-    let worker = register_worker(&store, t0);
-    let mut jobs = Vec::new();
-    for i in 0..3 {
-        let f = populate_file(
-            &mock,
-            &format!("dmca{i}"),
-            &format!("F{i}.mkv"),
-            10,
-            128,
-            &[],
-        );
-        let (jid, nid) = complete_job(
-            &store,
-            &nzb_dir,
-            &worker,
-            &format!("https://hoster.example/f{i}"),
-            &format!("F{i}.mkv"),
-            1280,
-            nzb_xml_for(vec![f]),
+    let fresh = store
+        .import_nzb(
+            &fixture_xml(1),
+            "manual_import",
             None,
-            None,
-            t0 + i,
-        );
-        jobs.push((jid, nid));
-    }
-
-    let cfg = ReplicaConfig {
-        maintenance_per_hour: 2,
-        ..Default::default()
-    };
-    let budget = Arc::new(Mutex::new(MaintenanceBudget::new()));
-
-    // Initial verification: all 3 become `verified`.
-    let ran = run_due_all(&store, &nzb_dir, &cfg, t0 + 200, &budget)
-        .await
-        .unwrap();
-    assert_eq!(ran, 3);
-    for (_, nid) in &jobs {
-        assert_eq!(
-            store
-                .nzb_replica_summaries(std::slice::from_ref(nid))
-                .unwrap()[nid]
-                .nzb_state,
-            "verified"
-        );
-    }
-
-    // Simulate DMCA takedown of all segments of NZB 0.
-    for p in 1..=10 {
-        mock.remove_article(&format!("dmca0-p{p}@mock.invalid"));
-    }
-
-    // Advance 7 days: hourly cap is 2, so only 2 of the 3 maintenance checks run!
-    let week_later = t0 + 200 + 7 * 86_400;
-    let maint1 = run_due_all(&store, &nzb_dir, &cfg, week_later, &budget)
-        .await
-        .unwrap();
-    assert_eq!(maint1, 2, "hourly maintenance cap must limit to 2/hour");
-
-    // Advance 1 hour: the 3rd maintenance check runs.
-    let maint2 = run_due_all(&store, &nzb_dir, &cfg, week_later + 3600, &budget)
-        .await
-        .unwrap();
-    assert_eq!(maint2, 1);
-
-    // NZB 0 must now be `unavailable` and its job requeued to `pending`.
-    let sum0 = store
-        .nzb_replica_summaries(std::slice::from_ref(&jobs[0].1))
-        .unwrap();
-    assert_eq!(sum0[&jobs[0].1].nzb_state, "unavailable");
-    assert_eq!(store.job(&jobs[0].0).unwrap().state, "pending");
-    // NZB 1 and 2 remain `verified`.
-    assert_eq!(
-        store
-            .nzb_replica_summaries(std::slice::from_ref(&jobs[1].1))
-            .unwrap()[&jobs[1].1]
-            .nzb_state,
-        "verified"
-    );
-    assert_eq!(
-        store
-            .nzb_replica_summaries(std::slice::from_ref(&jobs[2].1))
-            .unwrap()[&jobs[2].1]
-            .nzb_state,
-        "verified"
-    );
-}
-
-#[tokio::test]
-async fn worker_cross_server_verification_advances_first_check_to_30s() {
-    let dir = tempfile::tempdir().unwrap();
-    let nzb_dir = dir.path().join("nzb");
-    let store = Store::open(&dir.path().join("c.db"), QueueSettings::default()).unwrap();
-    let mock = MockNntp::start(MockNntpConfig {
-        credentials: Some(("u".into(), "p".into())),
-        ..Default::default()
-    })
-    .await;
-
-    let t0 = 2_300_000_000i64;
-    store
-        .save_replica_account(
-            ReplicaAccountInput {
-                original_label: None,
-                label: "Ref".into(),
-                host: "127.0.0.1".into(),
-                port: mock.addr.port(),
-                tls: false,
-                username: Some("u".into()),
-                password: Some("p".into()),
-                connections: 4,
-            },
-            t0,
-            15,
+            "probable",
+            &srv.state.cfg.nzb_dir,
+            at + 61,
         )
         .unwrap();
-
-    let worker = register_worker(&store, t0);
-    let f_fast = populate_file(&mock, "fast", "Fast.mkv", 2, 128, &[]);
-    let (_, nzb_fast) = complete_job(
-        &store,
-        &nzb_dir,
-        &worker,
-        "https://hoster.example/fast",
-        "Fast.mkv",
-        256,
-        nzb_xml_for(vec![f_fast]),
-        None,
-        Some(UploadVerification {
-            checked: 2,
-            not_propagated: 0,
-            cross_server: true,
-            elapsed_ms: 140,
-        }),
-        t0,
+    // A probe that was already running when the fallback was removed should
+    // not hide complete items again.
+    poll(
+        store,
+        "@coordinator",
+        &fp("aaaaaaaaaaaaaaaaaaaaaaaaaa", HIGHWINDS, true, t),
+        4,
+        at + 61,
     );
-
-    let f_slow = populate_file(&mock, "slow", "Slow.mkv", 2, 128, &[]);
-    let (_, nzb_slow) = complete_job(
-        &store,
-        &nzb_dir,
-        &worker,
-        "https://hoster.example/slow",
-        "Slow.mkv",
-        256,
-        nzb_xml_for(vec![f_slow]),
-        None,
-        Some(UploadVerification {
-            checked: 2,
-            not_propagated: 1,
-            cross_server: true,
-            elapsed_ms: 210,
-        }),
-        t0,
-    );
-
-    let sums = store
-        .nzb_replica_summaries(&[nzb_fast.clone(), nzb_slow.clone()])
-        .unwrap();
-    // Fast NZB scheduled at t0 + 30s; slow NZB scheduled at t0 + 120s.
-    assert_eq!(sums[&nzb_fast].accounts[0].next_check_at, Some(t0 + 30));
-    assert_eq!(sums[&nzb_slow].accounts[0].next_check_at, Some(t0 + 120));
-
-    let wv = sums[&nzb_fast].worker_verification.as_ref().unwrap();
-    assert_eq!(wv.checked, 2);
-    assert_eq!(wv.not_propagated, 0);
-    assert!(wv.cross_server);
-    assert_eq!(wv.elapsed_ms, 140);
+    assert!(store.public_nzb_visible_at(&fresh, at + 61).unwrap());
 }
 
 #[tokio::test]
-async fn benchmark_50k_segments_pipelined_stat_and_tiny_body_sample() {
-    const SEGMENTS: u32 = 50_000;
-    const PART_LEN: usize = 64;
-    const CONNECTIONS: usize = 10;
-
-    let dir = tempfile::tempdir().unwrap();
-    let nzb_dir = dir.path().join("nzb");
-    let store = Store::open(&dir.path().join("c.db"), QueueSettings::default()).unwrap();
-    let mock = MockNntp::start(MockNntpConfig {
-        credentials: Some(("bench".into(), "benchpass".into())),
-        max_connections: 32,
-        ..Default::default()
-    })
-    .await;
-
-    let file_size = u64::from(SEGMENTS) * (PART_LEN as u64);
-    let payload = vec![0x5au8; PART_LEN];
-    let mut nzb_segs = Vec::with_capacity(SEGMENTS as usize);
+#[ignore = "throughput and wire-size measurement"]
+async fn benchmark_replica_mock() {
+    let mock = MockNntp::start(Default::default()).await;
+    let mut file = populate_file(&mock, "bench", "video.mkv", 20_000, 32, &[]);
+    // Real uploads use random IDs, which compress much less than a sequence.
     {
-        let mut arts = mock.state.articles.lock().unwrap();
-        arts.reserve(SEGMENTS as usize);
-        for p in 1..=SEGMENTS {
-            let msg_id = format!("b50k-{p}@mock.invalid");
-            let offset = u64::from(p - 1) * (PART_LEN as u64);
-            let body = encode_segment("Big.50k.mkv", p, SEGMENTS, file_size, offset, &payload);
-            let bytes = body.len() as u64;
-            arts.insert(
-                msg_id.clone(),
-                StoredArticle {
-                    headers: String::new(),
-                    body: Some(body),
-                    part_crc32: None,
-                    part_offset: Some(offset),
-                    part_len: Some(PART_LEN as u64),
-                },
-            );
-            nzb_segs.push(Segment {
-                number: p,
-                bytes,
-                message_id: msg_id,
-            });
+        let mut articles = mock.state.articles.lock().unwrap();
+        for seg in &mut file.segments {
+            let new = reborn_core::ids::new_message_id(&reborn_core::ids::random_domain()).unwrap();
+            let art = articles.remove(&seg.message_id).unwrap();
+            articles.insert(new.clone(), art);
+            seg.message_id = new;
         }
     }
-
-    let xml = nzb_xml_for(vec![NzbFile {
-        poster: "bench@mock.invalid".into(),
-        date: 1_700_000_000,
-        subject: "\"Big.50k.mkv\" yEnc (1/50000)".into(),
-        groups: vec!["alt.binaries.test".into()],
-        segments: nzb_segs,
-    }]);
-
-    let t0 = 2_400_000_000i64;
-    store
-        .save_replica_account(
-            ReplicaAccountInput {
-                original_label: None,
-                label: "BenchMock".into(),
-                host: "127.0.0.1".into(),
-                port: mock.addr.port(),
-                tls: false,
-                username: Some("bench".into()),
-                password: Some("benchpass".into()),
-                connections: CONNECTIONS,
-            },
-            t0,
-            15,
-        )
-        .unwrap();
-
-    let worker = register_worker(&store, t0);
-    let (_, nzb_id) = complete_job(
-        &store,
-        &nzb_dir,
-        &worker,
-        "https://hoster.example/big50k",
-        "Big.50k.mkv",
-        file_size,
-        xml,
-        None,
-        None,
-        t0,
-    );
-
-    let cfg = ReplicaConfig::default();
-    let budget = Arc::new(Mutex::new(MaintenanceBudget::new()));
-
-    let started = Instant::now();
-    let ran = run_due_all(&store, &nzb_dir, &cfg, t0 + 120, &budget)
-        .await
-        .unwrap();
-    let elapsed = started.elapsed();
-
-    assert_eq!(ran, 1);
-    let sum = store
-        .nzb_replica_summaries(std::slice::from_ref(&nzb_id))
-        .unwrap();
-    let s = &sum[&nzb_id];
-    assert_eq!(s.nzb_state, "verified");
-    assert_eq!(s.segments_total, i64::from(SEGMENTS));
-    assert_eq!(s.segments_present, i64::from(SEGMENTS));
-    // First + last + 6 random = 8 bodies (never > 16, never full download!).
-    assert_eq!(s.accounts[0].bodies_sampled, 8);
-    assert_eq!(s.accounts[0].bodies_ok, 8);
-    let bodies_served = mock
-        .state
-        .bodies_served
-        .load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(bodies_served, 8, "must only download tiny BODY sample");
-
-    let stats_per_sec = f64::from(SEGMENTS) / elapsed.as_secs_f64();
-    eprintln!(
-        "REPLICA BENCH 50k segments ({CONNECTIONS} conns): {:.1} ms ({:.0} STAT/s), bodies_served={bodies_served}",
-        elapsed.as_secs_f64() * 1000.0,
-        stats_per_sec,
+    let shards = prepare_shards(
+        Nzb {
+            meta: vec![],
+            files: vec![file],
+        },
+        false,
+    )
+    .unwrap();
+    let payload = encode_replica(&shards[0].data);
+    let wire = serde_json::to_vec(&ReplicaAssignment {
+        task_id: 1,
+        account_id: "a".repeat(26),
+        lease_token: "0".repeat(64),
+        lease_expires_at: 150,
+        segments: payload,
+    })
+    .unwrap()
+    .len();
+    let start = Instant::now();
+    for _ in 0..5 {
+        let segs = unpack_replica(&shards[0].data).unwrap();
+        let result = reborn_nntp::replica::check(&mock_config(&mock), segs, 4)
+            .await
+            .unwrap();
+        assert!(result.missing.is_empty());
+        assert!(
+            result
+                .samples
+                .iter()
+                .all(|s| s.status == ReplicaBodyStatus::Ok)
+        );
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    assert_eq!(mock.state.stat_commands.load(Ordering::Relaxed), 100_000);
+    println!(
+        "20k mock tasks/min: {:.2}; STAT/s {:.0}; JSON wire {wire} bytes; zstd {} bytes",
+        300.0 / elapsed,
+        100_000.0 / elapsed,
+        shards[0].data.len()
     );
 }

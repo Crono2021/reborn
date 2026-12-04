@@ -63,8 +63,6 @@ pub struct AppState {
     pub tmdb: Option<Arc<crate::tmdb::TmdbClient>>,
     /// Wakes the TMDB filler (new links, new key).
     pub tmdb_wake: Arc<tokio::sync::Notify>,
-    /// Replica verification schedule/limits (optional; idle with 0 accounts).
-    pub replica_cfg: crate::replica::ReplicaConfig,
     /// Wakes the replica verifier (new NZB, new account, check-now).
     pub replica_wake: Arc<tokio::sync::Notify>,
 }
@@ -385,7 +383,7 @@ async fn claim(
     let (nzb, hoster) = (r.supports_nzb_source, r.supports_hoster_source);
     let a = st
         .store
-        .run(move |s| s.claim_with_sources(&id, n, nzb, hoster))
+        .run(move |s| s.claim_with_replica(&id, n, nzb, hoster, r.supports_replica_generation))
         .await?;
     Ok(Json(proto::ClaimResponse {
         retry_after_secs: if a.is_some() { 0 } else { 60 },
@@ -457,13 +455,9 @@ async fn complete(
             .collect::<Vec<_>>(),
         r.nzb_xml.clone().into_bytes(),
     );
-    let first_delay = st.replica_cfg.first_delay_secs;
-    let fast_delay = st.replica_cfg.fast_first_delay_secs;
     let (nzb_id, newly) = st
         .store
-        .run(move |s| {
-            s.complete_once_with_replica_delays(&id, &r, &dir, n, first_delay, fast_delay)
-        })
+        .run(move |s| s.complete_once(&id, &r, &dir, n))
         .await?;
     if newly {
         spawn_telegram_backup(&st, nzb_id.clone(), backup.0, backup.1, n);
@@ -1056,10 +1050,12 @@ async fn home(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
                     .0,
                 )?;
                 let upload_bps: i64 = s.worker_activity(n)?.values().map(|a| a.upload_bps).sum();
-                let replica = s.replica_stats()?;
+                let replica = s.replica_stats(n)?;
+                let spools = s.replica_spools(n)?;
                 Ok(serde_json::json!({
                     "stats": stats,
                     "replica": replica,
+                    "spools": spools,
                     "published_today": s.published_since(day_start)?,
                     "upload_bps": upload_bps,
                     "recent": recent,
@@ -1394,6 +1390,35 @@ async fn telegram_test(State(st): State<Shared>) -> ApiResult<StatusCode> {
 
 // ───────────── replica verification endpoints ─────────────
 
+async fn replica_poll(
+    State(st): State<Shared>,
+    Extension(WorkerId(worker)): Extension<WorkerId>,
+    Json(poll): Json<proto::ReplicaPoll>,
+) -> ApiResult<Json<proto::ReplicaPollResponse>> {
+    let n = now();
+    let assignment = st
+        .store
+        .run(move |s| {
+            s.record_replica_poll(&worker, &poll, n)?;
+            s.claim_replica(&worker, n)?
+                .map(|lease| lease.assignment())
+                .transpose()
+        })
+        .await?;
+    Ok(Json(proto::ReplicaPollResponse { assignment }))
+}
+
+async fn replica_report(
+    State(st): State<Shared>,
+    Extension(WorkerId(worker)): Extension<WorkerId>,
+    Json(report): Json<proto::ReplicaReport>,
+) -> ApiResult<StatusCode> {
+    st.store
+        .run(move |s| s.report_replica(&worker, &report, now()))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_replica_accounts(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
     let accounts = st.store.run(|s| s.replica_account_views()).await?;
     Ok(Json(serde_json::json!({
@@ -1406,27 +1431,19 @@ async fn save_replica_account(
     State(st): State<Shared>,
     Json(input): Json<crate::store::ReplicaAccountInput>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let n = now();
-    let stagger = st.replica_cfg.backfill_stagger_secs;
-    let (account, backfilled) = st
-        .store
-        .run(move |s| s.save_replica_account(input, n, stagger))
-        .await?;
+    let account = st.store.run(move |s| s.save_replica_account(input)).await?;
     st.replica_wake.notify_one();
-    Ok(Json(serde_json::json!({
-        "account": account,
-        "backfilled": backfilled,
-    })))
+    Ok(Json(serde_json::json!({ "account": account })))
 }
 
 async fn delete_replica_account(
     State(st): State<Shared>,
     Path(label): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let n = now();
     st.store
-        .run(move |s| s.delete_replica_account(&label, n))
+        .run(move |s| s.delete_replica_account(&label))
         .await?;
+    st.replica_wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1530,7 +1547,11 @@ async fn newznab_api(
         NzRequest::Caps => xml(StatusCode::OK, nz::caps_xml()),
         NzRequest::Get { id } => {
             let check_id = id.clone();
-            match st.store.run(move |s| s.public_nzb_visible(&check_id)).await {
+            match st
+                .store
+                .run(move |s| s.public_nzb_visible_at(&check_id, now()))
+                .await
+            {
                 Ok(true) => match nzb_response(&st, id).await {
                     Ok(mut r) => {
                         r.headers_mut().insert(
@@ -1555,7 +1576,7 @@ async fn newznab_api(
             }
             let offset = query.offset;
             let res = if cats.is_empty() {
-                st.store.run(move |s| s.public_search(&query)).await
+                st.store.run(move |s| s.public_search(&query, now())).await
             } else {
                 // Category is derived from the quality label: filter after
                 // reading, over a bounded window.
@@ -1563,7 +1584,7 @@ async fn newznab_api(
                 wide.limit = 1000;
                 wide.offset = 0;
                 st.store
-                    .run(move |s| s.public_search(&wide))
+                    .run(move |s| s.public_search(&wide, now()))
                     .await
                     .map(|(items, _)| {
                         let kept: Vec<_> = items
@@ -1605,6 +1626,11 @@ pub fn router(state: Shared) -> Router {
         .route("/heartbeat", post(heartbeat))
         .route("/fail", post(fail))
         .route("/overview", get(network_overview))
+        .route(
+            "/replica/poll",
+            post(replica_poll).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/replica/report", post(replica_report))
         .route("/profile", post(profile))
         .route("/community", get(community))
         .route(
@@ -1729,7 +1755,6 @@ pub fn state_with_tmdb(
             .ok()
             .map(Arc::new),
         tmdb_wake: Arc::new(tokio::sync::Notify::new()),
-        replica_cfg: crate::replica::ReplicaConfig::from_env(),
         replica_wake: Arc::new(tokio::sync::Notify::new()),
     })
 }
@@ -1744,13 +1769,11 @@ pub fn spawn_tmdb_filler(state: &Shared) -> Option<tokio::task::JoinHandle<()>> 
     ))
 }
 
-/// Starts the optional replica verification background worker (idle with no
-/// configured accounts).
+/// Starts the Omicron task planner and optional NNTP fallback.
 pub fn spawn_replica_checker(state: &Shared) -> tokio::task::JoinHandle<()> {
     crate::replica::spawn_checker(
         state.store.clone(),
         state.cfg.nzb_dir.clone(),
-        state.replica_cfg.clone(),
         Arc::clone(&state.replica_wake),
     )
 }

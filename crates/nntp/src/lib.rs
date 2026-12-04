@@ -30,6 +30,7 @@ use tokio::net::TcpStream;
 
 mod article;
 pub mod availability;
+pub mod replica;
 pub use article::{Article, ArticleError, validate_header_value};
 
 pub const MAX_STATUS_LINE: usize = 4096;
@@ -433,6 +434,36 @@ impl NntpConnection {
                 msg: r.text,
             }),
             400 | 502 => Err(NntpError::ServiceUnavailable {
+                code: r.code,
+                msg: r.text,
+            }),
+            c => Err(NntpError::Unexpected {
+                code: c,
+                msg: r.text,
+            }),
+        }
+    }
+
+    /// High article number of a group (RFC 3977 §6.1.1). An unavailable
+    /// group can be omitted from a spool fingerprint.
+    pub async fn group_high(&mut self, group: &str) -> Result<Option<u64>, NntpError> {
+        validate_header_value(group)
+            .map_err(|()| NntpError::Protocol("invalid GROUP name".into()))?;
+        let r = self.command(&format!("GROUP {group}")).await?;
+        match r.code {
+            211 => r
+                .text
+                .split_ascii_whitespace()
+                .nth(2)
+                .and_then(|high| high.parse().ok())
+                .map(Some)
+                .ok_or_else(|| NntpError::Protocol("invalid GROUP high watermark".into())),
+            411 => Ok(None),
+            400 | 502 => Err(NntpError::ServiceUnavailable {
+                code: r.code,
+                msg: r.text,
+            }),
+            480 => Err(NntpError::AuthFailed {
                 code: r.code,
                 msg: r.text,
             }),

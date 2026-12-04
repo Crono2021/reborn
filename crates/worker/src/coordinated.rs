@@ -126,6 +126,24 @@ impl CoordinatorClient {
     }
 
     /// Aggregate network figures (queue, active collaborators, today's totals).
+    pub(crate) async fn replica_poll(
+        &self,
+        req: &proto::ReplicaPoll,
+    ) -> Result<proto::ReplicaPollResponse, CoordError> {
+        self.post("replica/poll", req, true)
+            .await?
+            .ok_or_else(|| CoordError::Http("no replica poll response".into()))
+    }
+
+    pub(crate) async fn replica_report(
+        &self,
+        req: &proto::ReplicaReport,
+    ) -> Result<(), CoordError> {
+        self.post::<_, serde_json::Value>("replica/report", req, true)
+            .await
+            .map(|_| ())
+    }
+
     pub async fn overview(&self) -> Result<proto::NetworkOverview, CoordError> {
         let r = self
             .http
@@ -187,6 +205,7 @@ impl CoordinatorClient {
                 protocol_version: proto::PROTOCOL_VERSION,
                 supports_nzb_source: nzb,
                 supports_hoster_source: hoster,
+                supports_replica_generation: true,
             },
             true,
         )
@@ -377,6 +396,10 @@ pub async fn run_loop(
         ctx.config.coordinator.worker_id.clone(),
         timing.overview_poll,
     );
+    let (replica_ctx, replica_client, replica_stop) = (ctx.clone(), client.clone(), stop.clone());
+    let _replica = AbortOnDrop(tokio::spawn(async move {
+        crate::replica::run(&replica_ctx, &replica_client, &replica_stop).await;
+    }));
     let _poller = AbortOnDrop(poller);
     loop {
         if stop.is_cancelled() {
@@ -448,12 +471,13 @@ pub async fn run_loop(
             );
         }
         let result = ctx
-            .run_link_with_par2_allowed(
+            .run_link_with_options(
                 &a.link,
                 &control,
                 Some(Arc::clone(&observer)),
                 5,
                 claim.accepts_par2_companions,
+                Some((&a.job_id, a.replica_generation)),
             )
             .await;
         hb.abort();
@@ -513,12 +537,7 @@ pub async fn run_loop(
                     source_id: observer.source_id.lock().unwrap().clone(),
                     bytes_downloaded: observer.totals().bytes_downloaded,
                     bytes_uploaded: observer.totals().bytes_uploaded,
-                    verification: r.outcome.verification.map(|v| proto::UploadVerification {
-                        checked: v.checked,
-                        not_propagated: v.not_propagated,
-                        cross_server: v.cross_server,
-                        elapsed_ms: v.waited_ms,
-                    }),
+                    verification: None,
                 };
                 // Completion is idempotent on the coordinator: retry on network errors.
                 let mut sent = false;

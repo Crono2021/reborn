@@ -47,6 +47,17 @@ pub fn is_compressed(bytes: &[u8]) -> bool {
     bytes.starts_with(&ZSTD_MAGIC)
 }
 
+/// NZBs stored by older versions are plain XML files.
+pub fn stored_path(dir: &std::path::Path, id: &str) -> std::path::PathBuf {
+    let stored = dir.join(file_name(id));
+    let legacy = dir.join(format!("{id}.nzb"));
+    if !stored.exists() && legacy.exists() {
+        legacy
+    } else {
+        stored
+    }
+}
+
 /// Returns the NZB XML from bytes read from disk, compressed or plain.
 ///
 /// Decompression never produces more than `max_xml_bytes` (a small file

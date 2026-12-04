@@ -267,7 +267,7 @@ export default function SettingsPage() {
                   onClick={async () => {
                     setMsg(null);
                     try {
-                      const res = await api.saveReplicaAccount({
+                      await api.saveReplicaAccount({
                         original_label: form.original_label,
                         label: form.label.trim(),
                         host: form.host.trim(),
@@ -279,13 +279,7 @@ export default function SettingsPage() {
                       });
                       setForm(null);
                       await load();
-                      setMsg({
-                        ok: true,
-                        text:
-                          res.backfilled > 0
-                            ? t("settings.replicaSavedBackfill", { count: res.backfilled })
-                            : t("settings.replicaSaved"),
-                      });
+                      setMsg({ ok: true, text: t("settings.replicaSaved") });
                     } catch (e) {
                       setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) });
                     }
