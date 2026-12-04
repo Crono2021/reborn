@@ -1396,16 +1396,26 @@ async fn replica_poll(
     Json(poll): Json<proto::ReplicaPoll>,
 ) -> ApiResult<Json<proto::ReplicaPollResponse>> {
     let n = now();
-    let assignment = st
+    let (assignment, next_poll_secs) = st
         .store
         .run(move |s| {
             s.record_replica_poll(&worker, &poll, n)?;
-            s.claim_replica(&worker, n)?
+            let assignment = s
+                .claim_replica(&worker, n)?
                 .map(|lease| lease.assignment())
-                .transpose()
+                .transpose()?;
+            // Without a task, tell the worker when to come back.
+            let next = match assignment {
+                Some(_) => None,
+                None => Some(s.replica_poll_hint(&worker, n)?),
+            };
+            Ok::<_, StoreError>((assignment, next))
         })
         .await?;
-    Ok(Json(proto::ReplicaPollResponse { assignment }))
+    Ok(Json(proto::ReplicaPollResponse {
+        assignment,
+        next_poll_secs,
+    }))
 }
 
 async fn replica_report(

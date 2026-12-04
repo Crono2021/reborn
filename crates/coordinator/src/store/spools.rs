@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 
 pub(super) const OMICRON: &str = "omicron";
 pub(crate) const FALLBACK: &str = "@coordinator";
-pub(super) const ONLINE_SECS: i64 = 180;
+/// A worker counts as online this long after its last poll: above the
+/// longest poll interval (plus jitter and network delays).
+pub(super) const ONLINE_SECS: i64 = reborn_protocol::REPLICA_POLL_MAX_SECS as i64 * 7 / 5;
 const MAX_ACCOUNTS: usize = 5;
 const REFERENCE_MAX_AGE: i64 = 7 * FINGERPRINT_MAX_AGE;
 

@@ -14,6 +14,11 @@ pub const REPLICA_MAX_CONNECTIONS: usize = 4;
 pub const REPLICA_TASK_SIZE: usize = REPLICA_SEGMENTS_PER_CONNECTION * REPLICA_MAX_CONNECTIONS;
 pub const REPLICA_BODY_LIMIT: usize = 16;
 pub const REPLICA_LEASE_SECS: i64 = 150;
+/// Shortest wait the coordinator asks for between polls without a task.
+pub const REPLICA_POLL_MIN_SECS: u32 = 20;
+/// Longest wait between polls. The coordinator's "online" window must stay
+/// above it.
+pub const REPLICA_POLL_MAX_SECS: u32 = 300;
 const MAX_PAYLOAD_BYTES: usize = MAX_NZB_BYTES;
 use crate::MAX_NZB_BYTES;
 
@@ -42,6 +47,11 @@ pub struct ReplicaPoll {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplicaPollResponse {
     pub assignment: Option<ReplicaAssignment>,
+    /// Seconds to wait before the next poll when there is no assignment
+    /// (absent from older coordinators). With an assignment the worker polls
+    /// again as soon as it reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_poll_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, RwLock, RwLockReadGuard};
 use tokio_util::sync::CancellationToken;
 
-const CHECK_POLL: Duration = Duration::from_secs(15);
+/// Wait after a failed poll or one to a coordinator that gives no hint.
+const CHECK_POLL: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(118);
 
@@ -252,9 +253,12 @@ pub(crate) async fn run(ctx: &WorkerContext, client: &CoordinatorClient, stop: &
                 }
             }
         }
-        let assignment = tokio::select! {
+        let (assignment, next_poll) = tokio::select! {
             _ = stop.cancelled() => return,
-            r = client.replica_poll(&poll) => r.ok().and_then(|r| r.assignment),
+            r = client.replica_poll(&poll) => match r {
+                Ok(r) => (r.assignment, r.next_poll_secs),
+                Err(_) => (None, None),
+            },
         };
         if let Some(job) = assignment {
             let mut result = None;
@@ -282,14 +286,49 @@ pub(crate) async fn run(ctx: &WorkerContext, client: &CoordinatorClient, stop: &
         }
         tokio::select! {
             _ = stop.cancelled() => return,
-            _ = tokio::time::sleep(CHECK_POLL) => {}
+            _ = tokio::time::sleep(poll_wait(next_poll)) => {}
         }
     }
+}
+
+/// Wait before the next poll: the coordinator's hint (bounded) with ±10 %
+/// jitter so workers do not poll in lockstep.
+fn poll_wait(hint: Option<u32>) -> Duration {
+    use reborn_protocol::{REPLICA_POLL_MAX_SECS, REPLICA_POLL_MIN_SECS};
+    let base = hint.map_or(CHECK_POLL, |s| {
+        Duration::from_secs(u64::from(
+            s.clamp(REPLICA_POLL_MIN_SECS, REPLICA_POLL_MAX_SECS),
+        ))
+    });
+    // Sub-second clock noise is enough to spread workers out.
+    let noise = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    // 0.9 ..= 1.1
+    let factor = 0.9 + f64::from(noise % 1_000_001) / 1_000_000.0 * 0.2;
+    base.mul_f64(factor)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_waits_follow_the_coordinator_hint_with_jitter() {
+        let secs = |h| poll_wait(h).as_secs_f64();
+        for _ in 0..50 {
+            assert!(
+                (18.0..=22.0).contains(&secs(Some(5))),
+                "raised to the minimum"
+            );
+            assert!((108.0..=132.0).contains(&secs(Some(120))));
+            assert!((270.0..=330.0).contains(&secs(Some(10_000))), "capped");
+            assert!(
+                (54.0..=66.0).contains(&secs(None)),
+                "old coordinator or error"
+            );
+        }
+    }
     use crate::{Paths, WorkerConfig, config::UsenetRole, secrets::MemorySecretStore};
     use reborn_core::ByteSize;
     use reborn_protocol::{ReplicaSegment, encode_replica, pack_replica};

@@ -4,8 +4,9 @@ use super::replica::{mark_unavailable_and_requeue_tx, record_catalog_replica_eve
 use super::spools::{FALLBACK, OMICRON, ONLINE_SECS, has_online_other, omicron_available};
 use super::{Store, StoreError, hash_token};
 use reborn_protocol::{
-    FINGERPRINT_MAX_AGE, REPLICA_LEASE_SECS, REPLICA_SEGMENTS_PER_CONNECTION, ReplicaAssignment,
-    ReplicaBodyStatus, ReplicaReport, ReplicaResult, encode_replica, pack_replica, unpack_replica,
+    FINGERPRINT_MAX_AGE, REPLICA_LEASE_SECS, REPLICA_POLL_MAX_SECS, REPLICA_POLL_MIN_SECS,
+    REPLICA_SEGMENTS_PER_CONNECTION, ReplicaAssignment, ReplicaBodyStatus, ReplicaReport,
+    ReplicaResult, encode_replica, pack_replica, unpack_replica,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -651,6 +652,58 @@ impl Store {
         }))
     }
 
+    /// Seconds `worker` should wait before polling again after a poll that
+    /// got no task: until the next task or check becomes due (never less
+    /// than [`REPLICA_POLL_MIN_SECS`]), at most [`REPLICA_POLL_MAX_SECS`]
+    /// when nothing is due, and the maximum for workers without a usable
+    /// Omicron account (they poll only to keep their fingerprints fresh).
+    pub fn replica_poll_hint(&self, worker: &str, now: i64) -> Result<u32, StoreError> {
+        const BUSY_SECS: i64 = 60;
+        /// Time the coordinator takes to turn a due check into tasks.
+        const MATERIALIZE_SECS: i64 = 10;
+        let (min, max) = (
+            i64::from(REPLICA_POLL_MIN_SECS),
+            i64::from(REPLICA_POLL_MAX_SECS),
+        );
+        let c = self.conn.lock().unwrap();
+        let capacity: Option<u32> = c
+            .query_row(
+                "SELECT MAX(capacity) FROM replica_fingerprints
+                 WHERE worker_id = ?1 AND spool = ?2 AND measured_at >= ?3",
+                params![worker, OMICRON, now - FINGERPRINT_MAX_AGE],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let wait = match capacity {
+            None => max,
+            // Its account is busy with a transfer.
+            Some(0) => BUSY_SECS,
+            Some(_) => {
+                let task: Option<i64> = c.query_row(
+                    "SELECT MIN(available_at) FROM replica_tasks WHERE available_at > ?1",
+                    [now],
+                    |r| r.get(0),
+                )?;
+                // Checks waiting for tasks (first checks and full re-checks;
+                // daily maintenance is not urgent).
+                let plan: Option<i64> = c.query_row(
+                    "SELECT MIN(plan_at) FROM replica_checks
+                     WHERE plan_at IS NOT NULL AND (status != 'verified' OR force_full = 1)",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let plan = plan.map(|at| at.max(now) + MATERIALIZE_SECS);
+                [task, plan]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .map_or(max, |at| at - now)
+            }
+        };
+        Ok(wait.clamp(min, max) as u32)
+    }
+
     pub fn report_replica(
         &self,
         worker: &str,
@@ -913,6 +966,64 @@ mod tests {
     use super::*;
     use reborn_protocol::{ReplicaCapacity, ReplicaPoll, ReplicaSegment, SpoolFingerprint};
     use std::time::Instant;
+
+    #[test]
+    fn poll_hint_waits_for_the_next_due_work() {
+        let store = Store::open_in_memory(Default::default()).unwrap();
+        let now = 100_000;
+        let token = store.create_enrollment_token("hint", 3600, now).unwrap();
+        let (worker, _) = store
+            .register_worker(&token, "hint", "linux", "0.1.12", now)
+            .unwrap();
+        let hint = |at| store.replica_poll_hint(&worker, at).unwrap();
+        // No Omicron account: only fingerprint refreshes.
+        assert_eq!(hint(now), REPLICA_POLL_MAX_SECS);
+
+        let id = "a".repeat(26);
+        let poll = |connections: u8| ReplicaPoll {
+            fingerprints: vec![SpoolFingerprint {
+                account_id: id.clone(),
+                measured_at: now,
+                high: [Some(1), None, Some(1)],
+                known_highwinds: true,
+            }],
+            ready: (connections > 0)
+                .then(|| ReplicaCapacity {
+                    account_id: id.clone(),
+                    connections,
+                })
+                .into_iter()
+                .collect(),
+        };
+        store.record_replica_poll(&worker, &poll(0), now).unwrap();
+        assert_eq!(hint(now), 60, "account busy with a transfer");
+        store.record_replica_poll(&worker, &poll(4), now).unwrap();
+        assert_eq!(hint(now), REPLICA_POLL_MAX_SECS, "nothing due");
+
+        {
+            let c = store.conn.lock().unwrap();
+            c.execute_batch(
+                "INSERT INTO nzbs(id, provenance, state, size, xml_sha256, created_at)
+                 VALUES ('n1', 'manual_import', 'complete', 0, '', 1);
+                 INSERT INTO replica_checks(nzb_id, plan_at) VALUES ('n1', 100100);",
+            )
+            .unwrap();
+        }
+        assert_eq!(hint(now), 110, "first check in 100 s, plus materialization");
+        assert_eq!(hint(now + 100), REPLICA_POLL_MIN_SECS, "check due now");
+        {
+            let c = store.conn.lock().unwrap();
+            c.execute_batch(
+                "UPDATE replica_checks SET plan_at = NULL;
+                 INSERT INTO replica_shards(nzb_id, version, first_segment, segments, segment_count, bodies)
+                 VALUES ('n1', 0, 0, x'00', 1, '[]');
+                 INSERT INTO replica_tasks(shard_id, first_idx, end_idx, maintenance, due_at, available_at)
+                 SELECT id, 0, 1, 0, 100050, 100050 FROM replica_shards;",
+            )
+            .unwrap();
+        }
+        assert_eq!(hint(now), 50, "a re-check becomes available in 50 s");
+    }
 
     #[test]
     #[ignore = "10,000-NZB scheduling measurement"]

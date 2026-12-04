@@ -78,6 +78,14 @@ archivo para cualquier enlace (antes sólo con `source_id`, es decir, magnets).
   elemento de `ready` lleva `account_id` y `connections` (1–4). El protocolo
   de réplica carece de campos para el host, usuario, contraseña o nombre de
   la cuenta.
+- Sin tarea, la respuesta lleva `next_poll_secs`: cuánto esperar antes de
+  volver a preguntar (20–300 s). El coordinador lo calcula con lo próximo
+  que vence (una tarea de re-comprobación o una primera comprobación);
+  300 s si no hay nada o si el worker no tiene cuenta de Omicron; 60 s si su
+  cuenta está ocupada subiendo. El worker añade ±10 % de variación. Con
+  tarea, vuelve a preguntar en cuanto informa del resultado. Un worker
+  cuenta como conectado hasta 420 s después de su última consulta.
+  Coordinadores antiguos no envían el campo: el worker espera 60 s.
 - La respuesta es `{ assignment: null }` o una asignación con `task_id`,
   `lease_token`, `lease_expires_at`, `account_id` y `segments`.
   `segments` es un array JSON comprimido con zstd y codificado con

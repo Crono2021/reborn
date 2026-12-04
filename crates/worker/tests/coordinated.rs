@@ -477,12 +477,13 @@ async fn background_replica_lease_uses_the_matching_reseller_account() {
         ..Default::default()
     })
     .await;
-    // The seed below was measured 240 s earlier: the reseller's numbering
-    // has grown like a real spool's (~2 350 and ~320 articles/s).
+    // The seed below was measured 600 s earlier (and is offline now, so no
+    // cross-check waits for it): the reseller's numbering has grown like a
+    // real spool's (~2 350 and ~320 articles/s).
     let replica = MockNntp::start(MockNntpConfig {
         group_high: [
-            ("alt.binaries.boneless".into(), 36_851_580 + 2_350 * 240),
-            ("alt.binaries.test".into(), 28_467_488_505 + 320 * 240),
+            ("alt.binaries.boneless".into(), 36_851_580 + 2_350 * 600),
+            ("alt.binaries.test".into(), 28_467_488_505 + 320 * 600),
         ]
         .into(),
         ..Default::default()
@@ -501,7 +502,7 @@ async fn background_replica_lease_uses_the_matching_reseller_account() {
         .unwrap();
 
     let now = api::now();
-    let old = now - 240;
+    let old = now - 600;
     let token = c.store.create_enrollment_token("seed", 3600, old).unwrap();
     let (seed, _) = c
         .store
