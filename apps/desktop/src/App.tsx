@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Button, Card, Field, Logo, PasswordInput } from "./components/ui";
 import type { FixTarget } from "./lib/errors";
-import { ipc, type Overview } from "./lib/ipc";
+import { ipc, isWeb, onAuthenticationRequired, webLogin, webLogout, webSession, type Overview } from "./lib/ipc";
 import Dashboard from "./pages/Dashboard";
 import MediaRenamer from "./pages/MediaRenamer";
 import SettingsSheet from "./pages/SettingsSheet";
@@ -10,12 +11,13 @@ import Setup from "./pages/Setup";
 type Tab = "collaborate" | "renamer";
 
 /** Top tab bar: the collaboration flow and the independent media renamer. */
-function Tabs({ tab, onTab }: { tab: Tab; onTab: (t: Tab) => void }) {
+function Tabs({ tab, onTab, onLogout, showLogout }: { tab: Tab; onTab: (t: Tab) => void; onLogout: () => void; showLogout: boolean }) {
   const { t } = useTranslation();
+  const tabs: Tab[] = isWeb() ? ["collaborate"] : ["collaborate", "renamer"];
   return (
     <nav className="sticky top-0 z-30 border-b border-line bg-card/90 backdrop-blur">
       <div className="mx-auto flex w-full max-w-6xl gap-1 px-4 py-1.5 sm:px-6" role="tablist">
-        {(["collaborate", "renamer"] as const).map((k) => (
+        {tabs.map((k) => (
           <button
             key={k}
             type="button"
@@ -30,17 +32,39 @@ function Tabs({ tab, onTab }: { tab: Tab; onTab: (t: Tab) => void }) {
             {t(`renamer.tabs.${k}`)}
           </button>
         ))}
+        {isWeb() && showLogout && <Button variant="ghost" className="ml-auto h-9 px-3 text-xs" onClick={onLogout}>{t("web.logout")}</Button>}
       </div>
     </nav>
   );
 }
 
 export default function App() {
-  const { i18n } = useTranslation();
+  const { i18n, t } = useTranslation();
   const [tab, setTab] = useState<Tab>("collaborate");
   const [ov, setOv] = useState<Overview | null>(null);
   const [setup, setSetup] = useState(false);
   const [settings, setSettings] = useState<{ open: boolean; focus: FixTarget }>({ open: false, focus: null });
+  const [auth, setAuth] = useState<"checking" | "login" | "authenticated" | "unavailable">(isWeb() ? "checking" : "authenticated");
+  const [loginError, setLoginError] = useState("");
+  const [password, setPassword] = useState("");
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [passwordRequired, setPasswordRequired] = useState(false);
+  const showLogin = useCallback(() => {
+    setOv(null);
+    setLoginError("");
+    setSettings({ open: false, focus: null });
+    setAuth("login");
+  }, []);
+  const connect = useCallback(async () => {
+    setAuth("checking");
+    try {
+      const session = await webSession(true);
+      setPasswordRequired(!!session.passwordRequired);
+      setAuth(session.authenticated === false ? "login" : "authenticated");
+    } catch {
+      setAuth("unavailable");
+    }
+  }, []);
   const refresh = useCallback(async () => {
     const o = await ipc.overview();
     setOv(o);
@@ -48,10 +72,18 @@ export default function App() {
     return o;
   }, [i18n]);
   useEffect(() => {
-    refresh().then((o) => setSetup(!o.setup_complete));
-    const i = setInterval(refresh, 2000);
-    return () => clearInterval(i);
-  }, [refresh]);
+    if (!isWeb()) return;
+    const unsubscribe = onAuthenticationRequired(showLogin);
+    void connect();
+    return unsubscribe;
+  }, [connect, showLogin]);
+  useEffect(() => {
+    if (auth !== "authenticated") return;
+    let active = true;
+    refresh().then((o) => { if (active) setSetup(!o.setup_complete); }).catch(() => {});
+    const i = setInterval(() => { if (active) refresh().catch(() => {}); }, 2000);
+    return () => { active = false; clearInterval(i); };
+  }, [auth, refresh]);
   // Leaving the coordinator (from the settings) brings the setup back.
   useEffect(() => {
     if (ov && !ov.coordinator_joined && !setup) {
@@ -59,13 +91,61 @@ export default function App() {
       setSetup(true);
     }
   }, [ov, setup]);
+
+  async function logIn(e: React.FormEvent) {
+    e.preventDefault();
+    setLoginBusy(true);
+    setLoginError("");
+    try {
+      const session = await webLogin(password);
+      setPassword("");
+      setPasswordRequired(!!session.passwordRequired);
+      setAuth("authenticated");
+    } catch (error) {
+      setLoginError(String(error));
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  async function logOut() {
+    try {
+      await webLogout();
+      showLogin();
+    } catch {
+      await connect();
+    }
+  }
+
+  if (auth === "checking") return null;
+  if (auth === "unavailable") return (
+    <div className="flex min-h-screen items-center justify-center px-4 py-8">
+      <Card className="space-y-4 p-6">
+        <p role="alert">{t("web.connectionFailed")}</p>
+        <Button onClick={connect}>{t("web.recheck")}</Button>
+      </Card>
+    </div>
+  );
+  if (auth === "login") return (
+    <div className="flex min-h-screen items-center justify-center px-4 py-8">
+      <Card className="w-full max-w-sm space-y-5 p-6">
+        <div className="flex flex-col items-center text-center"><Logo size={40} /><h1 className="mt-4 text-xl font-semibold">{t("web.login")}</h1><p className="mt-1 text-sm text-muted">{t("web.loginText")}</p></div>
+        <form className="space-y-4" onSubmit={logIn}>
+          <Field label={t("web.password")}><PasswordInput autoFocus autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} /></Field>
+          {loginError && <p role="alert" className="text-sm text-red-600">{loginError}</p>}
+          <Button type="submit" loading={loginBusy} disabled={!password} className="w-full">{t("web.enter")}</Button>
+        </form>
+      </Card>
+    </div>
+  );
   if (!ov) return null;
   let body;
-  if (tab === "renamer") body = <MediaRenamer />;
+  if (tab === "renamer" && !isWeb()) body = <MediaRenamer />;
   else if (setup)
     body = (
       <Setup
         ov={ov}
+        onRecheck={refresh}
         onDone={async () => {
           await refresh();
           setSetup(false);
@@ -76,12 +156,12 @@ export default function App() {
     body = (
       <>
         <Dashboard ov={ov} onSettings={(focus) => setSettings({ open: true, focus: focus ?? null })} />
-        <SettingsSheet ov={ov} open={settings.open} focus={settings.focus} onClose={() => (setSettings({ open: false, focus: null }), refresh())} />
+        <SettingsSheet ov={ov} open={settings.open} focus={settings.focus} onRecheck={refresh} onClose={() => (setSettings({ open: false, focus: null }), refresh())} />
       </>
     );
   return (
     <>
-      <Tabs tab={tab} onTab={setTab} />
+      <Tabs tab={tab} onTab={setTab} showLogout={passwordRequired} onLogout={logOut} />
       {body}
     </>
   );
