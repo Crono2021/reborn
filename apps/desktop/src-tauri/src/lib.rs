@@ -207,6 +207,21 @@ struct Overview {
     status: reborn_worker::status::StatusSnapshot,
     app_version: &'static str,
     update_available: Option<String>,
+    /// Usenet accounts with what each is used for.
+    usenet_accounts: Vec<AccountView>,
+    /// Download account uploads are checked on (`None`: no check).
+    upload_check: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AccountView {
+    name: String,
+    host: String,
+    role: Option<reborn_worker::config::UsenetRole>,
+    /// Connections the app opens on it.
+    connections: usize,
+    /// Password stored (or not needed).
+    ready: bool,
 }
 
 /// How often the AllDebrid premium expiry is re-checked.
@@ -260,7 +275,37 @@ async fn overview(app: State<'_, Arc<App>>) -> Res<Overview> {
         setup_complete: ready.complete(),
         bytes_down_total: ctx.limits.download.total(),
         bytes_up_total: ctx.limits.upload.total(),
-        connections_max: ctx.config.active_profile().map_or(0, |p| p.connections()),
+        connections_max: ctx
+            .config
+            .upload_profiles()
+            .iter()
+            .map(|p| p.connections())
+            .sum(),
+        usenet_accounts: ctx
+            .config
+            .usenet_profiles
+            .iter()
+            .map(|p| AccountView {
+                name: p.name.clone(),
+                host: p.host.clone(),
+                role: ctx.config.role_of(p),
+                connections: p.connections(),
+                ready: p.username.is_none()
+                    || matches!(
+                        ctx.secrets.get(&names::usenet_password(&p.name)),
+                        Ok(Some(_))
+                    ),
+            })
+            .collect(),
+        upload_check: {
+            let uploads = ctx.config.upload_profiles();
+            let downloads = ctx.config.download_profiles();
+            downloads
+                .iter()
+                .find(|d| !uploads.iter().any(|u| u.same_account(d)))
+                .or(downloads.first())
+                .map(|d| d.name.clone())
+        },
         update_available: reborn_worker::status::update_available(status.network.as_ref()),
         status,
         app_version: reborn_worker::status::APP_VERSION,
@@ -344,18 +389,25 @@ async fn check_alldebrid(app: State<'_, Arc<App>>) -> Res<serde_json::Value> {
     )
 }
 
-/// Checks the Usenet account of `role`: "destination" (default) or "source".
+/// Checks a Usenet account: the one named `profile`, or the main one of
+/// `role`: "destination" (default) or "source".
 #[tauri::command]
 async fn check_usenet(
     app: State<'_, Arc<App>>,
     role: Option<String>,
+    profile: Option<String>,
 ) -> Res<reborn_nntp::ConnectionCheck> {
     let ctx = app.ctx.read().await.clone();
-    let profile = match role.as_deref() {
-        Some("source") => ctx.source_profile(),
-        _ => ctx.profile(),
-    }
-    .map_err(err)?;
+    let profile = match (profile.as_deref(), role.as_deref()) {
+        (Some(name), _) => ctx
+            .config
+            .usenet_profiles
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| format!("unknown Usenet profile '{name}'"))?,
+        (None, Some("source")) => ctx.source_profile().map_err(err)?,
+        (None, _) => ctx.profile().map_err(err)?,
+    };
     runner::check_usenet_profile(&ctx, profile)
         .await
         .map_err(err)

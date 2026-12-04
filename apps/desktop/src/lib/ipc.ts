@@ -76,7 +76,22 @@ export interface Overview {
   status: RuntimeStatus;
   app_version: string;
   update_available: string | null;
+  /** Usenet accounts and what each is used for. */
+  usenet_accounts?: AccountView[];
+  /** Download account uploads are checked on (null: no check). */
+  upload_check?: string | null;
 }
+export type UsenetRole = "download" | "upload" | "both";
+export interface AccountView {
+  name: string;
+  host: string;
+  role: UsenetRole | null;
+  connections: number;
+  ready: boolean;
+}
+export const MAX_USENET_ACCOUNTS = 5;
+export const roleUploads = (r: UsenetRole | null | undefined) => r === "upload" || r === "both";
+export const roleDownloads = (r: UsenetRole | null | undefined) => r === "download" || r === "both";
 export interface UsenetProfile {
   name: string;
   host: string;
@@ -90,6 +105,8 @@ export interface UsenetProfile {
   newsgroups: string[];
   segment_size: number;
   ca_pem?: string | null;
+  /** What the account is for (absent in configs from before roles). */
+  role?: UsenetRole | null;
 }
 export interface WorkerConfig {
   version: number;
@@ -117,7 +134,7 @@ export const ipc = {
   saveConfig: (config: WorkerConfig, restart = false) => invoke<void>("save_config", { config, restart }),
   setSecret: (kind: "alldebrid" | "usenet", value: string, profile?: string) => invoke<void>("set_secret", { kind, value, profile }),
   checkAlldebrid: () => invoke<{ username: string; premium: boolean; premium_until: number | null }>("check_alldebrid"),
-  checkUsenet: (role: "source" | "destination") => invoke<UsenetCheck>("check_usenet", { role }),
+  checkUsenet: (role: "source" | "destination", profile?: string) => invoke<UsenetCheck>("check_usenet", { role, profile }),
   setManualPause: (paused: boolean) => invoke<void>("set_manual_pause", { paused }),
   join: (url: string, token: string, name: string, consent: boolean) => invoke<string>("coordinator_join", { url, token, name, consent }),
   leave: () => invoke<void>("coordinator_leave"),
