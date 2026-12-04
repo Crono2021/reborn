@@ -9,6 +9,7 @@ pub mod identify;
 pub mod media;
 pub mod newznab;
 pub mod nzb_storage;
+pub mod replica;
 pub mod store;
 pub mod telegram;
 pub mod tmdb;

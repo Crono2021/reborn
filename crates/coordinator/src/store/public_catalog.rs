@@ -80,16 +80,21 @@ impl Store {
             filters.push("m.title LIKE ? ESCAPE '\\'");
             args.push(Value::Text(like_escape(t)));
         }
+        let c = self.conn.lock().unwrap();
+        let state_filter = if super::replica::has_replica_accounts_conn(&c)? {
+            "n.state = 'verified'"
+        } else {
+            "n.state IN ('complete','verified')"
+        };
         let from = format!(
             "FROM catalog_files c
-             JOIN nzbs n ON n.id = c.nzb_id AND n.state IN ('complete','verified')
+             JOIN nzbs n ON n.id = c.nzb_id AND {state_filter}
              LEFT JOIN tmdb_meta m ON m.kind = c.kind AND m.tmdb_id = c.tmdb_id AND m.status = 'ok'
              LEFT JOIN tmdb_episode e ON c.kind = 'series' AND e.tmdb_id = c.tmdb_id
                   AND e.season = c.season AND e.episode = c.episode AND e.status = 'ok'
              WHERE {}",
             filters.join(" AND ")
         );
-        let c = self.conn.lock().unwrap();
         let total: i64 = c.query_row(
             &format!("SELECT COUNT(DISTINCT c.nzb_id) {from}"),
             rusqlite::params_from_iter(args.iter()),
