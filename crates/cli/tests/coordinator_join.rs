@@ -5,13 +5,15 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use reborn_core::Secret;
 use reborn_protocol::{NetworkOverview, RegisterResponse};
+use reborn_testkit::alldebrid_mock::MOCK_API_KEY;
 use reborn_worker::secrets::{EnvSecretStore, LayeredStore, names};
 use reborn_worker::{Paths, WorkerConfig, WorkerContext, coordinated};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::process::Command;
 
 const TOKEN_ENV: &str = "REBORN_COORDINATOR_TOKEN";
 const FILE_ENV: &str = "REBORN_COORDINATOR_TOKEN_FILE";
@@ -19,16 +21,19 @@ const FILE_ENV: &str = "REBORN_COORDINATOR_TOKEN_FILE";
 fn cli(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_reborn"));
     command
+        .kill_on_drop(true)
         .env("REBORN_HOME", home)
         .env("NO_PROXY", "127.0.0.1")
+        .env("REBORN_ALLDEBRID_API_KEY", MOCK_API_KEY)
         .env_remove(TOKEN_ENV)
         .env_remove(FILE_ENV);
     command
 }
 
 async fn run(mut command: Command) -> Output {
-    tokio::task::spawn_blocking(move || command.output().unwrap())
+    tokio::time::timeout(Duration::from_secs(30), command.output())
         .await
+        .expect("reborn should exit after the mock replies")
         .unwrap()
 }
 
@@ -120,9 +125,7 @@ async fn cli_joins_with_existing_environment_worker_token_and_runs_without_worke
         } else {
             worker.env(TOKEN_ENV, token.expose());
         }
-        let result = tokio::time::timeout(Duration::from_secs(10), run(worker))
-            .await
-            .expect("worker should stop after its first claim is rejected");
+        let result = run(worker).await;
         assert!(!result.status.success());
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!stderr.contains(token.expose()));
