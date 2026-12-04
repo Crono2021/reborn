@@ -26,7 +26,6 @@ fn progress(total: u64, confirmed: u64, uploaded: u64) -> ProgressReport {
         bytes_confirmed: confirmed,
         bytes_downloaded: confirmed,
         bytes_uploaded: uploaded,
-        verification: None,
         segments_total: 1,
         segments_confirmed: 0,
     }
