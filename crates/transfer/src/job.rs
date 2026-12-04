@@ -51,10 +51,7 @@ pub async fn transfer_job(
     let mut par2_files = Vec::new();
     // Articles are checked file by file as soon as they are posted (in the
     // background when the download account is separate).
-    let verifier = engine
-        .verifier
-        .clone()
-        .map(crate::verify::JobVerifier::new);
+    let verifier = engine.verifier.clone().map(crate::verify::JobVerifier::new);
     let mut push_warning = |w: &str| {
         if !warnings.iter().any(|existing| existing == w) {
             warnings.push(w.to_string());

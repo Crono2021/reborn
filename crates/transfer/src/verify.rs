@@ -283,7 +283,10 @@ impl JobVerifier {
             cross_server: self.target.cross_server,
             waited_ms: started.elapsed().as_millis() as u64,
         };
-        Some((report, suspect.into_iter().map(|(f, i, _)| (f, i)).collect()))
+        Some((
+            report,
+            suspect.into_iter().map(|(f, i, _)| (f, i)).collect(),
+        ))
     }
 }
 
@@ -293,7 +296,10 @@ fn skipped<T>(e: &NntpError) -> Option<T> {
 }
 
 /// Keeps the articles of `refs` that no server in `accounts` has.
-async fn on_any(accounts: &[NntpConfig], mut refs: Vec<ArticleRef>) -> Result<Vec<ArticleRef>, NntpError> {
+async fn on_any(
+    accounts: &[NntpConfig],
+    mut refs: Vec<ArticleRef>,
+) -> Result<Vec<ArticleRef>, NntpError> {
     for nntp in accounts {
         if refs.is_empty() {
             break;
@@ -348,7 +354,11 @@ async fn stream_check(
             let due = match (min_age, pending.front()) {
                 (Some(age), Some((t, _))) => {
                     let ready = *t + age;
-                    let at = if pending.len() >= STAT_BATCH { ready } else { ready + PARTIAL_AFTER };
+                    let at = if pending.len() >= STAT_BATCH {
+                        ready
+                    } else {
+                        ready + PARTIAL_AFTER
+                    };
                     Some(at.saturating_duration_since(now))
                 }
                 _ => None,
@@ -431,7 +441,8 @@ async fn check_worker(
                 Ok(flags) => break Some(flags),
                 Err(e) if e.is_transient() && attempt < 3 => {
                     conn = None;
-                    tokio::time::sleep(std::time::Duration::from_millis(300 * u64::from(attempt))).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(300 * u64::from(attempt)))
+                        .await;
                 }
                 Err(e) => {
                     conn = None;

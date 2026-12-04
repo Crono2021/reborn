@@ -86,7 +86,12 @@ fn input(origin: &HttpOrigin, name: &str, size: u64) -> FileInput {
     }
 }
 
-async fn run(e: &Engine, origin: &HttpOrigin, name: &str, size: u64) -> Result<JobOutcome, TransferError> {
+async fn run(
+    e: &Engine,
+    origin: &HttpOrigin,
+    name: &str,
+    size: u64,
+) -> Result<JobOutcome, TransferError> {
     transfer_job(
         e,
         "job-v",
@@ -113,17 +118,30 @@ async fn posts_through_every_upload_account() {
     // Large enough that every staggered poster gets work.
     let size: u64 = 15_000_000;
     origin.add("m.mkv", FileSpec::new(size, 3));
-    let e = engine(&[(&a, 2), (&b, 2)], CheckpointStore::open_in_memory().unwrap(), false);
+    let e = engine(
+        &[(&a, 2), (&b, 2)],
+        CheckpointStore::open_in_memory().unwrap(),
+        false,
+    );
     assert_eq!(e.cfg.nntp_connections, 4);
     let out = run(&e, &origin, "m.mkv", size).await.unwrap();
     let total = size.div_ceil(SEG) as usize;
     assert_eq!(a.article_count() + b.article_count(), total);
-    assert!(a.article_count() > 0 && b.article_count() > 0, "both accounts post");
+    assert!(
+        a.article_count() > 0 && b.article_count() > 0,
+        "both accounts post"
+    );
     for id in ids(&out) {
-        assert!(a.article(&id).is_some() ^ b.article(&id).is_some(), "each article once");
+        assert!(
+            a.article(&id).is_some() ^ b.article(&id).is_some(),
+            "each article once"
+        );
     }
     assert!(out.verification.is_none(), "no download account, no check");
-    assert_eq!(out.files[0].record.sha256.as_deref(), Some(synthetic::sha256_hex(3, size).as_str()));
+    assert_eq!(
+        out.files[0].record.sha256.as_deref(),
+        Some(synthetic::sha256_hex(3, size).as_str())
+    );
 }
 
 #[tokio::test]
@@ -134,8 +152,14 @@ async fn a_split_needs_a_single_upload_account() {
     let r = Engine::with_accounts(
         cfg,
         vec![
-            PostAccount { nntp: nntp_cfg(&a), connections: 2 },
-            PostAccount { nntp: nntp_cfg(&a), connections: 2 },
+            PostAccount {
+                nntp: nntp_cfg(&a),
+                connections: 2,
+            },
+            PostAccount {
+                nntp: nntp_cfg(&a),
+                connections: 2,
+            },
         ],
         CheckpointStore::open_in_memory().unwrap(),
         Arc::new(Limits::unlimited()),
@@ -158,21 +182,33 @@ async fn an_accepted_but_lost_article_is_reposted_alone() {
     let store = CheckpointStore::open_in_memory().unwrap();
     let e = engine(&[(&m, 2)], store, false).with_verifier(Some(target(&m, false)));
     let err = run(&e, &origin, "lost.mkv", size).await.unwrap_err();
-    assert!(matches!(err, TransferError::LostArticles { lost: 1 }), "{err:?}");
+    assert!(
+        matches!(err, TransferError::LostArticles { lost: 1 }),
+        "{err:?}"
+    );
     assert!(err.is_retryable());
     assert_eq!(m.article_count() as u64, total - 1);
 
     // The retry re-reads the source but posts only the lost article.
     let posts_before = m.state.posts_received.load(Ordering::SeqCst);
     let out = run(&e, &origin, "lost.mkv", size).await.unwrap();
-    assert_eq!(m.state.posts_received.load(Ordering::SeqCst), posts_before + 1);
+    assert_eq!(
+        m.state.posts_received.load(Ordering::SeqCst),
+        posts_before + 1
+    );
     assert_eq!(m.article_count() as u64, total);
     let report = out.verification.expect("checked");
-    assert_eq!((report.checked, report.lost, report.not_propagated), (total, 0, 0));
+    assert_eq!(
+        (report.checked, report.lost, report.not_propagated),
+        (total, 0, 0)
+    );
     for id in ids(&out) {
         assert!(m.article(&id).is_some());
     }
-    assert_eq!(out.files[0].record.sha256.as_deref(), Some(synthetic::sha256_hex(5, size).as_str()));
+    assert_eq!(
+        out.files[0].record.sha256.as_deref(),
+        Some(synthetic::sha256_hex(5, size).as_str())
+    );
 }
 
 #[tokio::test]
@@ -182,7 +218,11 @@ async fn a_lost_par2_volume_article_is_regenerated_and_reposted() {
     origin.add("p.mkv", FileSpec::new(size, 8));
     // Count the POSTs of the job (data + PAR2) on a scratch server.
     let scratch = MockNntp::start(MockNntpConfig::default()).await;
-    let e = engine(&[(&scratch, 1)], CheckpointStore::open_in_memory().unwrap(), true);
+    let e = engine(
+        &[(&scratch, 1)],
+        CheckpointStore::open_in_memory().unwrap(),
+        true,
+    );
     let posts = run(&e, &origin, "p.mkv", size)
         .await
         .unwrap()
@@ -202,7 +242,10 @@ async fn a_lost_par2_volume_article_is_regenerated_and_reposted() {
     let e = engine(&[(&m, 1)], CheckpointStore::open_in_memory().unwrap(), true)
         .with_verifier(Some(target(&m, false)));
     let err = run(&e, &origin, "p.mkv", size).await.unwrap_err();
-    assert!(matches!(err, TransferError::LostArticles { lost: 1 }), "{err:?}");
+    assert!(
+        matches!(err, TransferError::LostArticles { lost: 1 }),
+        "{err:?}"
+    );
     let before = m.state.posts_received.load(Ordering::SeqCst);
     let out = run(&e, &origin, "p.mkv", size).await.unwrap();
     assert_eq!(m.state.posts_received.load(Ordering::SeqCst), before + 1);
@@ -221,14 +264,25 @@ async fn articles_not_yet_on_the_download_server_are_only_reported() {
     let download = MockNntp::start(MockNntpConfig::default()).await;
     let size: u64 = 600_000;
     origin.add("n.mkv", FileSpec::new(size, 2));
-    let e = engine(&[(&upload, 2)], CheckpointStore::open_in_memory().unwrap(), false)
-        .with_verifier(Some(target(&download, true)));
+    let e = engine(
+        &[(&upload, 2)],
+        CheckpointStore::open_in_memory().unwrap(),
+        false,
+    )
+    .with_verifier(Some(target(&download, true)));
     let out = run(&e, &origin, "n.mkv", size).await.unwrap();
     let total = size.div_ceil(SEG);
     let report = out.verification.unwrap();
-    assert_eq!((report.checked, report.not_propagated, report.lost), (total, total, 0));
+    assert_eq!(
+        (report.checked, report.not_propagated, report.lost),
+        (total, total, 0)
+    );
     assert!(report.cross_server);
-    assert_eq!(upload.state.posts_received.load(Ordering::SeqCst), total, "nothing reposted");
+    assert_eq!(
+        upload.state.posts_received.load(Ordering::SeqCst),
+        total,
+        "nothing reposted"
+    );
 }
 
 #[tokio::test]
@@ -240,7 +294,12 @@ async fn an_unreachable_download_account_never_fails_the_job() {
     let mut bad = target(&m, true);
     bad.nntp = NntpConfig::new("127.0.0.1", 1, false);
     bad.nntp.connect_timeout_secs = 1;
-    let e = engine(&[(&m, 2)], CheckpointStore::open_in_memory().unwrap(), false).with_verifier(Some(bad));
+    let e = engine(
+        &[(&m, 2)],
+        CheckpointStore::open_in_memory().unwrap(),
+        false,
+    )
+    .with_verifier(Some(bad));
     let out = run(&e, &origin, "u.mkv", size).await.unwrap();
     assert!(out.verification.is_none());
 }
@@ -253,11 +312,15 @@ async fn background_check_adds_little_wall_time() {
     let upload = MockNntp::start(MockNntpConfig::default()).await;
     let size = 40 * SEG * 50; // 2 000 segments
     origin.add("big.mkv", FileSpec::new(size, 6));
-    let e = engine(&[(&upload, 4)], CheckpointStore::open_in_memory().unwrap(), false)
-        .with_verifier(Some(VerifyTarget {
-            background: true,
-            ..target(&upload, false)
-        }));
+    let e = engine(
+        &[(&upload, 4)],
+        CheckpointStore::open_in_memory().unwrap(),
+        false,
+    )
+    .with_verifier(Some(VerifyTarget {
+        background: true,
+        ..target(&upload, false)
+    }));
     let started = std::time::Instant::now();
     let out = run(&e, &origin, "big.mkv", size).await.unwrap();
     let total_ms = started.elapsed().as_millis() as u64;
@@ -268,5 +331,8 @@ async fn background_check_adds_little_wall_time() {
         report.waited_ms,
         report.waited_ms as f64 * 100.0 / total_ms.max(1) as f64
     );
-    assert!(report.waited_ms * 5 < total_ms, "the check must not dominate the job");
+    assert!(
+        report.waited_ms * 5 < total_ms,
+        "the check must not dominate the job"
+    );
 }

@@ -194,13 +194,22 @@ async fn stat_all_reports_each_article_in_order_across_connections() {
     for (i, f) in flags.iter().enumerate() {
         assert_eq!(*f, i % 7 != 3, "article {i}");
     }
-    assert!(reborn_nntp::availability::stat_all(&cfg(&m), &[], 4).await.unwrap().is_empty());
+    assert!(
+        reborn_nntp::availability::stat_all(&cfg(&m), &[], 4)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
 async fn accepted_but_lost_articles_are_missing_on_stat() {
     let m = MockNntp::start(MockNntpConfig::default()).await;
-    m.state.faults.lock().unwrap().push_back(Some(Fault::AcceptButLose));
+    m.state
+        .faults
+        .lock()
+        .unwrap()
+        .push_back(Some(Fault::AcceptButLose));
     let mut c = NntpConnection::connect(&cfg(&m)).await.unwrap();
     c.post(&article("lost@reborn.invalid")).await.unwrap();
     assert!(!c.stat("lost@reborn.invalid").await.unwrap());

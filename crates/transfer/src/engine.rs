@@ -345,12 +345,7 @@ impl Engine {
         limits: Arc<Limits>,
     ) -> Result<Self, TransferError> {
         let connections = cfg.nntp_connections;
-        Self::with_accounts(
-            cfg,
-            vec![PostAccount { nntp, connections }],
-            store,
-            limits,
-        )
+        Self::with_accounts(cfg, vec![PostAccount { nntp, connections }], store, limits)
     }
 
     /// Posts through several accounts at once: `cfg.nntp_connections` becomes
@@ -363,10 +358,14 @@ impl Engine {
         limits: Arc<Limits>,
     ) -> Result<Self, TransferError> {
         let Some(first) = accounts.first() else {
-            return Err(TransferError::Config("at least one upload account is required".into()));
+            return Err(TransferError::Config(
+                "at least one upload account is required".into(),
+            ));
         };
         if accounts.iter().any(|a| a.connections == 0) {
-            return Err(TransferError::Config("every upload account needs a connection".into()));
+            return Err(TransferError::Config(
+                "every upload account needs a connection".into(),
+            ));
         }
         if cfg.split.is_some() && accounts.len() != 1 {
             return Err(TransferError::Config(
