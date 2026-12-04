@@ -513,6 +513,7 @@ pub async fn run_loop(
                     source_id: observer.source_id.lock().unwrap().clone(),
                     bytes_downloaded: observer.totals().bytes_downloaded,
                     bytes_uploaded: observer.totals().bytes_uploaded,
+                    verification: None,
                 };
                 // Completion is idempotent on the coordinator: retry on network errors.
                 let mut sent = false;

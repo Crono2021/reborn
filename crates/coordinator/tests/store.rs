@@ -40,6 +40,7 @@ fn complete_req(a: &reborn_protocol::Assignment, sha: &str) -> CompleteRequest {
         source_id: None,
         bytes_downloaded: 10,
         bytes_uploaded: 12,
+        verification: None,
     }
 }
 

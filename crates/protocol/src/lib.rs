@@ -386,6 +386,28 @@ pub struct CompleteRequest {
     pub source_id: Option<String>,
     pub bytes_downloaded: u64,
     pub bytes_uploaded: u64,
+    /// Post-upload check done by the worker, when it has a Usenet account
+    /// for downloading (optional: workers without one skip it, and older
+    /// workers never send it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<UploadVerification>,
+}
+
+/// What a worker checked after posting a job (pipelined `STAT` of every
+/// article on its download account). Missing articles are reposted before
+/// completing, so a completed job reports what could not be confirmed yet.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadVerification {
+    /// Articles checked (data and PAR2).
+    pub checked: u64,
+    /// Present on the server they were posted to but not yet visible on the
+    /// download account (propagation between backbones still running).
+    pub not_propagated: u64,
+    /// The download account is a different server from the upload one, so
+    /// the check also proves propagation.
+    pub cross_server: bool,
+    /// Wall time the check took, in milliseconds.
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

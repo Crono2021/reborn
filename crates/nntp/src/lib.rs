@@ -29,6 +29,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufStream
 use tokio::net::TcpStream;
 
 mod article;
+pub mod availability;
 pub use article::{Article, ArticleError, validate_header_value};
 
 pub const MAX_STATUS_LINE: usize = 4096;
@@ -462,6 +463,53 @@ impl NntpConnection {
                 msg: r.text,
             }),
         }
+    }
+
+    /// Pipelined `STAT` (RFC 3977 §3.5): one write for the whole batch, then
+    /// the responses in order. `true` = the server has the article (223),
+    /// `false` = it does not (430). Any other reply fails the batch: the
+    /// connection must not be reused after an error.
+    pub async fn stat_pipelined(&mut self, message_ids: &[&str]) -> Result<Vec<bool>, NntpError> {
+        let mut cmds = String::with_capacity(message_ids.len() * 64);
+        for id in message_ids {
+            check_msgid(id)?;
+            cmds.push_str("STAT <");
+            cmds.push_str(id);
+            cmds.push_str(">\r\n");
+        }
+        tokio::time::timeout(self.io_timeout, async {
+            self.stream.write_all(cmds.as_bytes()).await?;
+            self.stream.flush().await
+        })
+        .await
+        .map_err(|_| NntpError::Timeout)??;
+        let mut out = Vec::with_capacity(message_ids.len());
+        for _ in message_ids {
+            let r = self.read_response().await?;
+            out.push(match r.code {
+                223 => true,
+                430 => false,
+                400 | 502 => {
+                    return Err(NntpError::ServiceUnavailable {
+                        code: r.code,
+                        msg: r.text,
+                    });
+                }
+                480 => {
+                    return Err(NntpError::AuthFailed {
+                        code: 480,
+                        msg: r.text,
+                    });
+                }
+                c => {
+                    return Err(NntpError::Unexpected {
+                        code: c,
+                        msg: r.text,
+                    });
+                }
+            });
+        }
+        Ok(out)
     }
 
     /// `BODY <message-id>`: returns the dot-unstuffed body (CRLF lines).

@@ -168,3 +168,41 @@ async fn tls_validates_certificates() {
         Err(NntpError::Tls(_))
     ));
 }
+
+#[tokio::test]
+async fn stat_all_reports_each_article_in_order_across_connections() {
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let mut c = NntpConnection::connect(&cfg(&m)).await.unwrap();
+    let mut ids = Vec::new();
+    for i in 0..450 {
+        let id = format!("a{i}@reborn.invalid");
+        if i % 7 != 3 {
+            c.post(&article(&id)).await.unwrap();
+        }
+        ids.push(id);
+    }
+    let flags = c
+        .stat_pipelined(&ids[..5].iter().map(String::as_str).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    assert_eq!(flags, vec![true, true, true, false, true]);
+    c.quit().await;
+    let flags = reborn_nntp::availability::stat_all(&cfg(&m), &ids, 4)
+        .await
+        .unwrap();
+    assert_eq!(flags.len(), 450);
+    for (i, f) in flags.iter().enumerate() {
+        assert_eq!(*f, i % 7 != 3, "article {i}");
+    }
+    assert!(reborn_nntp::availability::stat_all(&cfg(&m), &[], 4).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn accepted_but_lost_articles_are_missing_on_stat() {
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    m.state.faults.lock().unwrap().push_back(Some(Fault::AcceptButLose));
+    let mut c = NntpConnection::connect(&cfg(&m)).await.unwrap();
+    c.post(&article("lost@reborn.invalid")).await.unwrap();
+    assert!(!c.stat("lost@reborn.invalid").await.unwrap());
+    c.quit().await;
+}

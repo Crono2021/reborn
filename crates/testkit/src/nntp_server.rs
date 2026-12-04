@@ -8,6 +8,7 @@
 //!   without replying (client cannot know it was accepted).
 //! * [`Fault::DropBeforeStore`]: close the connection without storing.
 //! * [`Fault::Reject`]: reply with an arbitrary status (e.g. 441, 400, 502).
+//! * [`Fault::AcceptButLose`]: reply 240 without storing the article.
 //!
 //! In [`StoreMode::VerifyOnly`] bodies are yEnc-decoded and only their CRC32,
 //! offset and length are kept, so multi-GB transfers can be tested without
@@ -33,6 +34,8 @@ pub enum Fault {
     AcceptThenDrop,
     DropBeforeStore,
     Reject(u16, String),
+    /// Reply 240 but never store the article (lost after acceptance).
+    AcceptButLose,
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +264,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                 match fault {
                     Some(Fault::DropBeforeStore) => return Ok(()),
                     Some(Fault::Reject(code, msg)) => format!("{code} {msg}"),
+                    Some(Fault::AcceptButLose) => "240 article received".into(),
                     other => {
                         let reply = store(cfg, st, raw);
                         if other == Some(Fault::AcceptThenDrop) && reply.starts_with("240") {
