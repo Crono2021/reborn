@@ -317,6 +317,12 @@ pub fn map_error(e: &ApiError) -> SourceError {
     }
 }
 
+/// `link/infos` errors that `link/unlock` may contradict: AllDebrid's infos
+/// check reports some live links as down, so these are confirmed by unlocking.
+fn is_infos_only_down(e: &ApiError) -> bool {
+    matches!(e.code.as_str(), "LINK_DOWN")
+}
+
 impl AllDebridClient {
     pub fn new(cfg: AllDebridConfig) -> Result<Self, SourceError> {
         if cfg.api_key.is_empty()
@@ -623,6 +629,7 @@ impl AllDebridProvider {
         let mut links = vec![];
         match &first.error {
             None => links.push(first),
+            Some(e) if is_infos_only_down(e) => links.push(self.confirm_by_unlock(first).await?),
             Some(e)
                 if matches!(
                     e.code.as_str(),
@@ -640,10 +647,13 @@ impl AllDebridProvider {
                 }
                 let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
                 for i in self.client.link_infos(&refs).await? {
-                    if let Some(e) = &i.error {
-                        return Err(map_error(e));
+                    match &i.error {
+                        None => links.push(i),
+                        Some(e) if is_infos_only_down(e) => {
+                            links.push(self.confirm_by_unlock(i).await?)
+                        }
+                        Some(e) => return Err(map_error(e)),
                     }
-                    links.push(i);
                 }
             }
             Some(e) => return Err(map_error(e)),
@@ -670,6 +680,25 @@ impl AllDebridProvider {
             source_id: None,
             files,
         })
+    }
+
+    /// `link/infos` said the link is down: ask `link/unlock`, which is what
+    /// actually downloads and often still works. On success the unlock's name
+    /// and size stand in for the missing infos; otherwise the infos error
+    /// stands.
+    async fn confirm_by_unlock(&self, info: LinkInfo) -> Result<LinkInfo, SourceError> {
+        let infos_err = info.error.clone();
+        match self.client.unlock(&info.link).await {
+            Ok(u) => Ok(LinkInfo {
+                filename: u.filename,
+                size: u.filesize,
+                error: None,
+                ..info
+            }),
+            Err(_) => Err(infos_err
+                .as_ref()
+                .map_or_else(|| SourceError::Unavailable("link down".into()), map_error)),
+        }
     }
 
     /// Real file name when `link/infos` gave none or a placeholder: the

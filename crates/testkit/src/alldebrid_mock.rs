@@ -47,6 +47,9 @@ pub struct AdState {
     /// `filename` returned by `link/unlock` when it differs from `link/infos`.
     pub unlock_filenames: Mutex<HashMap<String, String>>,
     pub redirectors: Mutex<HashMap<String, Vec<String>>>,
+    /// Error code `link/infos` reports for a link that `link/unlock` still
+    /// unlocks (AllDebrid's infos check can say `LINK_DOWN` for live links).
+    pub infos_errors: Mutex<HashMap<String, String>>,
     pub magnets: Mutex<HashMap<String, MockMagnet>>,
     delayed: Mutex<HashMap<String, (String, u32)>>,
     pub requests: AtomicU64,
@@ -110,6 +113,15 @@ impl AllDebridMock {
             .lock()
             .unwrap()
             .insert(hoster_link.to_string(), name.to_string());
+    }
+
+    /// Makes `link/infos` report `code` for a link that still unlocks.
+    pub fn set_infos_error(&self, hoster_link: &str, code: &str) {
+        self.state
+            .infos_errors
+            .lock()
+            .unwrap()
+            .insert(hoster_link.to_string(), code.to_string());
     }
 
     pub fn add_redirector(&self, link: &str, targets: Vec<String>) {
@@ -214,9 +226,13 @@ async fn infos(State(st): State<Arc<AdState>>, headers: HeaderMap, body: Bytes) 
         return err("LINK_IS_MISSING", "No link was sent");
     }
     let map = st.links.lock().unwrap();
+    let infos_errors = st.infos_errors.lock().unwrap();
     let infos: Vec<Value> = links
         .iter()
         .map(|l| match map.get(l) {
+            Some(_) if infos_errors.contains_key(l) => {
+                json!({"link": l, "error": {"code": infos_errors[l], "message": "error"}})
+            }
             Some(m) if m.error.is_none() => {
                 json!({"link": l, "filename": m.filename, "size": m.size, "host": "mockhost", "hostDomain": "mockhost.example"})
             }

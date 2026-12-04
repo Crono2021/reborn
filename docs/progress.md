@@ -243,6 +243,11 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   real (2026-11-30) el mismo enlace dio el nombre correcto por las tres vías
   (`reborn probe` muestra ahora las tres), así que el relleno es puntual y no
   se ha podido reproducir.
+- Falso `LINK_DOWN` de AllDebrid (reportado por usuarios, 2026-12-04:
+  `link/infos` dice `LINK_DOWN` pero `link/unlock` sí desbloquea el enlace):
+  el resolver ya no da el enlace por muerto solo por `link/infos`; lo confirma
+  con `link/unlock` y, si desbloquea, usa su nombre y tamaño. **Simulado**
+  (mock); pendiente de validar con un enlace real afectado.
 - Panel del worker (Inicio): velocidad total, conexiones NNTP abiertas,
   cola y colaboradores activos de la red, estado de la conexión con el
   coordinador, último error en lenguaje claro, cuota diaria, caducidad del

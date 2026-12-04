@@ -210,6 +210,29 @@ async fn link_errors_are_mapped() {
 }
 
 #[tokio::test]
+async fn infos_link_down_is_confirmed_by_unlock() {
+    let m = AllDebridMock::start().await;
+    m.add_link(
+        "https://h.example/alive",
+        MockLink {
+            filename: "movie.mkv".into(),
+            size: 42,
+            download_urls: vec!["http://127.0.0.1:1/movie.mkv".into()],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    m.set_infos_error("https://h.example/alive", "LINK_DOWN");
+    let r = provider(&m, MOCK_API_KEY)
+        .resolve("https://h.example/alive")
+        .await
+        .unwrap();
+    assert_eq!(r.files.len(), 1);
+    assert_eq!(r.files[0].name, "movie.mkv");
+    assert_eq!(r.files[0].size, Some(42));
+}
+
+#[tokio::test]
 async fn magnet_with_folders() {
     let m = AllDebridMock::start().await;
     let o = HttpOrigin::start().await;
