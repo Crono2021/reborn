@@ -1,9 +1,45 @@
 # Estado del proyecto
 
-Última actualización: 2026-12-03.
+Última actualización: 2026-12-04.
 
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
+
+> **Varias cuentas Usenet y comprobación de subidas (D38, 2026-12-04)** — **Simulado**
+> salvo las medidas de `STAT`, hechas con servidores reales y sin publicar nada:
+> - Hasta 5 cuentas por equipo, cada una de **descarga**, **subida** o **ambas**
+>   (CLI `reborn setup usenet --role`, Ajustes y tarjeta en Inicio). Las de
+>   subida publican a la vez, con posters repartidos según sus conexiones; los
+>   NZB se descargan de la primera de descarga, con las demás de respaldo.
+>   Las configuraciones anteriores se interpretan igual que antes.
+> - Comprobación **opcional**: sólo si hay una cuenta de descarga. Con una
+>   cuenta de otro proveedor corre **mientras se publica** (4 conexiones,
+>   `STAT` encadenados por lotes de 500) y al acabar sólo queda el último
+>   lote; si comparte cuenta con la subida, se hace al final con las
+>   conexiones que dejan libres los posters. Los artículos que no tiene ningún
+>   servidor se vuelven a comprobar 3 s / 10 s / 30 s y, si siguen sin
+>   aparecer, se republican **sólo esos** (reintento automático del trabajo).
+>   Los que tiene la cuenta de subida pero aún no la de descarga sólo se
+>   informan (propagación). Un fallo de la cuenta de descarga nunca hace
+>   fallar el trabajo. El worker envía el resultado al coordinador
+>   (`CompleteRequest.verification`).
+> - Coste medido en el banco simulado (2 000 segmentos, `crates/transfer/tests/verification.rs`):
+>   0 ms de espera tras publicar con la comprobación en segundo plano
+>   (antes, al final: 208 ms en el mock y 40–190 s estimados en trabajos reales).
+> - **`STAT` medido con servidores reales** (2026-12-04, 40 000 artículos por
+>   prueba), en artículos/s:
+>
+> | Proveedor | 1 conn, lote 200 | 1 conn, lote 1 000 | 4 conn, lote 200 | 4 conn, lote 500 | 4 conn, lote 1 000 | 10 conn, lote 200 |
+> |---|---|---|---|---|---|---|
+> | Easynews | 478 | 450 | 2 155 | 3 506 | 3 968 | 6 304 |
+> | Newshosting | 51 | 136 | — | — | — | ~1 000 |
+>
+> - Comprobación manual de lo ya subido (2026-12-04): los 189 396 segmentos
+>   de una subida de 140 GB y una muestra de 30 NZB (64 788 segmentos) están
+>   al 100 % en Newshosting y Easynews; las muestras `BODY` con CRC coinciden.
+> - **Pendiente**: comprobador de réplicas en el coordinador (columna de
+>   replicado en la BD, revisión a las 24 h con reencolado) y validación del
+>   flujo completo con publicación real.
 
 > **Validado real (AllDebrid, 2026-11-29)** — sin publicar nada en Usenet:
 > - Autenticación con la API (`reborn check`): cuenta premium reconocida; error

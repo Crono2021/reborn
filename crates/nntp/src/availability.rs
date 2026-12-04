@@ -3,16 +3,21 @@
 //!
 //! `STAT` proves the server has an article, not that its content is right;
 //! callers that need integrity also download a sample (see the coordinator's
-//! replica checker). Measured on real providers: ~1 000–5 000 `STAT`/s per
-//! account with 10 connections and batches of 200, i.e. a 140 GB file
-//! (~190 000 segments) in 40–190 s and a 1 GB episode in about one second.
+//! replica checker). Measured on real providers (Easynews / Newshosting):
+//! one connection does 450–480 / 50–140 `STAT`/s and throughput grows with
+//! the batch (Easynews, 4 connections: 2 150/s with 200, 3 500/s with 500,
+//! 4 000/s with 1 000) because servers answer a pipeline faster than single
+//! round trips. A 140 GB file (~190 000 segments) takes 30–190 s with 10
+//! connections; a 1 GB episode about a second.
 
 use crate::{NntpConfig, NntpConnection, NntpError};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// `STAT` commands sent per write.
-pub const STAT_BATCH: usize = 200;
+/// `STAT` commands sent per write (~30 KB of commands and of replies, well
+/// inside socket buffers, so writing the whole batch before reading cannot
+/// stall).
+pub const STAT_BATCH: usize = 500;
 
 /// Checks every id in `message_ids` with up to `connections` parallel
 /// connections (at least one, never more than batches). Returns one flag per

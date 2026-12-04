@@ -174,7 +174,7 @@ async fn stat_all_reports_each_article_in_order_across_connections() {
     let m = MockNntp::start(MockNntpConfig::default()).await;
     let mut c = NntpConnection::connect(&cfg(&m)).await.unwrap();
     let mut ids = Vec::new();
-    for i in 0..450 {
+    for i in 0..1_200 {
         let id = format!("a{i}@reborn.invalid");
         if i % 7 != 3 {
             c.post(&article(&id)).await.unwrap();
@@ -190,7 +190,7 @@ async fn stat_all_reports_each_article_in_order_across_connections() {
     let flags = reborn_nntp::availability::stat_all(&cfg(&m), &ids, 4)
         .await
         .unwrap();
-    assert_eq!(flags.len(), 450);
+    assert_eq!(flags.len(), 1_200);
     for (i, f) in flags.iter().enumerate() {
         assert_eq!(*f, i % 7 != 3, "article {i}");
     }

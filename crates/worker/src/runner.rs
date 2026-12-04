@@ -356,9 +356,10 @@ impl WorkerContext {
         source: Option<&UsenetProfile>,
         fetch: Option<&mut NzbFetch>,
     ) -> Result<Option<verify::VerifyTarget>, WorkerError> {
-        /// Connections a background check uses (STAT is cheap: ~500 per
-        /// second and connection).
-        const BACKGROUND_CONNECTIONS: usize = 2;
+        /// Connections a background check uses. Slow backbones answer ~100
+        /// `STAT`/s per connection; four keep up with ~400 segments/s
+        /// (~280 MB/s of 700 KB articles) without touching the upload.
+        const BACKGROUND_CONNECTIONS: usize = 4;
         let downloads = self.config.download_profiles();
         let separate = downloads
             .iter()

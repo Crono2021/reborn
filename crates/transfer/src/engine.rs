@@ -222,6 +222,22 @@ pub struct Engine {
     pub limits: Arc<Limits>,
 }
 
+/// How a file is posted: a data file from a source, or an in-memory PAR2
+/// volume with a fixed name and its own upload counter.
+struct FileMode {
+    publish_name: Option<String>,
+    allow_par2: bool,
+    upload_sink: Option<Arc<Progress>>,
+}
+
+impl FileMode {
+    const DATA: FileMode = FileMode {
+        publish_name: None,
+        allow_par2: true,
+        upload_sink: None,
+    };
+}
+
 /// One Usenet account used for posting and how many posters it gets.
 #[derive(Debug, Clone)]
 pub struct PostAccount {
@@ -398,7 +414,7 @@ impl Engine {
         control: &TransferControl,
         progress: Arc<Progress>,
     ) -> Result<FileOutcome, TransferError> {
-        self.transfer_file_inner(input, None, true, None, control, progress, None)
+        self.transfer_file_inner(input, FileMode::DATA, control, progress, None)
             .await
     }
 
@@ -411,7 +427,7 @@ impl Engine {
         progress: Arc<Progress>,
         verify: Option<crate::verify::ArticleSender>,
     ) -> Result<FileOutcome, TransferError> {
-        self.transfer_file_inner(input, None, true, None, control, progress, verify)
+        self.transfer_file_inner(input, FileMode::DATA, control, progress, verify)
             .await
     }
 
@@ -444,9 +460,11 @@ impl Engine {
         let outcome = self
             .transfer_file_inner(
                 input,
-                Some(name),
-                false,
-                Some(upload_sink),
+                FileMode {
+                    publish_name: Some(name),
+                    allow_par2: false,
+                    upload_sink: Some(upload_sink),
+                },
                 control,
                 par2_progress,
                 verify,
@@ -761,13 +779,16 @@ impl Engine {
     async fn transfer_file_inner(
         &self,
         input: FileInput,
-        publish_name_override: Option<String>,
-        allow_par2: bool,
-        upload_sink: Option<Arc<Progress>>,
+        mode: FileMode,
         control: &TransferControl,
         progress: Arc<Progress>,
         verify: Option<crate::verify::ArticleSender>,
     ) -> Result<FileOutcome, TransferError> {
+        let FileMode {
+            publish_name: publish_name_override,
+            allow_par2,
+            upload_sink,
+        } = mode;
         let total = total_segments(input.size, self.cfg.segment_size);
         let candidate = FileRecord {
             file_id: input.file_id.clone(),
