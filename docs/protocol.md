@@ -86,3 +86,45 @@ fallos recuperables o leases caducados, `failed` al agotar intentos y
 
 `{"error": "...", "code": "unauthorized|lease_invalid|invalid|not_found|internal|csrf|locked"}`
 con 401/409/400/404/500/403/429.
+
+## API pública Newznab (`GET /api`)
+
+API abierta y de solo lectura sobre el catálogo publicado, compatible con
+Newznab para que herramientas de Usenet y addons de reproductores busquen NZB
+por TMDB. **No usa clave**: el parámetro `apikey` se acepta y se ignora.
+Límite: `PUBLIC_API_PER_MINUTE` (120) peticiones por minuto e IP, búsquedas y
+descargas juntas (después, `429` con `Retry-After: 60`); detrás de Caddy la IP
+sale de `X-Forwarded-For` con `REBORN_TRUST_PROXY=true`. Respuestas con
+`Access-Control-Allow-Origin: *`.
+
+| Función | Parámetros | Devuelve |
+|---|---|---|
+| `t=caps` | — | capacidades y categorías |
+| `t=movie` | `tmdbid`, `q` | películas |
+| `t=tvsearch` | `tmdbid`, `season` (`2` o `S02`), `ep` (`8` o `E08`), `q` | episodios; sin `ep`, la temporada; sin `season`, la serie |
+| `t=search` | `q` | películas y series; sin `q`, lo último publicado |
+| `t=get` | `id` | el NZB (`application/x-nzb`) |
+
+Comunes: `cat` (lista separada por comas), `limit` (máx. 100) y `offset`.
+`q` busca dentro del título de TMDB (sin distinguir mayúsculas). Una búsqueda
+que solo usa identificadores que no indexamos (`imdbid`, `tvdbid`…) devuelve
+cero resultados.
+
+Categorías según la calidad: películas `2000` (`2030` SD, `2040` HD/720p/1080p,
+`2045` 4K) y series `5000` (`5030`, `5040`, `5045`). Cada resultado lleva los
+atributos `newznab:attr` `category`, `size`, `tmdbid`, `season`, `episode`,
+`tvtitle` (nombre del episodio, si TMDB ya lo dio), `year`, `language` (audio)
+y `resolution` (calidad). El título se compone con TMDB:
+`Nombre (Año) S02E08 1080p [esp,eng]`; sin datos de TMDB, `TMDB <id>`.
+
+Solo se listan NZB en estado `complete`/`verified` con metadatos de TMDB y
+cuya entrada del catálogo no está marcada `unverified`. Errores en formato
+Newznab con HTTP 200: `<error code="200|201|202|300" description="..."/>`
+(falta parámetro, parámetro incorrecto, función desconocida, no existe).
+
+Ejemplos:
+
+```
+https://<coordinador>/api?t=tvsearch&tmdbid=1399&season=1&ep=1
+https://<coordinador>/api?t=movie&tmdbid=603
+```

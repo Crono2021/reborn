@@ -222,9 +222,11 @@ ALTER TABLE jobs ADD COLUMN rounds INTEGER NOT NULL DEFAULT 0;
 ];
 
 mod external_nzb;
+mod public_catalog;
 mod rounds;
 mod tmdb;
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
+pub use public_catalog::{PublicItem, PublicQuery};
 pub use rounds::MAX_ROUNDS;
 pub use tmdb::{MediaKey, WorkerActivity};
 
@@ -1771,7 +1773,7 @@ impl Store {
             params![job_id, attempt, worker_id, now],
         )?;
         tx.execute(
-            "UPDATE workers SET status = 'transferring' WHERE id = ?1",
+            "UPDATE workers SET status = 'transferring', status_detail = NULL WHERE id = ?1",
             [worker_id],
         )?;
         Self::event(

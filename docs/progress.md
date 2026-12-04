@@ -248,6 +248,15 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   el resolver ya no da el enlace por muerto solo por `link/infos`; lo confirma
   con `link/unlock` y, si desbloquea, usa su nombre y tamaño. **Simulado**
   (mock); pendiente de validar con un enlace real afectado.
+- API pública Newznab en el coordinador (`GET /api`, sin clave, 120
+  peticiones por minuto e IP): búsqueda por TMDB, temporada y episodio,
+  por título y descarga del NZB; ver `docs/protocol.md`. **Simulado**
+  (prueba HTTP de extremo a extremo con catálogo de prueba); pendiente de
+  validar con Prowlarr/Sonarr y addons reales.
+- Estado y versión de los workers en el panel: pedir trabajo marca al worker
+  disponible y cada petición registra la versión de su `User-Agent`.
+  **Validado real** (VPS, 2026-12-04): `slc13` pasó a 0.1.11 y salió de
+  "pausado" al desplegar.
 - Panel del worker (Inicio): velocidad total, conexiones NNTP abiertas,
   cola y colaboradores activos de la red, estado de la conexión con el
   coordinador, último error en lenguaje claro, cuota diaria, caducidad del

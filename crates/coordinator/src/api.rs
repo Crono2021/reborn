@@ -23,6 +23,9 @@ pub const SESSION_TTL: i64 = 12 * 3600;
 /// coordinator does the work at most once per period, whatever the number
 /// of collaborators looking at it.
 pub const COMMUNITY_CACHE: Duration = Duration::from_secs(15);
+/// Requests per minute and IP to the open Newznab API (searches and NZB
+/// downloads together).
+pub const PUBLIC_API_PER_MINUTE: u32 = 120;
 
 pub struct AppConfig {
     pub nzb_dir: PathBuf,
@@ -47,6 +50,8 @@ pub struct AppState {
     /// stays server-side.
     candidates: Mutex<HashMap<(String, String), reborn_indexers::Candidate>>,
     limiter: RateLimiter,
+    /// Stricter per-IP limit for the open Newznab API (`GET /api`).
+    public_limiter: RateLimiter,
     login_failures: RateLimiter,
     /// Failed logins from all addresses (defence against IP rotation).
     login_failures_global: Mutex<(Instant, u32)>,
@@ -911,6 +916,11 @@ async fn catalog(
 }
 
 async fn download_nzb(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<Response> {
+    nzb_response(&st, id).await
+}
+
+/// The stored NZB `id` as plain XML, ready to download.
+async fn nzb_response(st: &Shared, id: String) -> ApiResult<Response> {
     if !id
         .bytes()
         .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
@@ -1338,6 +1348,126 @@ async fn telegram_test(State(st): State<Shared>) -> ApiResult<StatusCode> {
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ───────────── open Newznab API ─────────────
+
+/// Public origin for absolute links (`https://host`), from the request.
+fn public_base(st: &AppState, headers: &HeaderMap) -> String {
+    let fwd = |name: &str| {
+        st.cfg
+            .trust_proxy
+            .then(|| headers.get(name).and_then(|v| v.to_str().ok()))
+            .flatten()
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+    };
+    let scheme = match fwd("x-forwarded-proto") {
+        Some(p @ ("http" | "https")) => p,
+        _ if st.cfg.secure_cookies => "https",
+        _ => "http",
+    };
+    let host = fwd("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+        .filter(|h| {
+            !h.is_empty()
+                && h.len() <= 255
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        })
+        .unwrap_or("localhost");
+    format!("{scheme}://{host}")
+}
+
+fn xml(status: StatusCode, body: String) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "application/xml; charset=utf-8"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// `GET /api`: open, read-only Newznab API (see [`crate::newznab`]).
+async fn newznab_api(
+    State(st): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    use crate::newznab::{self as nz, NzError, Request as NzRequest};
+    let ip = client_ip(&st, &headers, peer);
+    if !st.public_limiter.hit(ip) {
+        let mut r = xml(
+            StatusCode::TOO_MANY_REQUESTS,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<error code=\"500\" description=\"Request limit reached\"/>\n".into(),
+        );
+        r.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return r;
+    }
+    let req = match nz::parse(&params) {
+        Ok(r) => r,
+        Err(e) => return xml(StatusCode::OK, e.to_xml()),
+    };
+    match req {
+        NzRequest::Caps => xml(StatusCode::OK, nz::caps_xml()),
+        NzRequest::Get { id } => match nzb_response(&st, id).await {
+            Ok(mut r) => {
+                r.headers_mut().insert(
+                    header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                    HeaderValue::from_static("*"),
+                );
+                r
+            }
+            Err(ApiError(StatusCode::NOT_FOUND, ..)) => {
+                xml(StatusCode::OK, NzError::NoSuchItem.to_xml())
+            }
+            Err(e) => e.into_response(),
+        },
+        NzRequest::Search { query, cats } => {
+            let base = public_base(&st, &headers);
+            if nz::asks_unsupported_id(&params) {
+                return xml(StatusCode::OK, nz::results_xml(&base, &[], query.offset, 0));
+            }
+            let offset = query.offset;
+            let res = if cats.is_empty() {
+                st.store.run(move |s| s.public_search(&query)).await
+            } else {
+                // Category is derived from the quality label: filter after
+                // reading, over a bounded window.
+                let mut wide = query.clone();
+                wide.limit = 1000;
+                wide.offset = 0;
+                st.store
+                    .run(move |s| s.public_search(&wide))
+                    .await
+                    .map(|(items, _)| {
+                        let kept: Vec<_> = items
+                            .into_iter()
+                            .filter(|i| nz::matches_cats(i, &cats))
+                            .collect();
+                        let total = kept.len() as i64;
+                        let page = kept
+                            .into_iter()
+                            .skip(query.offset as usize)
+                            .take(query.limit as usize)
+                            .collect();
+                        (page, total)
+                    })
+            };
+            match res {
+                Ok((items, total)) => xml(
+                    StatusCode::OK,
+                    nz::results_xml(&base, &items, offset, total),
+                ),
+                Err(e) => ApiError::from(e).into_response(),
+            }
+        }
+    }
+}
+
 async fn healthz() -> &'static str {
     "ok"
 }
@@ -1414,6 +1544,7 @@ pub fn router(state: Shared) -> Router {
         .route("/session", get(session));
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/api", get(newznab_api))
         .route("/", get(index))
         .nest("/api/v1/worker", worker)
         .nest("/api/v1/admin", admin.merge(auth))
@@ -1453,6 +1584,7 @@ pub fn state_with_tmdb(
         indexers,
         candidates: Mutex::new(HashMap::new()),
         limiter: RateLimiter::new(Duration::from_secs(60), 600),
+        public_limiter: RateLimiter::new(Duration::from_secs(60), PUBLIC_API_PER_MINUTE),
         login_failures: RateLimiter::new(Duration::from_secs(900), 5),
         login_failures_global: Mutex::new((Instant::now(), 0)),
         complete_slots: Arc::new(tokio::sync::Semaphore::new(4)),
