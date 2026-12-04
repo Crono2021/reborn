@@ -137,6 +137,29 @@ enum Cmd {
         #[arg(long)]
         buffer: Option<ByteSize>,
     },
+    /// Check for updates or apply a signed release update immediately.
+    Update {
+        /// Only check if a newer version is available without installing.
+        #[arg(long)]
+        check: bool,
+        #[command(subcommand)]
+        action: Option<UpdateAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdateAction {
+    /// Generate an Ed25519 signing keypair for GitHub Releases.
+    Keygen,
+    /// Sign a release artifact SHA-256 (reads REBORN_SIGNING_KEY from env).
+    Sign {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        sha256: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -297,6 +320,10 @@ async fn enroll_coordinator(
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    reborn_updater::cleanup_old_binary();
+    if let Cmd::Update { check, action } = &cli.cmd {
+        return run_update(*check, action.as_ref()).await;
+    }
     if let Cmd::Web {
         listen,
         password_file,
@@ -572,15 +599,39 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Cmd::Worker => {
+            let auto_update = config.auto_update;
             let ctx = Arc::new(WorkerContext::open(paths, config, secrets).map_err(e2s)?);
             let client = Arc::new(reborn_worker::coordinated::client_for(&ctx).map_err(e2s)?);
             let stop = ctrl_c_token();
+            let current_obs: Arc<tokio::sync::Mutex<Option<Arc<runner::RunObserver>>>> =
+                Arc::default();
+            if let Ok(updater) =
+                reborn_updater::Updater::new(reborn_updater::UpdaterConfig::for_component(
+                    reborn_updater::Component::Cli,
+                    env!("CARGO_PKG_VERSION"),
+                    auto_update,
+                ))
+            {
+                let updater = Arc::new(updater);
+                let obs = Arc::clone(&current_obs);
+                updater.spawn_auto_loop(
+                    move || obs.try_lock().is_ok_and(|g| g.is_none()),
+                    stop.clone(),
+                );
+            }
             println!("Worker running. Press Ctrl-C to stop (progress is saved).");
-            reborn_worker::coordinated::run_loop(ctx, client, stop, Default::default(), None)
-                .await
-                .map_err(e2s)?;
+            reborn_worker::coordinated::run_loop(
+                ctx,
+                client,
+                stop,
+                Default::default(),
+                Some(current_obs),
+            )
+            .await
+            .map_err(e2s)?;
         }
         Cmd::Web { .. } => unreachable!("web is handled before CLI setup"),
+        Cmd::Update { .. } => unreachable!("update is handled before CLI setup"),
         Cmd::Limits {
             download,
             upload,
@@ -987,6 +1038,81 @@ fn ctrl_c_token() -> tokio_util::sync::CancellationToken {
         }
     });
     t
+}
+
+async fn run_update(check_only: bool, action: Option<&UpdateAction>) -> Result<(), String> {
+    if let Some(act) = action {
+        match act {
+            UpdateAction::Keygen => {
+                let kp = reborn_updater::crypto::generate_keypair()?;
+                println!("REBORN_UPDATE_PUBKEY={}", kp.public_key_hex);
+                println!("REBORN_SIGNING_KEY={}", kp.private_key_pkcs8_hex);
+                return Ok(());
+            }
+            UpdateAction::Sign {
+                target,
+                version,
+                sha256,
+            } => {
+                let key = std::env::var("REBORN_SIGNING_KEY").map_err(|_| {
+                    "REBORN_SIGNING_KEY environment variable is required".to_string()
+                })?;
+                let sig = reborn_updater::crypto::sign_artifact(&key, target, version, sha256)?;
+                println!("{sig}");
+                return Ok(());
+            }
+        }
+    }
+
+    let updater = reborn_updater::Updater::new(reborn_updater::UpdaterConfig::for_component(
+        reborn_updater::Component::Cli,
+        env!("CARGO_PKG_VERSION"),
+        true,
+    ))
+    .map_err(|e| e.to_string())?;
+    let status = updater.check_now().await.map_err(|e| e.to_string())?;
+    match status.state {
+        reborn_updater::UpdateState::UpToDate => {
+            println!("reborn {} is already up to date.", status.current_version);
+            Ok(())
+        }
+        reborn_updater::UpdateState::Available | reborn_updater::UpdateState::ReadyToRestart => {
+            let latest = status.latest_version.as_deref().unwrap_or("unknown");
+            println!("Update available: {} -> {}", status.current_version, latest);
+            if check_only {
+                if let Some(url) = &status.release_url {
+                    println!("Release: {url}");
+                }
+                return Ok(());
+            }
+            if !status.can_self_update {
+                let why = status
+                    .cannot_update_reason
+                    .as_deref()
+                    .unwrap_or("cannot replace binary");
+                return Err(format!(
+                    "cannot self-update ({why}); download manually from {}",
+                    status.release_url.as_deref().unwrap_or("GitHub Releases")
+                ));
+            }
+            println!("Downloading and verifying {latest}…");
+            let staged = updater
+                .download_and_stage()
+                .await
+                .map_err(|e| e.to_string())?;
+            match &updater.install_info().strategy {
+                reborn_updater::InstallStrategy::ReplaceBinary { target_path } => {
+                    reborn_updater::install::replace_binary_on_disk(&staged, target_path)
+                        .map_err(|e| e.to_string())?;
+                    println!("Updated to {latest}.");
+                    Ok(())
+                }
+                strategy => reborn_updater::install::apply_and_restart(strategy, &staged)
+                    .map_err(|e| e.to_string()),
+            }
+        }
+        other => Err(format!("unexpected update state: {other:?}")),
+    }
 }
 
 #[tokio::main]

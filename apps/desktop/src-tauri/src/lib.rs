@@ -115,6 +115,21 @@ async fn worker_stop(app: State<'_, Arc<LocalService>>) -> Res<()> {
     app.worker_stop().await
 }
 
+#[tauri::command]
+async fn update_status(app: State<'_, Arc<LocalService>>) -> Res<reborn_updater::UpdateStatus> {
+    app.update_status().await
+}
+
+#[tauri::command]
+async fn update_check(app: State<'_, Arc<LocalService>>) -> Res<reborn_updater::UpdateStatus> {
+    app.update_check().await
+}
+
+#[tauri::command]
+async fn update_apply(app: State<'_, Arc<LocalService>>) -> Res<reborn_updater::UpdateStatus> {
+    app.update_apply().await
+}
+
 fn show_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -124,6 +139,7 @@ fn show_window(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    reborn_updater::cleanup_old_binary();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("REBORN_LOG")
@@ -223,6 +239,9 @@ pub fn run() {
             coordinator_leave,
             worker_start,
             worker_stop,
+            update_status,
+            update_check,
+            update_apply,
             media_renamer::commands::mr_state,
             media_renamer::commands::mr_scan,
             media_renamer::commands::mr_clear,

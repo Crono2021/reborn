@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card, Field, Logo, PasswordInput } from "./components/ui";
+import UpdateButton from "./components/UpdateButton";
 import type { FixTarget } from "./lib/errors";
 import { ipc, isWeb, onAuthenticationRequired, webLogin, webLogout, webSession, type Overview } from "./lib/ipc";
 import Dashboard from "./pages/Dashboard";
@@ -11,12 +12,26 @@ import Setup from "./pages/Setup";
 type Tab = "collaborate" | "renamer";
 
 /** Top tab bar: the collaboration flow and the independent media renamer. */
-function Tabs({ tab, onTab, onLogout, showLogout }: { tab: Tab; onTab: (t: Tab) => void; onLogout: () => void; showLogout: boolean }) {
+function Tabs({
+  tab,
+  onTab,
+  onLogout,
+  showLogout,
+  ov,
+  onRecheck,
+}: {
+  tab: Tab;
+  onTab: (t: Tab) => void;
+  onLogout: () => void;
+  showLogout: boolean;
+  ov: Overview;
+  onRecheck: () => void;
+}) {
   const { t } = useTranslation();
   const tabs: Tab[] = isWeb() ? ["collaborate"] : ["collaborate", "renamer"];
   return (
     <nav className="sticky top-0 z-30 border-b border-line bg-card/90 backdrop-blur">
-      <div className="mx-auto flex w-full max-w-6xl gap-1 px-4 py-1.5 sm:px-6" role="tablist">
+      <div className="mx-auto flex w-full max-w-6xl items-center gap-1 px-4 py-1.5 sm:px-6" role="tablist">
         {tabs.map((k) => (
           <button
             key={k}
@@ -32,7 +47,10 @@ function Tabs({ tab, onTab, onLogout, showLogout }: { tab: Tab; onTab: (t: Tab) 
             {t(`renamer.tabs.${k}`)}
           </button>
         ))}
-        {isWeb() && showLogout && <Button variant="ghost" className="ml-auto h-9 px-3 text-xs" onClick={onLogout}>{t("web.logout")}</Button>}
+        <div className="ml-auto flex items-center gap-2">
+          <UpdateButton status={ov.update_status} version={ov.app_version} onUpdated={onRecheck} />
+          {isWeb() && showLogout && <Button variant="ghost" className="h-8 px-3 text-xs" onClick={onLogout}>{t("web.logout")}</Button>}
+        </div>
       </div>
     </nav>
   );
@@ -161,7 +179,7 @@ export default function App() {
     );
   return (
     <>
-      <Tabs tab={tab} onTab={setTab} showLogout={passwordRequired} onLogout={logOut} />
+      <Tabs tab={tab} onTab={setTab} showLogout={passwordRequired} onLogout={logOut} ov={ov} onRecheck={refresh} />
       {body}
     </>
   );

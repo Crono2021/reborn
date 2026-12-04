@@ -3264,6 +3264,7 @@ dependencies = [
  "reborn-providers",
  "reborn-testkit",
  "reborn-transfer",
+ "reborn-updater",
  "reborn-worker",
  "regex",
  "reqwest",
@@ -3426,6 +3427,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "reborn-updater"
+version = "0.1.14"
+dependencies = [
+ "data-encoding",
+ "futures",
+ "reborn-core",
+ "reborn-protocol",
+ "reborn-providers",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "reborn-worker"
 version = "0.1.14"
 dependencies = [
@@ -3444,6 +3466,7 @@ dependencies = [
  "reborn-provider-alldebrid",
  "reborn-providers",
  "reborn-transfer",
+ "reborn-updater",
  "reborn-yenc",
  "reqwest",
  "serde",

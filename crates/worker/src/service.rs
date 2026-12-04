@@ -24,11 +24,14 @@ pub struct LocalService {
     operations: Mutex<Lifecycle>,
     worker_observer: Arc<Mutex<Option<Arc<RunObserver>>>>,
     worker_error: Arc<Mutex<Option<String>>>,
+    updater: Arc<reborn_updater::Updater>,
+    updater_stop: CancellationToken,
 }
 
 #[derive(Default)]
 struct Lifecycle {
     worker: Option<RunningWorker>,
+    updater_started: bool,
     closed: bool,
 }
 
@@ -82,6 +85,19 @@ impl LocalService {
             coordinator_url(url)?;
         }
         ctx.status.want_nick(ctx.config.nick.clone());
+        let component = if web {
+            reborn_updater::Component::Cli
+        } else {
+            reborn_updater::Component::Desktop
+        };
+        let updater = Arc::new(
+            reborn_updater::Updater::new(reborn_updater::UpdaterConfig::for_component(
+                component,
+                crate::status::APP_VERSION,
+                ctx.config.auto_update,
+            ))
+            .map_err(err)?,
+        );
         Ok(Self {
             paths: ctx.paths.clone(),
             secrets,
@@ -90,6 +106,8 @@ impl LocalService {
             operations: Mutex::default(),
             worker_observer: Arc::default(),
             worker_error: Arc::default(),
+            updater,
+            updater_stop: CancellationToken::new(),
         })
     }
 
@@ -103,6 +121,14 @@ impl LocalService {
 
     pub async fn auto_start(&self) -> Res<()> {
         let mut lifecycle = self.operations.lock().await;
+        if !lifecycle.updater_started && !lifecycle.closed {
+            lifecycle.updater_started = true;
+            let observer = Arc::clone(&self.worker_observer);
+            self.updater.spawn_auto_loop(
+                move || observer.try_lock().is_ok_and(|g| g.is_none()),
+                self.updater_stop.clone(),
+            );
+        }
         let ctx = self.ctx.read().await.clone();
         if self.readiness(&ctx)?.complete() {
             self.start_worker(&mut lifecycle, ctx).await?;
@@ -111,9 +137,25 @@ impl LocalService {
     }
 
     pub async fn shutdown(&self) {
+        self.updater_stop.cancel();
         let mut lifecycle = self.operations.lock().await;
         lifecycle.closed = true;
         lifecycle.stop().await;
+    }
+
+    pub async fn update_status(&self) -> Res<reborn_updater::UpdateStatus> {
+        Ok(self.updater.status())
+    }
+
+    pub async fn update_check(&self) -> Res<reborn_updater::UpdateStatus> {
+        self.updater.check_now().await.map_err(err)
+    }
+
+    pub async fn update_apply(&self) -> Res<reborn_updater::UpdateStatus> {
+        self.updater
+            .prepare_and_schedule_restart(std::time::Duration::from_millis(350))
+            .await
+            .map_err(err)
     }
 
     /// Starts the coordinator pull loop if it is not running.
@@ -295,6 +337,7 @@ impl LocalService {
             } else {
                 crate::status::update_available(status.network.as_ref())
             },
+            update_status: self.updater.status(),
             status,
             app_version: crate::status::APP_VERSION,
         })
@@ -331,7 +374,9 @@ impl LocalService {
         {
             coordinator_url(url)?;
         }
+        let auto_update = config.auto_update;
         self.reload(config).await?;
+        self.updater.set_auto_update(auto_update);
         if restart.unwrap_or(false) {
             self.restart_worker(&mut lifecycle).await?;
         }
@@ -557,6 +602,7 @@ pub struct Overview {
     status: crate::status::StatusSnapshot,
     app_version: &'static str,
     update_available: Option<String>,
+    update_status: reborn_updater::UpdateStatus,
     /// Usenet accounts with what each is used for.
     usenet_accounts: Vec<AccountView>,
 }

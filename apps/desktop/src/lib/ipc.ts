@@ -181,11 +181,37 @@ export interface Overview {
   status: RuntimeStatus;
   app_version: string;
   update_available: string | null;
+  update_status?: UpdateStatus;
   /** Usenet accounts and what each is used for. */
   usenet_accounts?: AccountView[];
   /** Download account uploads are checked on (null: no check). */
 }
 export type UsenetRole = "download" | "upload" | "both";
+export type UpdateState =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "ready_to_restart"
+  | "restarting"
+  | "error";
+
+export interface UpdateStatus {
+  current_version: string;
+  latest_version: string | null;
+  state: UpdateState;
+  can_self_update: boolean;
+  cannot_update_reason: string | null;
+  auto_update_enabled: boolean;
+  release_url: string | null;
+  notes: string | null;
+  error: string | null;
+  checked_at: number | null;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+}
+
 export interface AccountView {
   name: string;
   host: string;
@@ -245,6 +271,9 @@ export const ipc = {
   leave: () => call<void>("coordinator_leave"),
   workerStart: () => call<void>("worker_start"),
   workerStop: () => call<void>("worker_stop"),
+  updateStatus: () => call<UpdateStatus>("update_status"),
+  updateCheck: () => call<UpdateStatus>("update_check"),
+  updateApply: () => call<UpdateStatus>("update_apply"),
 };
 
 /** Profile names the app uses. */

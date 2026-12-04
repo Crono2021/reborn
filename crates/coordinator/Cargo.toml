@@ -19,11 +19,13 @@ reborn-protocol = { workspace = true }
 reborn-provider-alldebrid = { workspace = true }
 reborn-indexers = { workspace = true }
 reborn-providers = { workspace = true }
+reborn-updater = { workspace = true }
 reborn-yenc = { workspace = true }
 reqwest = { workspace = true }
 jiff = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

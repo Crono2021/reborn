@@ -10,7 +10,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   cli:
@@ -39,6 +39,8 @@ jobs:
           key: ${{ matrix.target }}
       - name: Build
         shell: bash
+        env:
+          REBORN_UPDATE_PUBKEY: ${{ secrets.REBORN_UPDATE_PUBKEY }}
         run: |
           for t in ${{ matrix.target }}; do
             rustup target add "$t"
@@ -97,10 +99,91 @@ jobs:
       - name: Fetch libmediainfo
         shell: bash
         run: bash scripts/fetch-mediainfo.sh auto
-      # Builds installers (NSIS, AppImage, DEB). No signing keys are
-      # configured, so binaries are unsigned (see docs/deployment.md).
-      - run: pnpm --filter @reborn/desktop tauri build --config src-tauri/tauri.mediainfo.conf.json ${{ matrix.args }}
+      # Builds installers (NSIS, AppImage, DEB).
+      - name: Build Tauri bundle
+        env:
+          REBORN_UPDATE_PUBKEY: ${{ secrets.REBORN_UPDATE_PUBKEY }}
+        run: pnpm --filter @reborn/desktop tauri build --config src-tauri/tauri.mediainfo.conf.json ${{ matrix.args }}
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.platform }}${{ matrix.target && format('-{0}', matrix.target) || '' }}
           path: apps/desktop/src-tauri/target/**/release/bundle/
+
+  release-manifest:
+    name: Signed release manifest (latest.json)
+    needs: [cli, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Assemble release assets and latest.json
+        shell: bash
+        env:
+          REBORN_SIGNING_KEY: ${{ secrets.REBORN_SIGNING_KEY }}
+          GITHUB_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          VERSION="${REF_NAME#v}"
+          BASE_URL="https://github.com/${GITHUB_REPO}/releases/download/${REF_NAME}"
+          REBORN_BIN="artifacts/reborn-x86_64-unknown-linux-gnu/reborn"
+          chmod +x "$REBORN_BIN"
+
+          TARGETS_JSON="{}"
+          add_target() {
+            local key="$1"
+            local src="$2"
+            local dst_name="$3"
+            [ -f "$src" ] || return 0
+            cp "$src" "release/${dst_name}"
+            local sha
+            sha="$(sha256sum "release/${dst_name}" | awk '{print $1}')"
+            local url="${BASE_URL}/${dst_name}"
+            if [ -n "${REBORN_SIGNING_KEY:-}" ]; then
+              local sig
+              sig="$("$REBORN_BIN" update sign --target "$key" --version "$VERSION" --sha256 "$sha")"
+              TARGETS_JSON="$(jq --arg k "$key" --arg u "$url" --arg s "$sha" --arg g "$sig" \
+                '. + {($k): {url: $u, sha256: $s, signature: $g}}' <<<"$TARGETS_JSON")"
+            else
+              TARGETS_JSON="$(jq --arg k "$key" --arg u "$url" --arg s "$sha" \
+                '. + {($k): {url: $u, sha256: $s}}' <<<"$TARGETS_JSON")"
+            fi
+          }
+
+          add_target "linux-x86_64-cli"          "artifacts/reborn-x86_64-unknown-linux-gnu/reborn"                     "reborn-linux-x86_64"
+          add_target "linux-aarch64-cli"         "artifacts/reborn-aarch64-unknown-linux-gnu/reborn"                    "reborn-linux-aarch64"
+          add_target "windows-x86_64-cli"        "artifacts/reborn-x86_64-pc-windows-msvc/reborn.exe"                   "reborn-windows-x86_64.exe"
+          add_target "linux-x86_64-coordinator"  "artifacts/reborn-x86_64-unknown-linux-gnu/reborn-coordinator"         "reborn-coordinator-linux-x86_64"
+          add_target "linux-aarch64-coordinator" "artifacts/reborn-aarch64-unknown-linux-gnu/reborn-coordinator"        "reborn-coordinator-linux-aarch64"
+          add_target "windows-x86_64-coordinator" "artifacts/reborn-x86_64-pc-windows-msvc/reborn-coordinator.exe"      "reborn-coordinator-windows-x86_64.exe"
+
+          APPIMAGE_X64="$(find artifacts/desktop-ubuntu-22.04 -name '*.AppImage' | head -n 1 || true)"
+          APPIMAGE_ARM="$(find artifacts/desktop-ubuntu-24.04-arm -name '*.AppImage' | head -n 1 || true)"
+          NSIS_WIN="$(find artifacts/desktop-windows-latest -name '*-setup.exe' | head -n 1 || true)"
+          [ -n "$APPIMAGE_X64" ] && add_target "linux-x86_64-appimage"  "$APPIMAGE_X64" "reborn-desktop-linux-x86_64.AppImage"
+          [ -n "$APPIMAGE_ARM" ] && add_target "linux-aarch64-appimage" "$APPIMAGE_ARM" "reborn-desktop-linux-aarch64.AppImage"
+          [ -n "$NSIS_WIN" ]     && add_target "windows-x86_64-nsis"    "$NSIS_WIN"     "reborn-desktop-windows-x86_64-setup.exe"
+
+          jq -n \
+            --arg version "$VERSION" \
+            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg release_url "https://github.com/${GITHUB_REPO}/releases/tag/${REF_NAME}" \
+            --argjson targets "$TARGETS_JSON" \
+            '{version: $version, pub_date: $pub_date, release_url: $release_url, targets: $targets}' \
+            > release/latest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release/
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release/* --generate-notes
+          fi

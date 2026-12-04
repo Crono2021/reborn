@@ -65,6 +65,8 @@ pub struct AppState {
     pub tmdb_wake: Arc<tokio::sync::Notify>,
     /// Wakes the replica verifier (new NZB, new account, check-now).
     pub replica_wake: Arc<tokio::sync::Notify>,
+    /// Signed self-updater for the coordinator binary (+ embedded admin panel).
+    pub updater: Arc<reborn_updater::Updater>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -1712,6 +1714,9 @@ pub fn router(state: Shared) -> Router {
         .route("/telegram/test", post(telegram_test))
         .route("/tmdb/test", post(tmdb_test))
         .route("/home", get(home))
+        .route("/update", get(admin_update_status))
+        .route("/update/check", post(admin_update_check))
+        .route("/update/apply", post(admin_update_apply))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             admin_guard,
@@ -1777,7 +1782,41 @@ pub fn state_with_tmdb(
             .map(Arc::new),
         tmdb_wake: Arc::new(tokio::sync::Notify::new()),
         replica_wake: Arc::new(tokio::sync::Notify::new()),
+        updater: Arc::new(
+            reborn_updater::Updater::new(reborn_updater::UpdaterConfig::for_component(
+                reborn_updater::Component::Coordinator,
+                env!("CARGO_PKG_VERSION"),
+                std::env::var("REBORN_COORDINATOR_AUTO_UPDATE")
+                    .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+                    .unwrap_or(true),
+            ))
+            .expect("coordinator updater initialization"),
+        ),
     })
+}
+
+async fn admin_update_status(State(st): State<Shared>) -> Json<reborn_updater::UpdateStatus> {
+    Json(st.updater.status())
+}
+
+async fn admin_update_check(
+    State(st): State<Shared>,
+) -> ApiResult<Json<reborn_updater::UpdateStatus>> {
+    st.updater
+        .check_now()
+        .await
+        .map(Json)
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, "update_error", e.to_string()))
+}
+
+async fn admin_update_apply(
+    State(st): State<Shared>,
+) -> ApiResult<Json<reborn_updater::UpdateStatus>> {
+    st.updater
+        .prepare_and_schedule_restart(Duration::from_millis(350))
+        .await
+        .map(Json)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, "update_error", e.to_string()))
 }
 
 /// Starts filling the TMDB cache in the background (idle without a key).

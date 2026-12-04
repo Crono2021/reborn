@@ -1787,6 +1787,7 @@ dependencies = [
  "reborn-providers",
  "reborn-testkit",
  "reborn-transfer",
+ "reborn-updater",
  "reborn-worker",
  "rpassword",
  "rust-embed",
@@ -1821,6 +1822,7 @@ dependencies = [
  "reborn-provider-alldebrid",
  "reborn-providers",
  "reborn-testkit",
+ "reborn-updater",
  "reborn-yenc",
  "reqwest",
  "rusqlite",
@@ -1833,6 +1835,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "zstd",
@@ -2027,6 +2030,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "reborn-updater"
+version = "0.1.14"
+dependencies = [
+ "axum",
+ "data-encoding",
+ "futures",
+ "reborn-core",
+ "reborn-protocol",
+ "reborn-providers",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "reborn-worker"
 version = "0.1.14"
 dependencies = [
@@ -2047,6 +2073,7 @@ dependencies = [
  "reborn-providers",
  "reborn-testkit",
  "reborn-transfer",
+ "reborn-updater",
  "reborn-yenc",
  "reqwest",
  "serde",
