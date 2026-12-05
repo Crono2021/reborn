@@ -298,6 +298,11 @@ class AssembleReleaseTests(unittest.TestCase):
             "https://github.com/sl13-dev/reborn/releases/tag/v0.1.16",
         )
         expected_targets = {
+            "linux-x86_64-appimage",
+            "linux-aarch64-appimage",
+            "windows-x86_64-nsis",
+        }
+        expected_archives = {
             "linux-x86_64-cli",
             "linux-aarch64-cli",
             "windows-x86_64-cli",
@@ -308,30 +313,39 @@ class AssembleReleaseTests(unittest.TestCase):
             "windows-x86_64-coordinator",
             "macos-aarch64-coordinator",
             "macos-x86_64-coordinator",
-            "linux-x86_64-appimage",
-            "linux-aarch64-appimage",
-            "windows-x86_64-nsis",
         }
         self.assertEqual(set(manifest["targets"].keys()), expected_targets)
+        self.assertEqual(set(manifest["archives"].keys()), expected_archives)
         for target in manifest["targets"].values():
             self.assertNotIn("signature", target)
             self.assertTrue(target["url"].startswith("https://github.com/sl13-dev/reborn/releases/download/v0.1.16/"))
+        for key, arch in manifest["archives"].items():
+            self.assertNotIn("signature", arch)
+            self.assertTrue(arch["url"].startswith("https://github.com/sl13-dev/reborn/releases/download/v0.1.16/"))
+            self.assertIn("member", arch)
+            if key.endswith("-cli"):
+                self.assertIn(arch["member"], ("reborn", "reborn.exe"))
+            else:
+                self.assertIn(arch["member"], ("reborn-coordinator", "reborn-coordinator.exe"))
 
         files = {p.name for p in self.out.iterdir()}
-        self.assertEqual(len(files), 27)
+        self.assertEqual(len(files), 14)
 
-        # Verify byte-identical duplicates for compatibility
-        self.assertEqual(
-            (self.out / "reborn-desktop-linux-x86_64.AppImage").read_bytes(),
-            (self.out / "reborn-desktop_0.1.16_linux-x64.AppImage").read_bytes(),
+        # Direct Desktop targets point straight to the versioned release assets (no duplicate aliases).
+        self.assertTrue(
+            manifest["targets"]["linux-x86_64-appimage"]["url"].endswith(
+                "/reborn-desktop_0.1.16_linux-x64.AppImage"
+            )
         )
-        self.assertEqual(
-            (self.out / "reborn-desktop-linux-aarch64.AppImage").read_bytes(),
-            (self.out / "reborn-desktop_0.1.16_linux-arm64.AppImage").read_bytes(),
+        self.assertTrue(
+            manifest["targets"]["linux-aarch64-appimage"]["url"].endswith(
+                "/reborn-desktop_0.1.16_linux-arm64.AppImage"
+            )
         )
-        self.assertEqual(
-            (self.out / "reborn-desktop-windows-x86_64-setup.exe").read_bytes(),
-            (self.out / "reborn-desktop_0.1.16_windows-x64-setup.exe").read_bytes(),
+        self.assertTrue(
+            manifest["targets"]["windows-x86_64-nsis"]["url"].endswith(
+                "/reborn-desktop_0.1.16_windows-x64-setup.exe"
+            )
         )
 
         # Verify archives contain the exact expected binaries
@@ -346,9 +360,9 @@ class AssembleReleaseTests(unittest.TestCase):
         with zipfile.ZipFile(self.out / "reborn-cli_0.1.16_windows-x64.zip") as zf:
             self.assertEqual(sorted(zf.namelist()), ["reborn-coordinator.exe", "reborn.exe"])
 
-        # Verify SHA256SUMS.txt covers all 26 other files with accurate hashes
+        # Verify SHA256SUMS.txt covers all 13 other files with accurate hashes
         sum_lines = (self.out / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(sum_lines), 26)
+        self.assertEqual(len(sum_lines), 13)
         for line in sum_lines:
             digest, fname = line.split("  ", 1)
             self.assertEqual(digest, AR.sha256_file(self.out / fname))
@@ -364,8 +378,8 @@ class AssembleReleaseTests(unittest.TestCase):
             "https://github.com/sl13-dev/reborn/releases/tag/v0.1.16",
         )
         self.assertTrue(
-            manifest["targets"]["linux-x86_64-cli"]["url"].endswith(
-                "/releases/download/v0.1.16/reborn-linux-x86_64"
+            manifest["archives"]["linux-x86_64-cli"]["url"].endswith(
+                "/releases/download/v0.1.16/reborn-cli_0.1.16_linux-x64.tar.gz"
             )
         )
 
@@ -379,6 +393,9 @@ class AssembleReleaseTests(unittest.TestCase):
         for target in manifest["targets"].values():
             self.assertIn("signature", target)
             self.assertRegex(target["signature"], r"^[0-9a-f]{128}$")
+        for arch in manifest["archives"].values():
+            self.assertIn("signature", arch)
+            self.assertRegex(arch["signature"], r"^[0-9a-f]{128}$")
 
     def test_pubkey_without_signing_key_fails(self) -> None:
         with self.assertRaisesRegex(AR.ReleaseError, "REBORN_SIGNING_KEY is missing"):

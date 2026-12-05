@@ -285,13 +285,34 @@ pub fn verify_staged_binary(
                 std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o755))
                     .map_err(|e| format!("cannot mark staged binary executable: {e}"))?;
             }
-            let mut child = Command::new(staged)
-                .arg("--version")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("staged binary failed to launch for self-check: {e}"))?;
+            let mut child = {
+                let mut attempts = 0u8;
+                loop {
+                    match Command::new(staged)
+                        .arg("--version")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                    {
+                        Ok(c) => break c,
+                        // On multi-threaded Linux processes, a concurrent fork() can
+                        // briefly hold a writable fd across exec, yielding ETXTBSY.
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                                && attempts < 10 =>
+                        {
+                            attempts += 1;
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "staged binary failed to launch for self-check: {e}"
+                            ));
+                        }
+                    }
+                }
+            };
             let deadline = Instant::now() + Duration::from_secs(10);
             let status = loop {
                 match child.try_wait() {

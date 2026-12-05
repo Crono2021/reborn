@@ -43,6 +43,11 @@ pub struct ReleaseManifest {
     pub release_url: Option<String>,
     #[serde(default)]
     pub targets: BTreeMap<String, TargetArtifact>,
+    /// Archive-packaged binaries (`.tar.gz` / `.zip`) for CLI and coordinator
+    /// targets. Kept separate from `targets` so older updaters without archive
+    /// support (`v0.1.15`–`v0.1.17`) never download an archive as a raw binary.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub archives: BTreeMap<String, ArchiveArtifact>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,6 +55,18 @@ pub struct TargetArtifact {
     pub url: String,
     /// Lowercase hex SHA-256 of the downloadable file.
     pub sha256: String,
+    /// Optional hex Ed25519 signature over `(target, version, sha256)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveArtifact {
+    pub url: String,
+    /// Lowercase hex SHA-256 of the downloadable archive file.
+    pub sha256: String,
+    /// Exact executable filename inside the archive (e.g. `reborn` or `reborn.exe`).
+    pub member: String,
     /// Optional hex Ed25519 signature over `(target, version, sha256)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
@@ -383,27 +400,53 @@ impl Updater {
             }
         }
 
-        let artifact = manifest
-            .targets
-            .get(&self.install.target_key)
-            .ok_or_else(|| UpdateError::NoTarget(self.install.target_key.clone()))?;
+        enum ResolvedArtifact<'a> {
+            Direct(&'a TargetArtifact),
+            Archive(&'a ArchiveArtifact),
+        }
+
+        let resolved = if let Some(a) = manifest.targets.get(&self.install.target_key) {
+            ResolvedArtifact::Direct(a)
+        } else if let Some(a) = manifest.archives.get(&self.install.target_key) {
+            ResolvedArtifact::Archive(a)
+        } else {
+            return Err(UpdateError::NoTarget(self.install.target_key.clone()));
+        };
+
+        let (raw_url, expected_sha256, signature, archive_member) = match resolved {
+            ResolvedArtifact::Direct(a) => (
+                a.url.as_str(),
+                a.sha256.as_str(),
+                a.signature.as_deref(),
+                None,
+            ),
+            ResolvedArtifact::Archive(a) => {
+                validate_archive_member(self.cfg.component, &a.member)?;
+                (
+                    a.url.as_str(),
+                    a.sha256.as_str(),
+                    a.signature.as_deref(),
+                    Some(a.member.clone()),
+                )
+            }
+        };
 
         // Verify signature metadata BEFORE downloading if a public key is configured.
         if let Some(pubkey) = &self.cfg.public_key_hex {
-            let sig = artifact.signature.as_deref().ok_or_else(|| {
+            let sig = signature.ok_or_else(|| {
                 UpdateError::Verification("release artifact is missing Ed25519 signature".into())
             })?;
             crypto::verify_artifact(
                 pubkey,
                 &self.install.target_key,
                 &manifest.version,
-                &artifact.sha256,
+                expected_sha256,
                 sig,
             )
             .map_err(UpdateError::Verification)?;
         }
 
-        let url = Url::parse(&artifact.url).map_err(|e| UpdateError::Url(e.to_string()))?;
+        let url = Url::parse(raw_url).map_err(|e| UpdateError::Url(e.to_string()))?;
         check_url(&url, self.cfg.policy).map_err(|e| UpdateError::Url(e.to_string()))?;
 
         {
@@ -420,14 +463,45 @@ impl Updater {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
             .collect();
+        static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let staged_path = self.install.stage_dir.join(format!(
-            ".reborn-update-{safe_ver}-{}{ext}",
+            ".reborn-update-{safe_ver}-{}-{seq}{ext}",
             std::process::id()
         ));
 
-        let res = self
-            .stream_and_verify(&url, &artifact.sha256, &staged_path)
-            .await;
+        let res = if let Some(member) = archive_member {
+            let archive_path = self.install.stage_dir.join(format!(
+                ".reborn-update-archive-{safe_ver}-{}-{seq}.pkg",
+                std::process::id()
+            ));
+            let dl = self
+                .stream_and_verify(&url, expected_sha256, &archive_path)
+                .await;
+            let extracted = match dl {
+                Ok(()) => {
+                    let url_path = url.path().to_ascii_lowercase();
+                    let src = archive_path.clone();
+                    let dst = staged_path.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        extract_binary_from_archive(&src, &url_path, &member, &dst)
+                    })
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => Err(UpdateError::Verification(format!(
+                            "archive extraction task failed: {e}"
+                        ))),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tokio::fs::remove_file(&archive_path).await;
+            extracted
+        } else {
+            self.stream_and_verify(&url, expected_sha256, &staged_path)
+                .await
+        };
 
         let res = match res {
             Ok(()) => {
@@ -723,6 +797,112 @@ impl Updater {
     }
 }
 
+fn validate_archive_member(component: Component, member: &str) -> Result<(), UpdateError> {
+    if member.is_empty()
+        || member.contains('/')
+        || member.contains('\\')
+        || member.contains('\0')
+        || member == "."
+        || member == ".."
+    {
+        return Err(UpdateError::Manifest(format!(
+            "invalid archive member name {member:?}"
+        )));
+    }
+    let allowed = match component {
+        Component::Cli => matches!(member, "reborn" | "reborn.exe"),
+        Component::Coordinator => matches!(member, "reborn-coordinator" | "reborn-coordinator.exe"),
+        Component::Desktop => false,
+    };
+    if !allowed {
+        return Err(UpdateError::Manifest(format!(
+            "unexpected archive member {member:?} for {component:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn extract_binary_from_archive(
+    archive_path: &Path,
+    url_path_lower: &str,
+    member: &str,
+    dest: &Path,
+) -> Result<(), UpdateError> {
+    use std::io::Read;
+
+    if url_path_lower.ends_with(".tar.gz") || url_path_lower.ends_with(".tgz") {
+        let file = std::fs::File::open(archive_path)?;
+        let gz = flate2::read::GzDecoder::new(file);
+        let mut archive = tar::Archive::new(gz);
+        let entries = archive
+            .entries()
+            .map_err(|e| UpdateError::Verification(format!("invalid tar.gz archive: {e}")))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| UpdateError::Verification(format!("invalid tar entry: {e}")))?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry
+                .path()
+                .map_err(|e| UpdateError::Verification(format!("invalid tar entry path: {e}")))?;
+            let raw = path.to_string_lossy();
+            let norm = raw.strip_prefix("./").unwrap_or(&raw);
+            if norm == member {
+                let mut out = std::fs::File::create(dest)?;
+                let copied = std::io::copy(&mut entry.take(MAX_BINARY_BYTES + 1), &mut out)?;
+                if copied == 0 {
+                    return Err(UpdateError::Verification(format!(
+                        "archive member {member:?} is empty"
+                    )));
+                }
+                if copied > MAX_BINARY_BYTES {
+                    return Err(UpdateError::Verification(
+                        "extracted binary exceeds 512 MiB limit".into(),
+                    ));
+                }
+                out.sync_all()?;
+                return Ok(());
+            }
+        }
+        return Err(UpdateError::Verification(format!(
+            "archive does not contain {member:?}"
+        )));
+    }
+
+    if url_path_lower.ends_with(".zip") {
+        let file = std::fs::File::open(archive_path)?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| UpdateError::Verification(format!("invalid zip archive: {e}")))?;
+        let entry = archive.by_name(member).map_err(|_| {
+            UpdateError::Verification(format!("archive does not contain {member:?}"))
+        })?;
+        if !entry.is_file() {
+            return Err(UpdateError::Verification(format!(
+                "archive member {member:?} is not a regular file"
+            )));
+        }
+        let mut out = std::fs::File::create(dest)?;
+        let copied = std::io::copy(&mut entry.take(MAX_BINARY_BYTES + 1), &mut out)?;
+        if copied == 0 {
+            return Err(UpdateError::Verification(format!(
+                "archive member {member:?} is empty"
+            )));
+        }
+        if copied > MAX_BINARY_BYTES {
+            return Err(UpdateError::Verification(
+                "extracted binary exceeds 512 MiB limit".into(),
+            ));
+        }
+        out.sync_all()?;
+        return Ok(());
+    }
+
+    Err(UpdateError::Manifest(format!(
+        "unsupported archive extension in {url_path_lower:?}"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,6 +936,7 @@ mod tests {
             notes: Some("Auto-update test".into()),
             release_url: Some("https://github.com/sl13-dev/reborn/releases/tag/v0.2.0".into()),
             targets,
+            archives: BTreeMap::new(),
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let app = Router::new()
@@ -862,6 +1043,7 @@ mod tests {
             notes: None,
             release_url: None,
             targets,
+            archives: BTreeMap::new(),
         })
         .unwrap();
         let app = Router::new()
@@ -901,6 +1083,164 @@ mod tests {
             updater.inner.lock().unwrap().failed_version.as_deref(),
             Some("0.2.0")
         );
+
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signed_tar_gz_and_zip_archives_extract_and_verify() {
+        use std::io::Write;
+
+        let kp = crypto::generate_keypair().unwrap();
+        let cli_payload = b"#!/bin/sh\necho reborn 0.2.0\n".to_vec();
+        let coord_payload = b"#!/bin/sh\necho reborn-coordinator 0.2.0\n".to_vec();
+
+        // Build a .tar.gz containing both reborn and reborn-coordinator.
+        let mut tar_gz_bytes = Vec::new();
+        {
+            let gz =
+                flate2::write::GzEncoder::new(&mut tar_gz_bytes, flate2::Compression::default());
+            let mut builder = tar::Builder::new(gz);
+            for (name, data) in [
+                ("reborn", &cli_payload),
+                ("reborn-coordinator", &coord_payload),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                builder
+                    .append_data(&mut hdr, name, data.as_slice())
+                    .unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let tar_sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&tar_gz_bytes));
+
+        // Build a .zip containing reborn.exe.
+        let mut zip_bytes = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            zw.start_file("reborn.exe", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(&cli_payload).unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&zip_bytes));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let tar_sig = crypto::sign_artifact(
+            &kp.private_key_pkcs8_hex,
+            "linux-x86_64-cli",
+            "0.2.0",
+            &tar_sha,
+        )
+        .unwrap();
+        let zip_sig = crypto::sign_artifact(
+            &kp.private_key_pkcs8_hex,
+            "windows-x86_64-cli",
+            "0.2.0",
+            &zip_sha,
+        )
+        .unwrap();
+
+        let mut archives = BTreeMap::new();
+        archives.insert(
+            "linux-x86_64-cli".into(),
+            ArchiveArtifact {
+                url: format!("http://{addr}/reborn-cli_0.2.0_linux-x64.tar.gz"),
+                sha256: tar_sha,
+                member: "reborn".into(),
+                signature: Some(tar_sig),
+            },
+        );
+        archives.insert(
+            "windows-x86_64-cli".into(),
+            ArchiveArtifact {
+                url: format!("http://{addr}/reborn-cli_0.2.0_windows-x64.zip"),
+                sha256: zip_sha,
+                member: "reborn.exe".into(),
+                signature: Some(zip_sig),
+            },
+        );
+        let manifest_json = serde_json::to_vec(&ReleaseManifest {
+            version: "0.2.0".into(),
+            pub_date: None,
+            notes: None,
+            release_url: None,
+            targets: BTreeMap::new(),
+            archives,
+        })
+        .unwrap();
+
+        let app = Router::new()
+            .route(
+                "/latest.json",
+                get(move || async move { manifest_json.clone() }),
+            )
+            .route(
+                "/reborn-cli_0.2.0_linux-x64.tar.gz",
+                get(move || async move { tar_gz_bytes.clone() }),
+            )
+            .route(
+                "/reborn-cli_0.2.0_windows-x64.zip",
+                get(move || async move { zip_bytes.clone() }),
+            );
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_bin = dir.path().join("reborn");
+        std::fs::write(&target_bin, b"old").unwrap();
+
+        // 1. .tar.gz extraction + verification
+        let updater = Updater::new(UpdaterConfig {
+            component: Component::Cli,
+            current_version: "0.1.17".into(),
+            manifest_url: format!("http://{addr}/latest.json"),
+            public_key_hex: Some(kp.public_key_hex.clone()),
+            auto_update: true,
+            policy: NetPolicy::LOCAL_TESTING,
+            check_interval: Duration::from_secs(60),
+            install_override: Some(InstallInfo {
+                target_key: "linux-x86_64-cli".into(),
+                strategy: InstallStrategy::ReplaceBinary {
+                    target_path: target_bin.clone(),
+                },
+                stage_dir: dir.path().to_path_buf(),
+            }),
+        })
+        .unwrap();
+        let staged = updater.download_and_stage().await.unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), cli_payload);
+
+        // 2. .zip extraction + verification
+        let zip_updater = Updater::new(UpdaterConfig {
+            component: Component::Cli,
+            current_version: "0.1.17".into(),
+            manifest_url: format!("http://{addr}/latest.json"),
+            public_key_hex: Some(kp.public_key_hex),
+            auto_update: true,
+            policy: NetPolicy::LOCAL_TESTING,
+            check_interval: Duration::from_secs(60),
+            install_override: Some(InstallInfo {
+                target_key: "windows-x86_64-cli".into(),
+                strategy: InstallStrategy::ReplaceBinary {
+                    target_path: target_bin,
+                },
+                stage_dir: dir.path().to_path_buf(),
+            }),
+        })
+        .unwrap();
+        let zip_staged = zip_updater.download_and_stage().await.unwrap();
+        assert_eq!(std::fs::read(&zip_staged).unwrap(), cli_payload);
+
+        // 3. Path traversal / wrong member is rejected
+        assert!(validate_archive_member(Component::Cli, "../reborn").is_err());
+        assert!(validate_archive_member(Component::Cli, "reborn-coordinator").is_err());
+        assert!(validate_archive_member(Component::Desktop, "reborn").is_err());
 
         srv.abort();
     }
