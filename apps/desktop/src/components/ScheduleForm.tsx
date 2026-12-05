@@ -77,7 +77,7 @@ export function ScheduleForm({ value, onChange, timezone, uploadedSinceReset, on
                 <Input type="time" value={w.end} onChange={(e) => setWindow(i, { end: e.target.value })} className="mt-1" />
               </label>
               {value.windows.length > 1 && (
-                <Button variant="ghost" className="h-10 w-10 shrink-0 px-0" aria-label={t("settings.removeWindow")} onClick={() => set({ windows: value.windows.filter((_, j) => j !== i) })}>
+                <Button variant="ghost" className="h-10 w-10 shrink-0 px-0!" aria-label={t("settings.removeWindow")} onClick={() => set({ windows: value.windows.filter((_, j) => j !== i) })}>
                   <X size={15} />
                 </Button>
               )}

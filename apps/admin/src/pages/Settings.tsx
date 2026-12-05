@@ -48,6 +48,8 @@ export default function SettingsPage() {
   const [testingLabel, setTestingLabel] = useState<string | null>(null);
   const [token, setToken] = useState("");
   const [chat, setChat] = useState("");
+  const [statsChat, setStatsChat] = useState("");
+  const [statsTopic, setStatsTopic] = useState("");
   const [tmdbKey, setTmdbKey] = useState("");
   const [version, setVersion] = useState("");
   const [minVersion, setMinVersion] = useState("");
@@ -56,6 +58,8 @@ export default function SettingsPage() {
     Promise.all([api.settings(), api.replicaAccounts()]).then(([v, rep]) => {
       setS(v);
       setChat(v.telegram_chat_id ?? "");
+      setStatsChat(v.telegram_stats_chat_id ?? "");
+      setStatsTopic(v.telegram_stats_topic_id ?? "");
       setVersion(v.latest_worker_version ?? "");
       setMinVersion(v.min_worker_version ?? "");
       setAccounts(rep.accounts);
@@ -387,6 +391,38 @@ export default function SettingsPage() {
             {(s.telegram_token_set || s.telegram_chat_id) && (
               <Button variant="danger" onClick={() => run(() => api.saveSettings({ telegram_bot_token: "", telegram_chat_id: "" }), t("settings.saved"))}>
                 {t("settings.remove")}
+              </Button>
+            )}
+          </div>
+        </Card>
+        <Card>
+          <SectionTitle
+            hint={t("settings.statsHelp")}
+            action={s.telegram_token_set && s.telegram_stats_chat_id ? <Status tone="good">OK</Status> : undefined}
+          >
+            {t("settings.stats")}
+          </SectionTitle>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <Label htmlFor="tg-stats-chat">{t("settings.statsChat")}</Label>
+              <Input id="tg-stats-chat" value={statsChat} onChange={(e) => setStatsChat(e.target.value)} />
+            </div>
+            <div>
+              <Label htmlFor="tg-stats-topic">{t("settings.statsTopic")}</Label>
+              <Input id="tg-stats-topic" inputMode="numeric" value={statsTopic} onChange={(e) => setStatsTopic(e.target.value)} />
+            </div>
+          </div>
+          {!s.telegram_token_set && <p className="mt-2 text-sm text-muted">{t("settings.statsNeedsToken")}</p>}
+          <div className="mt-3 flex flex-wrap gap-2">
+            <Button onClick={() => run(() => api.saveSettings({ telegram_stats_chat_id: statsChat, telegram_stats_topic_id: statsTopic }), t("settings.saved"))}>
+              {t("settings.save")}
+            </Button>
+            <Button variant="outline" disabled={!s.telegram_token_set || !s.telegram_stats_chat_id} onClick={() => run(api.telegramStatsTest, t("settings.statsSent"))}>
+              {t("settings.statsSend")}
+            </Button>
+            {(s.telegram_stats_chat_id || s.telegram_stats_topic_id) && (
+              <Button variant="danger" onClick={() => run(() => api.saveSettings({ telegram_stats_chat_id: "", telegram_stats_topic_id: "" }), t("settings.saved"))}>
+                {t("settings.statsRemove")}
               </Button>
             )}
           </div>

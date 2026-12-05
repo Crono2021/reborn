@@ -44,7 +44,10 @@ impl Store {
                 SELECT kind, tmdb_id FROM jobs WHERE kind IS NOT NULL AND tmdb_id IS NOT NULL
                 UNION SELECT kind, tmdb_id FROM catalog_files WHERE kind IS NOT NULL AND tmdb_id IS NOT NULL
              ) w WHERE NOT EXISTS (SELECT 1 FROM tmdb_meta m WHERE m.kind = w.kind AND m.tmdb_id = w.tmdb_id
-                    AND (m.retry_at IS NULL OR m.retry_at > ?1))
+                    AND ((m.retry_at IS NULL AND NOT (m.status = 'ok' AND m.dated_at IS NULL))
+                         OR m.retry_at > ?1))
+             -- never looked up first; then the date sweep of older cache rows
+             ORDER BY EXISTS (SELECT 1 FROM tmdb_meta m WHERE m.kind = w.kind AND m.tmdb_id = w.tmdb_id)
              LIMIT ?2",
         )?;
         for r in st.query_map(params![now, limit], |r| {
@@ -69,7 +72,10 @@ impl Store {
                         AND m.status = 'not_found')
                    AND NOT EXISTS (SELECT 1 FROM tmdb_episode e WHERE e.tmdb_id = w.tmdb_id
                         AND e.season = w.season AND e.episode = w.episode
-                        AND (e.retry_at IS NULL OR e.retry_at > ?1))
+                        AND ((e.retry_at IS NULL AND NOT (e.status = 'ok' AND e.dated_at IS NULL))
+                             OR e.retry_at > ?1))
+                 ORDER BY EXISTS (SELECT 1 FROM tmdb_episode e WHERE e.tmdb_id = w.tmdb_id
+                        AND e.season = w.season AND e.episode = w.episode)
                  LIMIT ?2",
             )?;
             for r in st.query_map(params![now, left], |r| {
@@ -92,9 +98,20 @@ impl Store {
             (Wanted::Title { kind, id }, Fetched::Title(t)) => {
                 c.execute(
                     "INSERT OR REPLACE INTO tmdb_meta
-                        (kind, tmdb_id, status, title, year, overview, poster_path, runtime_mins, attempts, fetched_at, retry_at)
-                     VALUES (?1, ?2, 'ok', ?3, ?4, ?5, ?6, ?7, 0, ?8, NULL)",
-                    params![kind.as_str(), id, t.title, t.year, t.overview, t.poster_path, t.runtime_mins, now],
+                        (kind, tmdb_id, status, title, year, overview, poster_path, runtime_mins,
+                         release_date, dated_at, attempts, fetched_at, retry_at)
+                     VALUES (?1, ?2, 'ok', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?9, NULL)",
+                    params![
+                        kind.as_str(),
+                        id,
+                        t.title,
+                        t.year,
+                        t.overview,
+                        t.poster_path,
+                        t.runtime_mins,
+                        t.release_date,
+                        now
+                    ],
                 )?;
             }
             (
@@ -103,13 +120,13 @@ impl Store {
                     season,
                     episode,
                 },
-                Fetched::Episode(name),
+                Fetched::Episode(e),
             ) => {
                 c.execute(
                     "INSERT OR REPLACE INTO tmdb_episode
-                        (tmdb_id, season, episode, status, name, attempts, fetched_at, retry_at)
-                     VALUES (?1, ?2, ?3, 'ok', ?4, 0, ?5, NULL)",
-                    params![id, season, episode, name, now],
+                        (tmdb_id, season, episode, status, name, air_date, dated_at, attempts, fetched_at, retry_at)
+                     VALUES (?1, ?2, ?3, 'ok', ?4, ?5, ?6, 0, ?6, NULL)",
+                    params![id, season, episode, e.name, e.air_date, now],
                 )?;
             }
             (w, f) => {
@@ -159,18 +176,22 @@ impl Store {
                     now.into(),
                     retry_at.into(),
                 ]);
-                // Keep what was cached before a transient failure.
-                let keep = if not_found {
-                    ""
+                // Keep what was cached before a transient failure (a failed
+                // date sweep only postpones the next try).
+                let set = if not_found {
+                    "status = excluded.status, attempts = excluded.attempts,
+                     fetched_at = excluded.fetched_at, retry_at = excluded.retry_at"
                 } else {
-                    "WHERE status != 'ok'"
+                    "status = CASE WHEN status = 'ok' THEN 'ok' ELSE excluded.status END,
+                     attempts = excluded.attempts,
+                     fetched_at = CASE WHEN status = 'ok' THEN fetched_at ELSE excluded.fetched_at END,
+                     retry_at = excluded.retry_at"
                 };
                 c.execute(
                     &format!(
                         "INSERT INTO {table} ({cols}, status, attempts, fetched_at, retry_at)
                          VALUES ({marks}, ?{s}, ?{a}, ?{f}, ?{r})
-                         ON CONFLICT DO UPDATE SET status = excluded.status, attempts = excluded.attempts,
-                            fetched_at = excluded.fetched_at, retry_at = excluded.retry_at {keep}",
+                         ON CONFLICT DO UPDATE SET {set}",
                         s = n + 1,
                         a = n + 2,
                         f = n + 3,

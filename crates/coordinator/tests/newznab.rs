@@ -88,6 +88,7 @@ async fn start() -> (Srv, Vec<String>) {
             overview: None,
             poster_path: None,
             runtime_mins: None,
+            release_date: Some("2004-12-18".into()),
         }),
         10,
     )
@@ -207,4 +208,78 @@ async fn open_newznab_api() {
         }
     }
     assert!(limited, "the open API must be rate limited");
+}
+
+async fn list(base: &str, path: &str) -> (u16, Option<String>, serde_json::Value) {
+    reborn_core::tls::install_default_provider();
+    let r = reqwest::get(format!("{base}/api/v1/public/catalog/{path}"))
+        .await
+        .unwrap();
+    let cors = r
+        .headers()
+        .get("access-control-allow-origin")
+        .map(|v| v.to_str().unwrap().to_string());
+    (r.status().as_u16(), cors, r.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn public_catalog_lists() {
+    let (s, ids) = start().await;
+
+    // recent: one entry per title, newest added first
+    let (code, cors, v) = list(&s.base, "recent?type=series").await;
+    assert_eq!((code, cors.as_deref()), (200, Some("*")));
+    assert_eq!(v["list"], "recent");
+    assert_eq!(v["total"], 1);
+    let e = &v["items"][0];
+    assert_eq!(
+        (
+            &e["tmdbid"],
+            &e["title"],
+            &e["season"],
+            &e["episode"],
+            &e["nzbs"]
+        ),
+        (
+            &137.into(),
+            &"W.I.T.C.H.".into(),
+            &3.into(),
+            &1.into(),
+            &3.into()
+        )
+    );
+    assert_eq!(e["release_date"], "2004-12-18");
+    let (_, _, v) = list(&s.base, "recent?type=movie").await;
+    assert_eq!(v["items"][0]["tmdbid"], 603);
+    assert!(v["items"][0].get("season").is_none());
+
+    // new: needs a TMDB release date (series: an aired episode)
+    let (_, _, v) = list(&s.base, "new?type=series").await;
+    assert_eq!(v["total"], 0);
+
+    // popular: one download per address, NZB and day
+    let (_, _, v) = list(&s.base, "popular?type=series").await;
+    assert_eq!(v["total"], 0);
+    for _ in 0..2 {
+        let (code, body) = get(&s.base, &format!("t=get&id={}", ids[1])).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("<nzb"));
+    }
+    let (_, _, v) = list(&s.base, "popular?type=series&limit=5").await;
+    assert_eq!((&v["total"], &v["limit"]), (&1.into(), &5.into()));
+    assert_eq!(
+        (&v["items"][0]["tmdbid"], &v["items"][0]["grabs"]),
+        (&137.into(), &1.into())
+    );
+
+    // validation
+    assert_eq!(list(&s.base, "trending?type=movie").await.0, 404);
+    assert_eq!(list(&s.base, "recent").await.0, 400);
+    assert_eq!(list(&s.base, "recent?type=movie&limit=-1").await.0, 400);
+    let (_, _, v) = list(&s.base, "recent?type=tv&limit=500&offset=1").await;
+    assert_eq!(
+        (&v["limit"], &v["offset"], &v["type"]),
+        (&100.into(), &1.into(), &"series".into())
+    );
+    assert_eq!(v["items"].as_array().unwrap().len(), 0);
 }

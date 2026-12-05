@@ -172,3 +172,40 @@ Ejemplos:
 https://<coordinador>/api?t=tvsearch&tmdbid=1399&season=1&ep=1
 https://<coordinador>/api?t=movie&tmdbid=603
 ```
+
+## Listas públicas del catálogo (`GET /api/v1/public/catalog/{lista}`)
+
+JSON abierto y de solo lectura para filas de clientes de streaming. Una entrada
+por película o serie (no por NZB), con las mismas reglas de visibilidad que la
+búsqueda Newznab. Comparte el límite de `PUBLIC_API_PER_MINUTE` por IP
+(`429` con `Retry-After: 60`) y responde con `Access-Control-Allow-Origin: *`.
+
+| Lista | Orden |
+|---|---|
+| `recent` | lo último añadido a Reborn (publicación más reciente de cualquiera de sus NZB) |
+| `new` | estrenos: fecha de estreno de TMDB (películas) o fecha de emisión del episodio más reciente disponible (series); solo fechas hasta hoy, sin fecha no aparece |
+| `popular` | descargas (`t=get`) de los últimos 7 días; solo títulos con alguna descarga |
+
+Parámetros: `type=movie|series` (obligatorio; se acepta `tv`), `limit`
+(20 por defecto, máx. 100) y `offset`. Respuesta:
+
+```json
+{"list": "recent", "type": "series", "offset": 0, "limit": 20, "total": 1,
+ "items": [{"tmdbid": 137, "type": "series", "title": "…", "year": 2004,
+            "overview": "…", "poster": "https://image.tmdb.org/t/p/w342/….jpg",
+            "release_date": "2004-12-18", "added_at": 1764950400, "nzbs": 3,
+            "season": 3, "episode": 1, "episode_name": "…", "air_date": "…",
+            "grabs": 12}]}
+```
+
+`season`, `episode`, `episode_name` y `air_date` solo van en series: el
+episodio más reciente añadido (`recent`, `popular`) o emitido (`new`).
+`grabs` solo va en `popular`. Los campos de TMDB son `null` hasta que el
+coordinador los obtiene.
+
+Descargas: se cuenta como mucho una por IP, NZB y día (la comprobación es en
+memoria y no se guarda la IP); en la base solo hay recuentos diarios anónimos
+por NZB (`nzb_grabs`, 30 días). Fechas: TMDB da `release_date` /
+`first_air_date` y la fecha de emisión de cada episodio; lo cacheado antes de
+guardar fechas se vuelve a pedir en segundo plano (`dated_at` vacío) sin
+perder lo ya guardado si TMDB falla.

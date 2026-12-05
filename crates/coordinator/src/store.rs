@@ -392,10 +392,27 @@ CREATE INDEX catalog_nzb ON catalog_files(nzb_id);
 ALTER TABLE workers ADD COLUMN last_upload_bps INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE workers ADD COLUMN last_upload_bps_at INTEGER;
 "#,
+    // Public catalog lists: full TMDB dates for "new releases" (`dated_at`
+    // NULL = cached before dates were kept; the TMDB filler sweeps those
+    // again) and anonymous daily NZB download counts for "popular".
+    r#"
+ALTER TABLE tmdb_meta ADD COLUMN release_date TEXT;
+ALTER TABLE tmdb_meta ADD COLUMN dated_at INTEGER;
+ALTER TABLE tmdb_episode ADD COLUMN air_date TEXT;
+ALTER TABLE tmdb_episode ADD COLUMN dated_at INTEGER;
+CREATE TABLE nzb_grabs (
+    nzb_id TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    grabs INTEGER NOT NULL,
+    PRIMARY KEY (nzb_id, day)
+) WITHOUT ROWID;
+CREATE INDEX nzb_grabs_day ON nzb_grabs(day);
+"#,
 ];
 
 mod external_nzb;
 mod public_catalog;
+mod public_lists;
 mod replica;
 mod replica_tasks;
 mod rounds;
@@ -403,6 +420,9 @@ mod spools;
 mod tmdb;
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
 pub use public_catalog::{PublicItem, PublicQuery};
+pub use public_lists::{
+    GRAB_RETENTION_DAYS, ListEntry, ListKind, ListQuery, POPULAR_DAYS, day_of as public_day,
+};
 pub use replica::{
     MAX_REPLICA_ACCOUNTS, ReplicaAccount, ReplicaAccountInput, ReplicaAccountTestInput,
 };
@@ -722,6 +742,12 @@ fn availability_rank(status: &str) -> u8 {
 }
 
 impl CommunitySnapshot {
+    /// Every collaborator with uploads, best first, with its grouping key
+    /// (`n:<nick>` or the shared anonymous key).
+    pub fn ranking_with_keys(&self) -> &[(String, reborn_protocol::RankingEntry)] {
+        &self.ranking
+    }
+
     /// What `worker_id` sees: the first entries of each list, its own
     /// entries marked, and its own ranking/online entry appended when it
     /// is not among the first ones.
@@ -1023,11 +1049,30 @@ impl Store {
     /// A handful of indexed queries; the API caches the result for a few
     /// seconds, so its cost does not grow with the number of viewers.
     pub fn community(&self, now: i64, offline_after: i64) -> Result<CommunitySnapshot, StoreError> {
+        self.community_snapshot(now, offline_after, true)
+    }
+
+    /// Like [`Store::community`], but computed even when the community view
+    /// is hidden from workers (for the admin's own Telegram summary).
+    pub fn community_report(
+        &self,
+        now: i64,
+        offline_after: i64,
+    ) -> Result<CommunitySnapshot, StoreError> {
+        self.community_snapshot(now, offline_after, false)
+    }
+
+    fn community_snapshot(
+        &self,
+        now: i64,
+        offline_after: i64,
+        respect_hidden: bool,
+    ) -> Result<CommunitySnapshot, StoreError> {
         use reborn_protocol::{ActiveUpload, OnlineCollaborator, RankingEntry, RecentUpload};
         use std::collections::HashMap;
         let c = self.conn.lock().unwrap();
-        let hidden = c
-            .query_row(
+        let hidden = respect_hidden
+            && c.query_row(
                 "SELECT value FROM settings WHERE key = ?1",
                 [KEY_COMMUNITY_HIDDEN],
                 |r| r.get::<_, String>(0),

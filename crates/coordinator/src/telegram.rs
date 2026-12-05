@@ -437,6 +437,27 @@ impl TelegramClient {
         self.call(&cfg.chat_id, req).await
     }
 
+    /// Sends an HTML-formatted message, optionally to a forum topic
+    /// (`message_thread_id`) of a group with topics enabled.
+    pub async fn send_html(
+        &self,
+        cfg: &TelegramConfig,
+        topic: Option<i64>,
+        html: &str,
+    ) -> Result<(), TelegramError> {
+        let mut body = serde_json::json!({
+            "chat_id": cfg.chat_id,
+            "text": html,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": true,
+        });
+        if let Some(topic) = topic {
+            body["message_thread_id"] = topic.into();
+        }
+        let req = self.http.post(self.url(cfg, "sendMessage")).json(&body);
+        self.call(&cfg.chat_id, req).await
+    }
+
     pub async fn send_document(
         &self,
         cfg: &TelegramConfig,

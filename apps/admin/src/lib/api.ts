@@ -95,9 +95,10 @@ export const api = {
   nzbUrl: (id: string) => `/api/v1/admin/nzbs/${encodeURIComponent(id)}`,
   exportUrl: () => `/api/v1/admin/export`,
   settings: () => req<Settings>("GET", "/settings"),
-  saveSettings: (b: { telegram_bot_token?: string; telegram_chat_id?: string; latest_worker_version?: string; min_worker_version?: string; community_visible?: boolean; tmdb_api_key?: string }) =>
+  saveSettings: (b: { telegram_bot_token?: string; telegram_chat_id?: string; telegram_stats_chat_id?: string; telegram_stats_topic_id?: string; latest_worker_version?: string; min_worker_version?: string; community_visible?: boolean; tmdb_api_key?: string }) =>
     req("POST", "/settings", b),
   telegramTest: () => req("POST", "/telegram/test"),
+  telegramStatsTest: () => req("POST", "/telegram/stats-test"),
   tmdbTest: () => req("POST", "/tmdb/test"),
   replicaAccounts: () => req<{ accounts: ReplicaAccount[]; max_accounts: number }>("GET", "/replica-accounts"),
   saveReplicaAccount: (input: ReplicaAccountInput) =>
@@ -131,6 +132,9 @@ export interface UpdateStatus {
 export interface Settings {
   telegram_chat_id: string | null;
   telegram_token_set: boolean;
+  /** Group and forum topic of the hourly summary. */
+  telegram_stats_chat_id: string | null;
+  telegram_stats_topic_id: string | null;
   latest_worker_version: string | null;
   min_worker_version: string | null;
   /** Collaborators see each other (nicks, uploads, ranking) on the app's Home. */

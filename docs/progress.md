@@ -5,6 +5,13 @@
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
 
+> **Resumen horario en Telegram (D41, 2026-12-05)** — **Simulado**: el
+> coordinador envía cada hora en punto a un tema de un grupo el número de
+> contenidos, los TB subidos y el top 3 del ranking, con ganancias de la
+> última hora. Configurable en **Ajustes → Avisos y copias** (grupo, tema y botón
+> «Enviar ahora»). Probado con un Telegram simulado; **pendiente** validarlo
+> con el bot y el grupo reales.
+
 > **Alta del worker sin llavero (2026-12-04)** — **Implementado**:
 > `coordinator join` guarda la credencial emitida en `coordinator.token` y la
 > configuración en `worker.json`. También verifica credenciales de worker
@@ -307,6 +314,13 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
   por título y descarga del NZB; ver `docs/protocol.md`. **Simulado**
   (prueba HTTP de extremo a extremo con catálogo de prueba); pendiente de
   validar con Prowlarr/Sonarr y addons reales.
+- Listas públicas del catálogo para clientes de streaming (issue #17):
+  `GET /api/v1/public/catalog/{recent,new,popular}?type=movie|series`, una
+  entrada por título; "novedades" con la fecha completa de TMDB (y barrido en
+  segundo plano de lo ya cacheado) y "populares" por descargas `t=get` de 7
+  días (una por IP, NZB y día; recuentos anónimos). Ver `docs/protocol.md`.
+  **Simulado** (pruebas de store y HTTP); pendiente de validar con el cliente
+  real y con el barrido sobre la base de producción.
 - Estado y versión de los workers en el panel: pedir trabajo marca al worker
   disponible y cada petición registra la versión de su `User-Agent`.
   **Validado real** (VPS, 2026-12-04): `slc13` pasó a 0.1.11 y salió de
