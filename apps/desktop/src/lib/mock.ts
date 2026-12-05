@@ -36,7 +36,7 @@ export function installMocks() {
     version: 1, language: "es",
     usenet_profiles: joined
       ? [{ name: "destino", host: "news.vipernews.com", port: 563, tls: true, username: "demo", max_connections: 40, usage_percent: 75, newsgroups: ["alt.binaries.flowed"], segment_size: 716800, ca_pem: null, role: "upload" },
-         { name: "comprobar", host: "news.eweka.nl", port: 563, tls: true, username: "demo2", max_connections: 20, usage_percent: 50, newsgroups: [], segment_size: 716800, ca_pem: null, role: "download" }]
+         { name: "comprobador", host: "news.eweka.nl", port: 563, tls: true, username: "demo2", max_connections: 20, usage_percent: 50, newsgroups: [], segment_size: 716800, ca_pem: null, role: "checker" }]
       : [],
     active_usenet_profile: joined ? "destino" : null,
     limits: { download: 0, upload: 0, buffer_budget: 67108864, max_concurrent_jobs: 1 },

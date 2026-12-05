@@ -88,7 +88,7 @@ const es = {
   },
   accounts: {
     title: "Cuentas Usenet",
-    text: "Hasta 5 cuentas. Las de subida publican a la vez; una de descarga (opcional) sirve como origen y para comprobar que lo subido está entero.",
+    text: "Hasta 5 cuentas. Las de subida publican a la vez. Si eliges Usenet como origen, se usa una cuenta de descarga.",
     sourceHint: "Se descarga con tus cuentas Usenet de descarga (abajo) o, si no tienes, con la de subida.",
     unnamed: "Cuenta {{n}}", missing: "Faltan datos", summary: "{{user}} · {{n}} conexiones",
     role: "Uso de la cuenta",
@@ -102,6 +102,11 @@ const es = {
     needUpload: "Hace falta al menos una cuenta de subida.",
     incomplete: "Completa los datos de todas las cuentas.",
     dashTitle: "Cuentas", notReady: "Falta contraseña",
+  },
+  checker: {
+    tab: "Comprobador",
+    help: "Añade una cuenta de Usenet con acceso de lectura a Omicron para comprobar que los artículos llegan a esa red. El comprobador descarga muestras de artículos y usa hasta 4 conexiones. La cuenta es opcional.",
+    test: "Guardar y probar conexión",
   },
   err: {
     noKeyring: "Tu sistema no tiene llavero seguro: la clave sólo se recordará mientras la app esté abierta.",
@@ -272,7 +277,7 @@ const en: typeof es = {
   },
   accounts: {
     title: "Usenet accounts",
-    text: "Up to 5 accounts. Upload accounts post at the same time; a download account (optional) is used as a source and to check that uploads arrived whole.",
+    text: "Up to 5 accounts. Upload accounts post at the same time. If you choose Usenet as the source, a download account is used.",
     sourceHint: "Downloads use your download accounts (below) or, without one, the upload account.",
     unnamed: "Account {{n}}", missing: "Details missing", summary: "{{user}} · {{n}} connections",
     role: "Account use",
@@ -286,6 +291,11 @@ const en: typeof es = {
     needUpload: "At least one upload account is needed.",
     incomplete: "Fill in the details of every account.",
     dashTitle: "Accounts", notReady: "Password missing",
+  },
+  checker: {
+    tab: "Checker",
+    help: "Add a Usenet account with read access to Omicron to check whether articles reach that network. The checker downloads sample articles and uses up to 4 connections. The account is optional.",
+    test: "Save and test connection",
   },
   err: {
     noKeyring: "Your system has no secure keyring: the key is only kept while the app is open.",

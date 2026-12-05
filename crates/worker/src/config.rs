@@ -50,6 +50,8 @@ pub enum UsenetRole {
     /// Posting only.
     Upload,
     Both,
+    /// Reading only: distributed replica checks.
+    Checker,
 }
 
 impl UsenetRole {
@@ -62,7 +64,7 @@ impl UsenetRole {
     }
 }
 
-/// Usenet accounts a worker may configure.
+/// Transfer accounts a worker may configure, in addition to one checker.
 pub const MAX_USENET_PROFILES: usize = 5;
 
 /// Default share of an account's connections the app uses.
@@ -291,9 +293,13 @@ impl WorkerConfig {
         if self.limits.max_concurrent_jobs == 0 || self.limits.max_concurrent_jobs > 8 {
             return inv("simultaneous transfers must be between 1 and 8".into());
         }
-        if self.usenet_profiles.len() > MAX_USENET_PROFILES {
+        let checker_count = self.checker_profiles().count();
+        if checker_count > 1 {
+            return inv("at most one Usenet checker account can be configured".into());
+        }
+        if self.usenet_profiles.len() - checker_count > MAX_USENET_PROFILES {
             return inv(format!(
-                "at most {MAX_USENET_PROFILES} Usenet accounts can be configured"
+                "at most {MAX_USENET_PROFILES} Usenet transfer accounts can be configured"
             ));
         }
         let mut names = std::collections::HashSet::new();
@@ -321,7 +327,7 @@ impl WorkerConfig {
                     p.name
                 ));
             }
-            // Download-only accounts never post: no newsgroup needed.
+            // Read-only accounts never post: no newsgroup needed.
             let uploads = self.role_of(p).is_some_and(UsenetRole::uploads);
             if (uploads && p.newsgroups.is_empty())
                 || !p.newsgroups.iter().all(|g| reborn_nzb::validate_group(g))
@@ -377,6 +383,12 @@ impl WorkerConfig {
     /// (`source_usenet_profile`) first.
     pub fn download_profiles(&self) -> Vec<&UsenetProfile> {
         self.with_role(UsenetRole::downloads, self.source_usenet_profile.as_deref())
+    }
+
+    pub(crate) fn checker_profiles(&self) -> impl Iterator<Item = &UsenetProfile> {
+        self.usenet_profiles
+            .iter()
+            .filter(|p| p.role == Some(UsenetRole::Checker))
     }
 
     fn with_role(&self, f: fn(UsenetRole) -> bool, first: Option<&str>) -> Vec<&UsenetProfile> {
@@ -650,5 +662,32 @@ mod tests {
         c.validate().unwrap();
         c.usenet_profiles[4].name = "a0".into();
         assert!(c.validate().is_err(), "names are unique");
+    }
+
+    #[test]
+    fn checker_does_not_count_or_qualify_as_a_transfer_account() {
+        let mut c = WorkerConfig::default();
+        for i in 0..MAX_USENET_PROFILES {
+            let mut p = profile();
+            p.name = format!("upload-{i}");
+            p.role = Some(UsenetRole::Upload);
+            c.usenet_profiles.push(p);
+        }
+        let mut checker = profile();
+        checker.name = "checker".into();
+        checker.role = Some(UsenetRole::Checker);
+        checker.newsgroups.clear();
+        c.usenet_profiles.push(checker.clone());
+        c.source_usenet_profile = Some(checker.name.clone());
+        c.validate().unwrap();
+
+        assert_eq!(c.upload_profiles().len(), MAX_USENET_PROFILES);
+        assert!(c.download_profiles().is_empty());
+        assert_eq!(c.source_profile().unwrap().name, "upload-0");
+        assert_eq!(c.checker_profiles().next(), Some(&checker));
+
+        checker.name = "second-checker".into();
+        c.usenet_profiles.push(checker);
+        assert!(c.validate().is_err());
     }
 }

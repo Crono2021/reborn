@@ -17,9 +17,10 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 >   cuentas de subida publican a la vez. Un trabajo NZB usa la primera cuenta
 >   de descarga o la principal de subida. Los trabajos terminan al confirmar
 >   la publicación de sus segmentos. La comprobación de Omicron se ejecuta en
->   segundo plano con conexiones de lectura propias.
-> - El worker toma la huella al guardar una cuenta y al iniciar si falta una
->   medida fresca. Actualiza la medida a diario. El coordinador recibe los
+>   segundo plano con una cuenta de lectura dedicada, opcional, en
+>   **Ajustes → Comprobador** (escritorio y web) o `setup usenet --role checker`.
+> - El worker toma la huella de esa cuenta al guardarla y al iniciar si falta
+>   una medida fresca. Actualiza la medida a diario. El coordinador recibe los
 >   números de artículo, la fecha, un indicador Highwinds y un identificador
 >   aleatorio por cuenta. El dominio y el nombre de usuario quedan en el equipo.
 > - **`GROUP` medido con servidores reales** en el mismo momento, según
