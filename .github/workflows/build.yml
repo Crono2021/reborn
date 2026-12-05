@@ -2,7 +2,7 @@
 # ARM64), Windows (x64), and macOS (Apple Silicon, Intel cross-compiled).
 #
 # - Manual runs (workflow_dispatch) validate every target and upload the full
-#   23-file `release-bundle` artifact without publishing a GitHub Release.
+#   14-file `release-bundle` artifact without publishing a GitHub Release.
 # - Tag pushes (v*) also verify that the tag matches the compiled version and
 #   publish the GitHub Release only after every platform and integrity check
 #   passes.

@@ -18,6 +18,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -570,6 +571,41 @@ async fn sleep_or_stop(d: Duration, stop: &CancellationToken) -> bool {
     }
 }
 
+/// Coordination hooks between the worker pull loop and the background
+/// auto-updater:
+/// - `ready`: raised by the updater once a verified update is staged; the loop
+///   will not claim new jobs while `ready` is set.
+/// - `parked`: raised by the loop ONLY while parked safely outside any active
+///   claim, transfer, or complete/fail submission, so the updater never
+///   restarts mid-claim or before a finished NZB is reported.
+/// - `wake`: notified when the coordinator advertises a newly seen newer or
+///   required version.
+#[derive(Clone, Default)]
+pub struct UpdateHooks {
+    pub ready: Option<Arc<AtomicBool>>,
+    pub parked: Option<Arc<AtomicBool>>,
+    pub wake: Option<Arc<tokio::sync::Notify>>,
+}
+
+struct ParkGuard(Option<Arc<AtomicBool>>);
+
+impl ParkGuard {
+    fn enter(flag: &Option<Arc<AtomicBool>>) -> Self {
+        if let Some(f) = flag {
+            f.store(true, Ordering::Release);
+        }
+        Self(flag.clone())
+    }
+}
+
+impl Drop for ParkGuard {
+    fn drop(&mut self) {
+        if let Some(f) = &self.0 {
+            f.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// The pull loop. Returns when `stop` is cancelled, or with an error when
 /// the account (AllDebrid/Usenet) or the coordinator token has a problem.
 pub async fn run_loop(
@@ -579,6 +615,18 @@ pub async fn run_loop(
     timing: LoopTiming,
     current: Option<Arc<tokio::sync::Mutex<Option<Arc<RunObserver>>>>>,
 ) -> Result<LoopExit, WorkerError> {
+    run_loop_with_updates(ctx, client, stop, timing, current, UpdateHooks::default()).await
+}
+
+/// Like [`run_loop`], wired to the background auto-updater.
+pub async fn run_loop_with_updates(
+    ctx: Arc<WorkerContext>,
+    client: Arc<CoordinatorClient>,
+    stop: CancellationToken,
+    timing: LoopTiming,
+    current: Option<Arc<tokio::sync::Mutex<Option<Arc<RunObserver>>>>>,
+    updates: UpdateHooks,
+) -> Result<LoopExit, WorkerError> {
     let to_err = |e: CoordError| WorkerError::Other(e.to_string());
     ctx.status.want_nick(ctx.config.nick.clone());
     let poller = spawn_overview_poller(
@@ -586,12 +634,14 @@ pub async fn run_loop(
         Arc::clone(&ctx.status),
         nick_identity(&ctx.config.coordinator).map(str::to_owned),
         timing.overview_poll,
+        updates.wake.clone(),
     );
     let (replica_ctx, replica_client, replica_stop) = (ctx.clone(), client.clone(), stop.clone());
     let _replica = AbortOnDrop(tokio::spawn(async move {
         crate::replica::run(&replica_ctx, &replica_client, &replica_stop).await;
     }));
     let _poller = AbortOnDrop(poller);
+    let mut last_claim_woken: Option<String> = None;
     loop {
         if stop.is_cancelled() {
             let _ = client
@@ -599,9 +649,21 @@ pub async fn run_loop(
                 .await;
             return Ok(LoopExit::Stopped);
         }
+        if updates
+            .ready
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            // A verified update is staged: park safely without claiming
+            // another job so the updater restarts immediately.
+            let _parked = ParkGuard::enter(&updates.parked);
+            sleep_or_stop(Duration::from_secs(1), &stop).await;
+            continue;
+        }
         let avail = ctx.availability().await;
         if !avail.is_available() {
             let _ = client.status(status_of(&avail), None).await;
+            let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(timing.idle_poll, &stop).await;
             continue;
         }
@@ -627,14 +689,38 @@ pub async fn run_loop(
                     &e.to_string(),
                     true,
                 );
+                let _parked = ParkGuard::enter(&updates.parked);
                 sleep_or_stop(timing.idle_poll, &stop).await;
                 continue;
             }
         };
+        if claim.update_required {
+            ctx.status
+                .set_update_required(claim.min_worker_version.clone());
+            let wake_key = claim
+                .min_worker_version
+                .clone()
+                .unwrap_or_else(|| "required".into());
+            if last_claim_woken.as_deref() != Some(wake_key.as_str()) {
+                last_claim_woken = Some(wake_key);
+                if let Some(wake) = &updates.wake {
+                    wake.notify_one();
+                }
+            }
+            tracing::warn!(
+                min_version = ?claim.min_worker_version,
+                current = crate::status::APP_VERSION,
+                "coordinator requires a newer worker version before assigning jobs"
+            );
+        } else {
+            ctx.status.set_update_required(None);
+            last_claim_woken = None;
+        }
         apply_recommended(&ctx, &claim.recommended_limits);
         let Some(a) = claim.assignment else {
             let wait = Duration::from_secs(claim.retry_after_secs)
                 .clamp(timing.idle_poll, timing.max_idle_poll);
+            let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(wait, &stop).await;
             continue;
         };
@@ -683,11 +769,8 @@ pub async fn run_loop(
             .await;
         hb.abort();
         ctx.status.set_lease(None);
-        if let Some(c) = &current {
-            *c.lock().await = None;
-        }
         let reason = *stop_reason.lock().unwrap();
-        match result {
+        let outcome: Result<(), WorkerError> = match result {
             Ok(r) => {
                 let req = proto::CompleteRequest {
                     assignment_id: a.assignment_id.clone(),
@@ -761,6 +844,7 @@ pub async fn run_loop(
                 if !sent {
                     tracing::warn!(nzb = %r.nzb_path.display(), "result kept locally; coordinator did not accept it");
                 }
+                Ok(())
             }
             Err(e) => {
                 let retryable = !e.is_account_problem() && !e.is_permanent();
@@ -781,13 +865,19 @@ pub async fn run_loop(
                             Some(reborn_core::redact(&e.to_string())),
                         )
                         .await;
-                    return Err(e);
-                }
-                if reason.is_none() && !stop.is_cancelled() {
-                    tracing::warn!(error = %e, "job failed");
+                    Err(e)
+                } else {
+                    if reason.is_none() && !stop.is_cancelled() {
+                        tracing::warn!(error = %e, "job failed");
+                    }
+                    Ok(())
                 }
             }
+        };
+        if let Some(c) = &current {
+            *c.lock().await = None;
         }
+        outcome?;
     }
 }
 
@@ -879,8 +969,10 @@ fn spawn_overview_poller(
     status: Arc<crate::status::RuntimeStatus>,
     worker_id: Option<String>,
     every: Duration,
+    wake_updater: Option<Arc<tokio::sync::Notify>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut last_woken_version: Option<String> = None;
         loop {
             if let Some(id) = &worker_id
                 && let Err(e) = sync_nick(&client, &status, id).await
@@ -888,7 +980,28 @@ fn spawn_overview_poller(
                 tracing::debug!(error = %e, "nick not shared yet");
             }
             match client.overview().await {
-                Ok(n) => status.set_network(n),
+                Ok(n) => {
+                    let newer_min = n
+                        .min_worker_version
+                        .as_deref()
+                        .filter(|v| !proto::version_meets_minimum(crate::status::APP_VERSION, v));
+                    let newer_latest = n
+                        .latest_worker_version
+                        .as_deref()
+                        .filter(|v| proto::is_newer_version(v, crate::status::APP_VERSION));
+                    let advertised = newer_min.or(newer_latest).map(str::to_string);
+                    if let Some(ver) = &advertised
+                        && last_woken_version.as_deref() != Some(ver.as_str())
+                    {
+                        last_woken_version = Some(ver.clone());
+                        if let Some(wake) = &wake_updater {
+                            wake.notify_one();
+                        }
+                    } else if advertised.is_none() {
+                        last_woken_version = None;
+                    }
+                    status.set_network(n);
+                }
                 Err(e) => tracing::debug!(error = %e, "network overview unavailable"),
             }
             tokio::time::sleep(every).await;
@@ -921,15 +1034,24 @@ fn spawn_heartbeats(
             *reason.lock().unwrap() = Some(proto::StopReason::LeaseLost);
             control.cancel();
         };
+        let mut first_beat = true;
         loop {
             // Wake up for the next heartbeat, or early enough to stop safely.
+            // Send the first heartbeat sooner so the coordinator learns the
+            // resolved title and upload speed promptly even on small files.
+            let wait = if first_beat {
+                interval.min(Duration::from_secs(10))
+            } else {
+                interval
+            };
             let until_unsafe = deadline
                 .saturating_duration_since(std::time::Instant::now())
                 .saturating_sub(margin);
             tokio::select! {
-                _ = tokio::time::sleep(interval.min(until_unsafe)) => {}
+                _ = tokio::time::sleep(wait.min(until_unsafe)) => {}
                 _ = stop.cancelled() => { control.cancel(); return; }
             }
+            first_beat = false;
             let sent = std::time::Instant::now();
             let remaining = deadline
                 .saturating_duration_since(sent)

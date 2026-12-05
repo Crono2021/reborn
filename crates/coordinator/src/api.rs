@@ -383,16 +383,37 @@ async fn claim(
     }
     let n = now();
     let (nzb, hoster) = (r.supports_nzb_source, r.supports_hoster_source);
-    let a = st
+    let outcome = st
         .store
-        .run(move |s| s.claim_with_replica(&id, n, nzb, hoster, r.supports_replica_generation))
+        .run(move |s| s.claim_for_worker(&id, n, nzb, hoster, r.supports_replica_generation))
         .await?;
-    Ok(Json(proto::ClaimResponse {
-        retry_after_secs: if a.is_some() { 0 } else { 60 },
-        assignment: a.map(|c| c.assignment),
-        recommended_limits: st.cfg.recommended.clone(),
-        accepts_par2_companions: true,
-    }))
+    let resp = match outcome {
+        crate::store::ClaimOutcome::Assigned(c) => proto::ClaimResponse {
+            retry_after_secs: 0,
+            assignment: Some(c.assignment),
+            recommended_limits: st.cfg.recommended.clone(),
+            accepts_par2_companions: true,
+            update_required: false,
+            min_worker_version: None,
+        },
+        crate::store::ClaimOutcome::Empty => proto::ClaimResponse {
+            retry_after_secs: 60,
+            assignment: None,
+            recommended_limits: st.cfg.recommended.clone(),
+            accepts_par2_companions: true,
+            update_required: false,
+            min_worker_version: None,
+        },
+        crate::store::ClaimOutcome::Outdated { min_version } => proto::ClaimResponse {
+            retry_after_secs: 300,
+            assignment: None,
+            recommended_limits: st.cfg.recommended.clone(),
+            accepts_par2_companions: true,
+            update_required: true,
+            min_worker_version: Some(min_version),
+        },
+    };
+    Ok(Json(resp))
 }
 
 async fn check_duplicate(
@@ -842,9 +863,10 @@ async fn resume_queue(State(st): State<Shared>) -> ApiResult<StatusCode> {
 
 async fn list_workers(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
     let (n, off) = (now(), st.cfg.offline_after_secs);
-    let w = st
+    let (w, min_worker_version) = st
         .store
         .run(move |s| {
+            let min_ver = s.setting(crate::store::KEY_MIN_WORKER_VERSION)?;
             let workers = s.list_workers(n, off)?;
             let mut activity = s.worker_activity(n)?;
             let views = s.tmdb_views(
@@ -852,7 +874,7 @@ async fn list_workers(State(st): State<Shared>) -> ApiResult<Json<serde_json::Va
                     .values()
                     .filter_map(|a| media_key(a.kind, a.tmdb_id, a.season, a.episode)),
             )?;
-            Ok(workers
+            let views = workers
                 .into_iter()
                 .map(|w| {
                     let current = activity.remove(&w.id).map(|a| {
@@ -868,10 +890,14 @@ async fn list_workers(State(st): State<Shared>) -> ApiResult<Json<serde_json::Va
                     });
                     WorkerView { worker: w, current }
                 })
-                .collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            Ok((views, min_ver))
         })
         .await?;
-    Ok(Json(serde_json::json!({ "workers": w })))
+    Ok(Json(serde_json::json!({
+        "workers": w,
+        "min_worker_version": min_worker_version,
+    })))
 }
 
 async fn revoke_worker(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult<StatusCode> {
@@ -1248,6 +1274,7 @@ struct SettingsView {
     telegram_stats_chat_id: Option<String>,
     telegram_stats_topic_id: Option<String>,
     latest_worker_version: Option<String>,
+    min_worker_version: Option<String>,
     /// Whether collaborators see each other on the app's Home (D31).
     community_visible: bool,
     /// Whether a TMDB key is stored (the key itself is never returned).
@@ -1276,6 +1303,7 @@ async fn get_settings(State(st): State<Shared>) -> ApiResult<Json<SettingsView>>
                     telegram_stats_chat_id: s.setting(crate::stats_report::KEY_CHAT)?,
                     telegram_stats_topic_id: s.setting(crate::stats_report::KEY_TOPIC)?,
                     latest_worker_version: s.setting(KEY_LATEST_VERSION)?,
+                    min_worker_version: s.setting(crate::store::KEY_MIN_WORKER_VERSION)?,
                     community_visible: s.setting(crate::store::KEY_COMMUNITY_HIDDEN)?.as_deref()
                         != Some("1"),
                 })
@@ -1293,6 +1321,7 @@ struct SettingsBody {
     telegram_stats_chat_id: Option<String>,
     telegram_stats_topic_id: Option<String>,
     latest_worker_version: Option<String>,
+    min_worker_version: Option<String>,
     /// Absent = keep.
     community_visible: Option<bool>,
     /// Absent = keep; empty = remove.
@@ -1305,10 +1334,11 @@ async fn save_settings(
 ) -> ApiResult<StatusCode> {
     use crate::telegram::{KEY_CHAT, KEY_TOKEN, valid_bot_token, valid_chat_id};
     let norm = |v: Option<String>| v.map(|v| v.trim().to_string());
-    let (token, chat, ver, tmdb_key) = (
+    let (token, chat, ver, min_ver, tmdb_key) = (
         norm(b.telegram_bot_token),
         norm(b.telegram_chat_id),
         norm(b.latest_worker_version),
+        norm(b.min_worker_version),
         norm(b.tmdb_api_key),
     );
     if let Some(k) = &tmdb_key
@@ -1352,6 +1382,12 @@ async fn save_settings(
     {
         return Err(bad("version must look like 0.1.2"));
     }
+    if let Some(v) = &min_ver
+        && !v.is_empty()
+        && proto::parse_version(v).is_none()
+    {
+        return Err(bad("minimum version must look like 0.1.2"));
+    }
     let community = b.community_visible;
     st.store
         .run(move |s| {
@@ -1361,6 +1397,7 @@ async fn save_settings(
                 (crate::stats_report::KEY_CHAT, stats_chat),
                 (crate::stats_report::KEY_TOPIC, stats_topic),
                 (KEY_LATEST_VERSION, ver),
+                (crate::store::KEY_MIN_WORKER_VERSION, min_ver),
                 (crate::tmdb::KEY_API_KEY, tmdb_key),
             ] {
                 if let Some(v) = v {

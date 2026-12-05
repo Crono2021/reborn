@@ -596,6 +596,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cfg_aliases"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -647,6 +653,15 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "cookie"
@@ -1153,6 +1168,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1447,8 +1472,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2568,6 +2595,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3238,7 +3277,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-core"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
@@ -3252,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-desktop"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "libc",
  "libloading",
@@ -3285,7 +3324,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-media"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "regex",
  "serde",
@@ -3293,7 +3332,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-nntp"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "futures",
  "jiff 1.0.3",
@@ -3310,7 +3349,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-nzb"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "quick-xml",
  "serde",
@@ -3319,7 +3358,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-obfuscate"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "crc32fast",
  "data-encoding",
@@ -3331,7 +3370,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-par2"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3340,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-protocol"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "data-encoding",
  "serde",
@@ -3350,7 +3389,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-provider-alldebrid"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "async-trait",
  "reborn-core",
@@ -3366,7 +3405,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-providers"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3382,7 +3421,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-testkit"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "axum",
  "bytes",
@@ -3402,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-transfer"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3428,9 +3467,10 @@ dependencies = [
 
 [[package]]
 name = "reborn-updater"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "data-encoding",
+ "flate2",
  "futures",
  "reborn-core",
  "reborn-protocol",
@@ -3440,16 +3480,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
  "url",
+ "zip",
 ]
 
 [[package]]
 name = "reborn-worker"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3481,7 +3523,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-yenc"
-version = "0.1.16"
+version = "0.1.18"
 dependencies = [
  "crc32fast",
  "thiserror 2.0.21",
@@ -4447,6 +4489,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+ "xattr",
+]
+
+[[package]]
 name = "target-lexicon"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5111,6 +5164,12 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 
 [[package]]
 name = "typeid"
@@ -5917,6 +5976,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xattr"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
+dependencies = [
+ "libc",
+ "rustix",
+]
+
+[[package]]
 name = "yasna"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6056,6 +6125,20 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"
@@ -6091,6 +6174,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "zip"
+version = "9.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+dependencies = [
+ "constant_time_eq",
+ "crc32fast",
+ "flate2",
+ "getrandom 0.4.3",
+ "indexmap 2.14.2",
+ "libc",
+ "memchr",
+ "nix",
+ "typed-path",
+ "windows-sys 0.61.2",
+ "zeroize",
+ "zopfli",
+]
+
+[[package]]
 name = "zlib-rs"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6101,6 +6204,18 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zopfli"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
+dependencies = [
+ "bumpalo",
+ "crc32fast",
+ "log",
+ "simd-adler32",
+]
 
 [[package]]
 name = "zstd"

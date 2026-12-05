@@ -401,22 +401,26 @@ def sign_target(
     version: str,
     sha256_hex: str,
     signing_key: str,
+    member: str | None = None,
 ) -> str:
     """Invoke `reborn update sign` passing REBORN_SIGNING_KEY only via environment."""
     env = os.environ.copy()
     env["REBORN_SIGNING_KEY"] = signing_key
+    cmd = [
+        str(reborn_bin),
+        "update",
+        "sign",
+        "--target",
+        target_key,
+        "--version",
+        version,
+        "--sha256",
+        sha256_hex,
+    ]
+    if member is not None:
+        cmd.extend(["--member", member])
     proc = subprocess.run(
-        [
-            str(reborn_bin),
-            "update",
-            "sign",
-            "--target",
-            target_key,
-            "--version",
-            version,
-            "--sha256",
-            sha256_hex,
-        ],
+        cmd,
         capture_output=True,
         text=True,
         env=env,
@@ -586,21 +590,44 @@ def assemble_release(
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # 6. Copy the 9 auto-updater files (exact names expected by crates/updater).
-    updater_specs: list[tuple[str, Path, str]] = [
-        ("linux-x86_64-cli", cli_x64, "reborn-linux-x86_64"),
-        ("linux-aarch64-cli", cli_arm64, "reborn-linux-aarch64"),
-        ("windows-x86_64-cli", cli_win, "reborn-windows-x86_64.exe"),
-        ("linux-x86_64-coordinator", coord_x64, "reborn-coordinator-linux-x86_64"),
-        ("linux-aarch64-coordinator", coord_arm64, "reborn-coordinator-linux-aarch64"),
-        ("windows-x86_64-coordinator", coord_win, "reborn-coordinator-windows-x86_64.exe"),
-        ("linux-x86_64-appimage", appimage_x64, "reborn-desktop-linux-x86_64.AppImage"),
-        ("linux-aarch64-appimage", appimage_arm64, "reborn-desktop-linux-aarch64.AppImage"),
-        ("windows-x86_64-nsis", nsis_win, "reborn-desktop-windows-x86_64-setup.exe"),
-    ]
+    # 6. Assemble the 12 versioned release assets (zero duplicate aliases or loose binaries).
+    cli_linux_x64_name = f"reborn-cli_{version}_linux-x64.tar.gz"
+    cli_linux_arm64_name = f"reborn-cli_{version}_linux-arm64.tar.gz"
+    cli_win_x64_name = f"reborn-cli_{version}_windows-x64.zip"
+    cli_macos_arm64_name = f"reborn-cli_{version}_macos-arm64.tar.gz"
+    cli_macos_x64_name = f"reborn-cli_{version}_macos-x64.tar.gz"
 
+    desktop_linux_x64_appimage = f"reborn-desktop_{version}_linux-x64.AppImage"
+    desktop_linux_x64_deb = f"reborn-desktop_{version}_linux-x64.deb"
+    desktop_linux_arm64_appimage = f"reborn-desktop_{version}_linux-arm64.AppImage"
+    desktop_linux_arm64_deb = f"reborn-desktop_{version}_linux-arm64.deb"
+    desktop_macos_arm64_dmg = f"reborn-desktop_{version}_macos-arm64.dmg"
+    desktop_macos_x64_dmg = f"reborn-desktop_{version}_macos-x64.dmg"
+    desktop_win_x64_nsis = f"reborn-desktop_{version}_windows-x64-setup.exe"
+
+    create_cli_tar_gz(output_dir / cli_linux_x64_name, cli_x64, coord_x64)
+    create_cli_tar_gz(output_dir / cli_linux_arm64_name, cli_arm64, coord_arm64)
+    create_cli_zip(output_dir / cli_win_x64_name, cli_win, coord_win)
+    shutil.copy2(macos_cli_arm64, output_dir / cli_macos_arm64_name)
+    shutil.copy2(macos_cli_x64, output_dir / cli_macos_x64_name)
+
+    shutil.copy2(appimage_x64, output_dir / desktop_linux_x64_appimage)
+    shutil.copy2(deb_x64, output_dir / desktop_linux_x64_deb)
+    shutil.copy2(appimage_arm64, output_dir / desktop_linux_arm64_appimage)
+    shutil.copy2(deb_arm64, output_dir / desktop_linux_arm64_deb)
+    shutil.copy2(macos_dmg_arm64, output_dir / desktop_macos_arm64_dmg)
+    shutil.copy2(macos_dmg_x64, output_dir / desktop_macos_x64_dmg)
+    shutil.copy2(nsis_win, output_dir / desktop_win_x64_nsis)
+
+    # 7. Build latest.json pointing directly at the versioned release assets.
+    #    - `targets`: direct executable/installer files (Desktop AppImage & NSIS;
+    #      compatible with every updater since v0.1.15).
+    #    - `archives`: `.tar.gz`/`.zip` bundles for CLI & coordinator (consumed
+    #      by v0.1.18+ updaters; ignored by older updaters so they never
+    #      overwrite a binary with an archive).
     base_url = f"https://github.com/{github_repo}/releases/download/{release_tag}"
     targets: dict[str, dict[str, str]] = {}
+    archives: dict[str, dict[str, str]] = {}
 
     if not signing_key:
         print(
@@ -608,12 +635,22 @@ def assemble_release(
             file=sys.stderr,
         )
 
-    for target_key, src_path, dst_name in updater_specs:
-        dst_path = output_dir / dst_name
-        shutil.copy2(src_path, dst_path)
-        digest = sha256_file(dst_path)
+    sha_cache: dict[str, str] = {}
+
+    def asset_sha(asset_name: str) -> str:
+        if asset_name not in sha_cache:
+            sha_cache[asset_name] = sha256_file(output_dir / asset_name)
+        return sha_cache[asset_name]
+
+    direct_specs: list[tuple[str, str]] = [
+        ("linux-x86_64-appimage", desktop_linux_x64_appimage),
+        ("linux-aarch64-appimage", desktop_linux_arm64_appimage),
+        ("windows-x86_64-nsis", desktop_win_x64_nsis),
+    ]
+    for target_key, asset_name in direct_specs:
+        digest = asset_sha(asset_name)
         entry: dict[str, str] = {
-            "url": f"{base_url}/{dst_name}",
+            "url": f"{base_url}/{asset_name}",
             "sha256": digest,
         }
         if signing_key:
@@ -622,39 +659,30 @@ def assemble_release(
             )
         targets[target_key] = entry
 
-    # 7. Assemble the 12 human-downloadable versioned assets (matching v0.1.14).
-    create_cli_tar_gz(
-        output_dir / f"reborn-cli_{version}_linux-x64.tar.gz", cli_x64, coord_x64
-    )
-    create_cli_tar_gz(
-        output_dir / f"reborn-cli_{version}_linux-arm64.tar.gz", cli_arm64, coord_arm64
-    )
-    create_cli_zip(
-        output_dir / f"reborn-cli_{version}_windows-x64.zip", cli_win, coord_win
-    )
-    shutil.copy2(
-        macos_cli_arm64, output_dir / f"reborn-cli_{version}_macos-arm64.tar.gz"
-    )
-    shutil.copy2(macos_cli_x64, output_dir / f"reborn-cli_{version}_macos-x64.tar.gz")
-
-    shutil.copy2(
-        output_dir / "reborn-desktop-linux-x86_64.AppImage",
-        output_dir / f"reborn-desktop_{version}_linux-x64.AppImage",
-    )
-    shutil.copy2(deb_x64, output_dir / f"reborn-desktop_{version}_linux-x64.deb")
-    shutil.copy2(
-        output_dir / "reborn-desktop-linux-aarch64.AppImage",
-        output_dir / f"reborn-desktop_{version}_linux-arm64.AppImage",
-    )
-    shutil.copy2(deb_arm64, output_dir / f"reborn-desktop_{version}_linux-arm64.deb")
-    shutil.copy2(
-        macos_dmg_arm64, output_dir / f"reborn-desktop_{version}_macos-arm64.dmg"
-    )
-    shutil.copy2(macos_dmg_x64, output_dir / f"reborn-desktop_{version}_macos-x64.dmg")
-    shutil.copy2(
-        output_dir / "reborn-desktop-windows-x86_64-setup.exe",
-        output_dir / f"reborn-desktop_{version}_windows-x64-setup.exe",
-    )
+    archive_specs: list[tuple[str, str, str]] = [
+        ("linux-x86_64-cli", cli_linux_x64_name, "reborn"),
+        ("linux-x86_64-coordinator", cli_linux_x64_name, "reborn-coordinator"),
+        ("linux-aarch64-cli", cli_linux_arm64_name, "reborn"),
+        ("linux-aarch64-coordinator", cli_linux_arm64_name, "reborn-coordinator"),
+        ("windows-x86_64-cli", cli_win_x64_name, "reborn.exe"),
+        ("windows-x86_64-coordinator", cli_win_x64_name, "reborn-coordinator.exe"),
+        ("macos-aarch64-cli", cli_macos_arm64_name, "reborn"),
+        ("macos-aarch64-coordinator", cli_macos_arm64_name, "reborn-coordinator"),
+        ("macos-x86_64-cli", cli_macos_x64_name, "reborn"),
+        ("macos-x86_64-coordinator", cli_macos_x64_name, "reborn-coordinator"),
+    ]
+    for target_key, asset_name, member in archive_specs:
+        digest = asset_sha(asset_name)
+        entry = {
+            "url": f"{base_url}/{asset_name}",
+            "sha256": digest,
+            "member": member,
+        }
+        if signing_key:
+            entry["signature"] = sign_target(
+                cli_x64, target_key, version, digest, signing_key, member=member
+            )
+        archives[target_key] = entry
 
     # 8. Write latest.json.
     manifest = {
@@ -663,6 +691,7 @@ def assemble_release(
         or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "release_url": f"https://github.com/{github_repo}/releases/tag/{release_tag}",
         "targets": targets,
+        "archives": archives,
     }
     (output_dir / "latest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
@@ -675,33 +704,22 @@ def assemble_release(
     sums_lines = [f"{sha256_file(output_dir / name)}  {name}\n" for name in sum_files]
     (output_dir / "SHA256SUMS.txt").write_text("".join(sums_lines), encoding="utf-8")
 
-    # 10. Final completeness assertion: exact set of 23 release files.
+    # 10. Final completeness assertion: exact set of 14 release files.
     expected_files = {
         "latest.json",
         "SHA256SUMS.txt",
-        # 9 auto-updater assets
-        "reborn-linux-x86_64",
-        "reborn-linux-aarch64",
-        "reborn-windows-x86_64.exe",
-        "reborn-coordinator-linux-x86_64",
-        "reborn-coordinator-linux-aarch64",
-        "reborn-coordinator-windows-x86_64.exe",
-        "reborn-desktop-linux-x86_64.AppImage",
-        "reborn-desktop-linux-aarch64.AppImage",
-        "reborn-desktop-windows-x86_64-setup.exe",
-        # 12 versioned release assets (v0.1.14 parity)
-        f"reborn-cli_{version}_linux-arm64.tar.gz",
-        f"reborn-cli_{version}_linux-x64.tar.gz",
-        f"reborn-cli_{version}_macos-arm64.tar.gz",
-        f"reborn-cli_{version}_macos-x64.tar.gz",
-        f"reborn-cli_{version}_windows-x64.zip",
-        f"reborn-desktop_{version}_linux-arm64.AppImage",
-        f"reborn-desktop_{version}_linux-arm64.deb",
-        f"reborn-desktop_{version}_linux-x64.AppImage",
-        f"reborn-desktop_{version}_linux-x64.deb",
-        f"reborn-desktop_{version}_macos-arm64.dmg",
-        f"reborn-desktop_{version}_macos-x64.dmg",
-        f"reborn-desktop_{version}_windows-x64-setup.exe",
+        cli_linux_arm64_name,
+        cli_linux_x64_name,
+        cli_macos_arm64_name,
+        cli_macos_x64_name,
+        cli_win_x64_name,
+        desktop_linux_arm64_appimage,
+        desktop_linux_arm64_deb,
+        desktop_linux_x64_appimage,
+        desktop_linux_x64_deb,
+        desktop_macos_arm64_dmg,
+        desktop_macos_x64_dmg,
+        desktop_win_x64_nsis,
     }
     actual_files = {p.name for p in output_dir.iterdir() if p.is_file()}
     if actual_files != expected_files:
@@ -775,10 +793,12 @@ def main(argv: list[str] | None = None) -> int:
                 github_ref_name=args.github_ref_name,
                 check_squashfs=True,
             )
-            signed = all("signature" in t for t in manifest["targets"].values())
+            signed = all("signature" in t for t in manifest["targets"].values()) and all(
+                "signature" in a for a in manifest["archives"].values()
+            )
             print(
                 f"OK: assembled release {manifest['version']} "
-                f"(23 files, 9 updater targets, ed25519_signed={signed})"
+                f"(14 files, 3 direct + 10 archive updater targets, ed25519_signed={signed})"
             )
             return 0
         raise ReleaseError(f"unknown command: {args.command}")

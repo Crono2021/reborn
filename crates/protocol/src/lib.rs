@@ -133,6 +133,13 @@ pub struct ClaimResponse {
     /// `CompleteRequest::nzb_xml`. Missing from older coordinators: defaults to false.
     #[serde(default)]
     pub accepts_par2_companions: bool,
+    /// True when the worker's app version is below the coordinator's minimum
+    /// required version, so no job was assigned until it updates.
+    #[serde(default)]
+    pub update_required: bool,
+    /// Minimum worker version required by the coordinator, when enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_worker_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -238,6 +245,9 @@ pub struct NetworkOverview {
     pub bytes_published_today: u64,
     /// Newest worker version the administrator recommends, if known.
     pub latest_worker_version: Option<String>,
+    /// Minimum worker version required to receive new jobs, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_worker_version: Option<String>,
 }
 
 /// Longest nick accepted, in characters (Telegram usernames are ≤ 32).
@@ -490,6 +500,12 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
     matches!((parse_version(candidate), parse_version(current)), (Some(a), Some(b)) if a > b)
 }
 
+/// True when `current` is a valid semver version greater than or equal to
+/// `minimum`. Unparseable `current` versions do not meet a valid `minimum`.
+pub fn version_meets_minimum(current: &str, minimum: &str) -> bool {
+    matches!((parse_version(current), parse_version(minimum)), (Some(cur), Some(min)) if cur >= min)
+}
+
 #[cfg(test)]
 mod version_tests {
     use super::*;
@@ -526,5 +542,10 @@ mod version_tests {
         assert!(is_newer_version("0.1.10", "0.1.9"));
         assert!(!is_newer_version("0.1.1", "0.1.1"));
         assert!(!is_newer_version("garbage", "0.1.0"));
+        assert!(version_meets_minimum("0.1.16", "0.1.15"));
+        assert!(version_meets_minimum("0.1.15", "0.1.15"));
+        assert!(!version_meets_minimum("0.1.14", "0.1.15"));
+        assert!(!version_meets_minimum("0", "0.1.15"));
+        assert!(!version_meets_minimum("garbage", "0.1.15"));
     }
 }

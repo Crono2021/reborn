@@ -385,6 +385,13 @@ CREATE INDEX catalog_size_sample ON catalog_files(size, sample_hash)
     WHERE sample_hash IS NOT NULL;
 CREATE INDEX catalog_nzb ON catalog_files(nzb_id);
 "#,
+    // Recent per-worker upload speed carried over from completed assignments
+    // so fast small files (finishing before the first heartbeat) still count
+    // toward live community speed while the worker is actively uploading.
+    r#"
+ALTER TABLE workers ADD COLUMN last_upload_bps INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workers ADD COLUMN last_upload_bps_at INTEGER;
+"#,
 ];
 
 mod external_nzb;
@@ -408,6 +415,8 @@ pub use tmdb::{MediaKey, WorkerActivity};
 
 /// Setting that hides the community view from workers (absent = shown).
 pub const KEY_COMMUNITY_HIDDEN: &str = "community_hidden";
+/// Setting that sets the minimum worker version allowed to claim new jobs.
+pub const KEY_MIN_WORKER_VERSION: &str = "min_worker_version";
 /// Ranking entries returned (the requester's own entry is added if lower).
 pub const RANKING_LIMIT: usize = 50;
 /// Online collaborators returned.
@@ -768,6 +777,16 @@ pub struct ClaimedAssignment {
     pub assignment: reborn_protocol::Assignment,
 }
 
+/// Outcome of a worker attempting to claim a job.
+pub enum ClaimOutcome {
+    Assigned(ClaimedAssignment),
+    Empty,
+    /// Worker is below the coordinator's configured `min_worker_version`.
+    Outdated {
+        min_version: String,
+    },
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -973,6 +992,13 @@ impl Store {
                     .map(|(_, v)| v)
             }
         };
+        let min_worker_version = c
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [KEY_MIN_WORKER_VERSION],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
         Ok(reborn_protocol::NetworkOverview {
             jobs_pending: q(
                 "SELECT COUNT(*) FROM jobs WHERE state IN ('pending','retrying')",
@@ -995,6 +1021,7 @@ impl Store {
                 &[&day_start],
             )?,
             latest_worker_version: latest,
+            min_worker_version,
         })
     }
 
@@ -1047,13 +1074,16 @@ impl Store {
             nick_key: Option<String>,
             status: String,
             online: bool,
+            last_upload_bps: u64,
+            last_upload_bps_at: Option<i64>,
         }
         let mut workers = vec![];
         let mut ranking: HashMap<String, (Option<String>, i64, u64, u64)> = HashMap::new();
         let (mut total_bytes, mut total_jobs) = (0u64, 0u64);
         {
             let mut st = c.prepare(
-                "SELECT id, nick, nick_key, status, last_seen, revoked, bytes_uploaded, jobs_completed
+                "SELECT id, nick, nick_key, status, last_seen, revoked, bytes_uploaded, jobs_completed,
+                        last_upload_bps, last_upload_bps_at
                  FROM workers",
             )?;
             let mut rows = st.query([])?;
@@ -1064,6 +1094,8 @@ impl Store {
                     nick_key: r.get(2)?,
                     status: r.get(3)?,
                     online: r.get::<_, i64>(5)? == 0 && r.get::<_, i64>(4)? > now - offline_after,
+                    last_upload_bps: to_u64(r.get(8)?),
+                    last_upload_bps_at: r.get(9)?,
                 };
                 let last_seen: i64 = r.get(4)?;
                 let (bytes, jobs) = (to_u64(r.get(6)?), to_u64(r.get(7)?));
@@ -1114,7 +1146,13 @@ impl Store {
         // Uploads in progress, with the speed measured between heartbeats
         // (a figure older than three heartbeats no longer counts).
         let fresh_after = now - 3 * self.settings.heartbeat_secs as i64;
-        let mut uploads: HashMap<String, (u64, Vec<(i64, ActiveUpload)>)> = HashMap::new();
+        #[derive(Default)]
+        struct WorkerUploads {
+            bps: u64,
+            fresh_claim: bool,
+            active: Vec<(i64, ActiveUpload)>,
+        }
+        let mut uploads: HashMap<String, WorkerUploads> = HashMap::new();
         let mut network_bps = 0u64;
         {
             let mut st = c.prepare(
@@ -1126,15 +1164,18 @@ impl Store {
             let mut rows = st.query([now])?;
             while let Some(r) = rows.next()? {
                 let worker: String = r.get(0)?;
-                let fresh = r
-                    .get::<_, Option<i64>>(2)?
-                    .is_some_and(|t| t >= fresh_after);
+                let last_hb: Option<i64> = r.get(2)?;
+                let assigned_at: i64 = r.get(6)?;
+                let fresh = last_hb.is_some_and(|t| t >= fresh_after);
                 let bps = if fresh { to_u64(r.get(1)?) } else { 0 };
                 network_bps = network_bps.saturating_add(bps);
                 let e = uploads.entry(worker).or_default();
-                e.0 = e.0.saturating_add(bps);
-                e.1.push((
-                    r.get(6)?,
+                e.bps = e.bps.saturating_add(bps);
+                if last_hb.is_none() && assigned_at >= fresh_after {
+                    e.fresh_claim = true;
+                }
+                e.active.push((
+                    assigned_at,
                     ActiveUpload {
                         title: r.get(3)?,
                         bytes_total: to_u64(r.get(4)?),
@@ -1157,7 +1198,22 @@ impl Store {
             if !w.online {
                 continue;
             }
-            let (bps, ups) = uploads.remove(&w.id).unwrap_or_default();
+            let WorkerUploads {
+                mut bps,
+                fresh_claim,
+                active: ups,
+            } = uploads.remove(&w.id).unwrap_or_default();
+            // Carry over speed from a recently completed upload while a freshly
+            // claimed job is waiting for its first heartbeat (small files often
+            // finish before the first heartbeat fires).
+            if bps == 0
+                && fresh_claim
+                && w.last_upload_bps > 0
+                && w.last_upload_bps_at.is_some_and(|t| t >= fresh_after)
+            {
+                bps = w.last_upload_bps;
+                network_bps = network_bps.saturating_add(bps);
+            }
             let (e, all_ups) = online.entry(online_key).or_insert_with(|| {
                 (
                     OnlineCollaborator {
@@ -2043,6 +2099,28 @@ impl Store {
         supports_hoster_source: bool,
         fresh_checkpoint: bool,
     ) -> Result<Option<ClaimedAssignment>, StoreError> {
+        match self.claim_for_worker(
+            worker_id,
+            now,
+            supports_nzb_source,
+            supports_hoster_source,
+            fresh_checkpoint,
+        )? {
+            ClaimOutcome::Assigned(a) => Ok(Some(a)),
+            ClaimOutcome::Empty | ClaimOutcome::Outdated { .. } => Ok(None),
+        }
+    }
+
+    /// Claims a job if the queue is active and the worker meets
+    /// `min_worker_version` (when configured).
+    pub fn claim_for_worker(
+        &self,
+        worker_id: &str,
+        now: i64,
+        supports_nzb_source: bool,
+        supports_hoster_source: bool,
+        fresh_checkpoint: bool,
+    ) -> Result<ClaimOutcome, StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Workers only report their status while they can't work, so a claim
@@ -2056,6 +2134,29 @@ impl Store {
                WHERE worker_id = ?1 AND state = 'active' AND expires_at > ?2)",
             params![worker_id, now],
         )?;
+        let min_version: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [KEY_MIN_WORKER_VERSION],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(min_ver) = min_version.filter(|v| reborn_protocol::parse_version(v).is_some()) {
+            let worker_ver: String = tx
+                .query_row(
+                    "SELECT app_version FROM workers WHERE id = ?1",
+                    [worker_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
+            if !reborn_protocol::version_meets_minimum(&worker_ver, &min_ver) {
+                tx.commit()?;
+                return Ok(ClaimOutcome::Outdated {
+                    min_version: min_ver,
+                });
+            }
+        }
         let paused = tx
             .query_row(
                 "SELECT value FROM settings WHERE key = 'queue_paused'",
@@ -2066,7 +2167,7 @@ impl Store {
             .is_some_and(|v| v == "1");
         if paused {
             tx.commit()?;
-            return Ok(None);
+            return Ok(ClaimOutcome::Empty);
         }
         // One active job per worker.
         let busy: i64 = tx.query_row(
@@ -2075,7 +2176,7 @@ impl Store {
             |r| r.get(0),
         )?;
         if busy > 0 {
-            return Ok(None);
+            return Ok(ClaimOutcome::Empty);
         }
         let job = Self::next_job(
             &tx,
@@ -2086,7 +2187,7 @@ impl Store {
         )?;
         let Some((job_id, link, attempts)) = job else {
             tx.commit()?;
-            return Ok(None);
+            return Ok(ClaimOutcome::Empty);
         };
         let replica_generation = tx.query_row(
             "SELECT replica_generation FROM jobs WHERE id = ?1",
@@ -2119,7 +2220,7 @@ impl Store {
             Some(&format!("attempt {attempt}")),
         );
         tx.commit()?;
-        Ok(Some(ClaimedAssignment {
+        Ok(ClaimOutcome::Assigned(ClaimedAssignment {
             assignment: reborn_protocol::Assignment {
                 job_id,
                 assignment_id,
@@ -2689,9 +2790,26 @@ impl Store {
                 ],
             )?;
             }
+            let uploaded_i64 = saturating_i64(req.bytes_uploaded);
             tx.execute(
-                "UPDATE assignments SET state = 'completed', ended_at = ?2, completed_nzb_id = ?3 WHERE id = ?1",
-                params![req.assignment_id, now, nzb_id],
+                "UPDATE assignments
+                 SET state = 'completed',
+                     ended_at = ?2,
+                     completed_nzb_id = ?3,
+                     upload_bps = CASE
+                         WHEN last_heartbeat IS NOT NULL AND hb_bytes_uploaded IS NULL THEN upload_bps
+                         WHEN ?2 > COALESCE(last_heartbeat, assigned_at)
+                              AND ?4 > COALESCE(hb_bytes_uploaded, 0)
+                             THEN (?4 - COALESCE(hb_bytes_uploaded, 0)) / (?2 - COALESCE(last_heartbeat, assigned_at))
+                         ELSE upload_bps END,
+                     hb_bytes_uploaded = ?4
+                 WHERE id = ?1",
+                params![req.assignment_id, now, nzb_id, uploaded_i64],
+            )?;
+            let completed_bps: i64 = tx.query_row(
+                "SELECT upload_bps FROM assignments WHERE id = ?1",
+                [&req.assignment_id],
+                |r| r.get(0),
             )?;
             // Display title: the main (largest) file, unless a heartbeat set one.
             let title = req
@@ -2707,8 +2825,17 @@ impl Store {
         )?;
             tx.execute(
             "UPDATE workers SET jobs_completed = jobs_completed + 1, bytes_downloaded = bytes_downloaded + ?2,
-                bytes_uploaded = bytes_uploaded + ?3, status = 'available' WHERE id = ?1",
-            params![worker_id, req.bytes_downloaded as i64, req.bytes_uploaded as i64],
+                bytes_uploaded = bytes_uploaded + ?3, status = 'available',
+                last_upload_bps = CASE WHEN ?4 > 0 THEN ?4 ELSE last_upload_bps END,
+                last_upload_bps_at = CASE WHEN ?4 > 0 THEN ?5 ELSE last_upload_bps_at END
+             WHERE id = ?1",
+            params![
+                worker_id,
+                req.bytes_downloaded as i64,
+                req.bytes_uploaded as i64,
+                completed_bps,
+                now,
+            ],
         )?;
             Self::event(
                 &tx,

@@ -2,9 +2,28 @@ import { CloudUpload, Monitor, Users } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import EnrollCard from "../components/EnrollCard";
-import { Button, Card, Chip, EmptyState, Poster, Progress, Status, cn, formatBytes, formatSpeed } from "../components/ui";
+import { Button, Card, Chip, EmptyState, Notice, Poster, Progress, Status, cn, formatBytes, formatSpeed } from "../components/ui";
 import { api, type Worker } from "../lib/api";
 import { ago, episodeCode, stateTone } from "../lib/format";
+
+function parseVer(v: string): [number, number, number] | null {
+  const core = v.trim().replace(/^v/, "").split(/[-+]/)[0] ?? "";
+  const parts = core.split(".");
+  if (parts.length !== 3) return null;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
+  return nums.every((n) => Number.isFinite(n)) ? [nums[0]!, nums[1]!, nums[2]!] : null;
+}
+
+function isBelowMin(current: string, min: string | null | undefined): boolean {
+  if (!min) return false;
+  const m = parseVer(min);
+  if (!m) return false;
+  const c = parseVer(current);
+  if (!c) return true;
+  if (c[0] !== m[0]) return c[0] < m[0];
+  if (c[1] !== m[1]) return c[1] < m[1];
+  return c[2] < m[2];
+}
 
 const AVATAR_TONES = ["bg-accent-soft text-accent", "bg-good-soft text-good", "bg-warn-soft text-warn", "bg-info-soft text-info", "bg-bad-soft text-bad"];
 
@@ -14,13 +33,14 @@ function avatarTone(s: string): string {
   return AVATAR_TONES[h % AVATAR_TONES.length]!;
 }
 
-function Person({ w, reload }: { w: Worker; reload: () => void }) {
+function Person({ w, minVersion, reload }: { w: Worker; minVersion: string | null; reload: () => void }) {
   const { t, i18n } = useTranslation();
   const who = w.nick ?? w.name;
   const cur = w.current;
   const pct = cur && cur.bytes_total > 0 ? (100 * cur.bytes_confirmed) / cur.bytes_total : 0;
   const curTitle = cur ? (cur.tmdb?.title ?? cur.title ?? (cur.tmdb_id ? `TMDB ${cur.tmdb_id}` : "…")) : "";
   const online = !w.revoked && w.status !== "disconnected";
+  const outdated = !w.revoked && isBelowMin(w.app_version, minVersion);
   return (
     <Card className={cn("flex flex-col gap-4 p-4 sm:flex-row sm:items-center", !online && "opacity-70")}>
       <div className="flex min-w-0 items-center gap-3 sm:w-52">
@@ -34,7 +54,7 @@ function Person({ w, reload }: { w: Worker; reload: () => void }) {
             <Monitor size={12} /> {w.nick ? `${w.name} · ` : ""}
             {w.platform} · v{w.app_version}
           </div>
-          <div className="mt-1">
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
             {w.revoked ? (
               <Status tone="bad">{t("workers.revoked")}</Status>
             ) : (
@@ -42,6 +62,7 @@ function Person({ w, reload }: { w: Worker; reload: () => void }) {
                 {t(`states.${w.status}`, w.status)}
               </Status>
             )}
+            {outdated && minVersion && <Chip tone="warn">{t("workers.outdated", { min: minVersion.replace(/^v/, "") })}</Chip>}
           </div>
         </div>
       </div>
@@ -96,8 +117,13 @@ function Person({ w, reload }: { w: Worker; reload: () => void }) {
 export default function Workers() {
   const { t } = useTranslation();
   const [workers, setWorkers] = useState<Worker[] | null>(null);
+  const [minVersion, setMinVersion] = useState<string | null>(null);
   const [inviting, setInviting] = useState(false);
-  const load = () => api.workers().then((r) => setWorkers(r.workers));
+  const load = () =>
+    api.workers().then((r) => {
+      setWorkers(r.workers);
+      setMinVersion(r.min_worker_version ?? null);
+    });
   useEffect(() => {
     load();
     const i = setInterval(load, 10000);
@@ -108,6 +134,9 @@ export default function Workers() {
     const on = (w: Worker) => (!w.revoked && w.status !== "disconnected" ? 1 : 0);
     return on(b) - on(a) || (b.current ? 1 : 0) - (a.current ? 1 : 0) || b.last_seen - a.last_seen;
   });
+  const outdatedOnline = minVersion
+    ? (workers ?? []).filter((w) => !w.revoked && w.status !== "disconnected" && isBelowMin(w.app_version, minVersion)).length
+    : 0;
   return (
     <div className="space-y-4">
       <div className="flex">
@@ -116,6 +145,11 @@ export default function Workers() {
         </Button>
       </div>
       {inviting && <EnrollCard title={t("workers.invite")} />}
+      {outdatedOnline > 0 && minVersion && (
+        <Notice tone="info">
+          {t("workers.outdatedNotice", { count: outdatedOnline, min: minVersion.replace(/^v/, "") })}
+        </Notice>
+      )}
       {workers && workers.length === 0 ? (
         <Card>
           <EmptyState icon={Users} title={t("workers.empty")} />
@@ -123,7 +157,7 @@ export default function Workers() {
       ) : (
         <div className="space-y-2">
           {sorted.map((w) => (
-            <Person key={w.id} w={w} reload={load} />
+            <Person key={w.id} w={w} minVersion={minVersion} reload={load} />
           ))}
         </div>
       )}

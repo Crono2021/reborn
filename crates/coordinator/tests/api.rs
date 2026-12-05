@@ -664,3 +664,149 @@ async fn community_view_over_http() {
         .unwrap();
     assert!(last_seen().await > before);
 }
+
+#[tokio::test]
+async fn min_worker_version_blocks_outdated_workers() {
+    let s = start().await;
+    let c = client();
+    let (session, csrf) = login(&c, &s.base).await;
+    let admin_post = |p: &str| {
+        c.post(format!("{}/api/v1/admin{p}", s.base))
+            .header("cookie", &session)
+            .header("x-csrf-token", &csrf)
+    };
+    let admin_get = |p: &str| {
+        c.get(format!("{}/api/v1/admin{p}", s.base))
+            .header("cookie", &session)
+    };
+
+    // Invalid minimum version is rejected.
+    let bad = admin_post("/settings")
+        .json(&json!({"min_worker_version": "not-a-version"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // Configure minimum required worker version 0.1.15.
+    let ok = admin_post("/settings")
+        .json(&json!({"min_worker_version": "0.1.15"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 204);
+
+    // Register an outdated worker (0.1.14) and an up-to-date worker (0.1.16).
+    let mut tokens = Vec::new();
+    for (name, ver) in [("old", "0.1.14"), ("new", "0.1.16")] {
+        let enr: Value = admin_post("/enrollment-tokens")
+            .json(&json!({"label": name}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let reg: Value = c
+            .post(format!("{}/api/v1/worker/register", s.base))
+            .json(&json!({
+                "protocol_version": 1,
+                "enrollment_token": enr["enrollment_token"],
+                "worker_name": name,
+                "platform": "test",
+                "app_version": ver,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        tokens.push(reg["worker_token"].as_str().unwrap().to_string());
+    }
+
+    // Queue a job.
+    admin_post("/jobs/import")
+        .json(&json!({"kind": "movie", "text": "99,https://hoster.example/minver,0,1080p,spa"}))
+        .send()
+        .await
+        .unwrap();
+
+    // Outdated worker gets no assignment and update_required = true.
+    let old_claim: Value = c
+        .post(format!("{}/api/v1/worker/claim", s.base))
+        .header("user-agent", "reborn/0.1.14")
+        .bearer_auth(&tokens[0])
+        .json(&json!({"protocol_version": 1}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(old_claim["assignment"].is_null());
+    assert_eq!(old_claim["update_required"], true);
+    assert_eq!(old_claim["min_worker_version"], "0.1.15");
+    assert_eq!(old_claim["retry_after_secs"], 300);
+
+    // Overview and admin endpoints expose min_worker_version.
+    let ov: Value = c
+        .get(format!("{}/api/v1/worker/overview", s.base))
+        .bearer_auth(&tokens[0])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov["min_worker_version"], "0.1.15");
+
+    let workers_res: Value = admin_get("/workers")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(workers_res["min_worker_version"], "0.1.15");
+
+    // Up-to-date worker claims the job normally.
+    let new_claim: Value = c
+        .post(format!("{}/api/v1/worker/claim", s.base))
+        .header("user-agent", "reborn/0.1.16")
+        .bearer_auth(&tokens[1])
+        .json(&json!({"protocol_version": 1}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(new_claim["assignment"].is_object());
+    assert_eq!(new_claim["update_required"], false);
+
+    // Clearing min_worker_version unblocks the older worker.
+    admin_post("/settings")
+        .json(&json!({"min_worker_version": ""}))
+        .send()
+        .await
+        .unwrap();
+    admin_post("/jobs/import")
+        .json(&json!({"kind": "movie", "text": "100,https://hoster.example/minver2,0,1080p,spa"}))
+        .send()
+        .await
+        .unwrap();
+    let unblocked: Value = c
+        .post(format!("{}/api/v1/worker/claim", s.base))
+        .header("user-agent", "reborn/0.1.14")
+        .bearer_auth(&tokens[0])
+        .json(&json!({"protocol_version": 1}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(unblocked["assignment"].is_object());
+    assert_eq!(unblocked["update_required"], false);
+}

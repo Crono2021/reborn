@@ -8,6 +8,7 @@ use reborn_core::Secret;
 use reborn_transfer::ProgressSnapshot;
 use serde::Serialize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +25,8 @@ pub struct LocalService {
     operations: Mutex<Lifecycle>,
     worker_observer: Arc<Mutex<Option<Arc<RunObserver>>>>,
     worker_error: Arc<Mutex<Option<String>>>,
+    worker_loop_running: Arc<AtomicBool>,
+    worker_parked: Arc<AtomicBool>,
     updater: Arc<reborn_updater::Updater>,
     updater_stop: CancellationToken,
 }
@@ -106,6 +109,8 @@ impl LocalService {
             operations: Mutex::default(),
             worker_observer: Arc::default(),
             worker_error: Arc::default(),
+            worker_loop_running: Arc::new(AtomicBool::new(false)),
+            worker_parked: Arc::new(AtomicBool::new(false)),
             updater,
             updater_stop: CancellationToken::new(),
         })
@@ -123,9 +128,10 @@ impl LocalService {
         let mut lifecycle = self.operations.lock().await;
         if !lifecycle.updater_started && !lifecycle.closed {
             lifecycle.updater_started = true;
-            let observer = Arc::clone(&self.worker_observer);
+            let loop_running = Arc::clone(&self.worker_loop_running);
+            let parked = Arc::clone(&self.worker_parked);
             self.updater.spawn_auto_loop(
-                move || observer.try_lock().is_ok_and(|g| g.is_none()),
+                move || !loop_running.load(Ordering::Acquire) || parked.load(Ordering::Acquire),
                 self.updater_stop.clone(),
             );
         }
@@ -172,14 +178,31 @@ impl LocalService {
         *self.worker_error.lock().await = None;
         let obs = Arc::clone(&self.worker_observer);
         let werr = Arc::clone(&self.worker_error);
+        let loop_running = Arc::clone(&self.worker_loop_running);
+        let parked = Arc::clone(&self.worker_parked);
         let task_stop = stop.clone();
+        let updates = coordinated::UpdateHooks {
+            ready: Some(self.updater.update_ready_flag()),
+            parked: Some(Arc::clone(&parked)),
+            wake: Some(self.updater.wake_handle()),
+        };
+        loop_running.store(true, Ordering::Release);
         let task = tokio::spawn(async move {
-            let result = coordinated::run_loop(
+            struct RunningGuard(Arc<AtomicBool>, Arc<AtomicBool>);
+            impl Drop for RunningGuard {
+                fn drop(&mut self) {
+                    self.1.store(false, Ordering::Release);
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = RunningGuard(loop_running, parked);
+            let result = coordinated::run_loop_with_updates(
                 ctx,
                 client,
                 task_stop,
                 Default::default(),
                 Some(Arc::clone(&obs)),
+                updates,
             )
             .await;
             *obs.lock().await = None;
@@ -337,6 +360,10 @@ impl LocalService {
             } else {
                 crate::status::update_available(status.network.as_ref())
             },
+            update_required_version: crate::status::update_required(
+                status.update_required_version.as_deref(),
+                status.network.as_ref(),
+            ),
             update_status: self.updater.status(),
             status,
             app_version: crate::status::APP_VERSION,
@@ -602,6 +629,7 @@ pub struct Overview {
     status: crate::status::StatusSnapshot,
     app_version: &'static str,
     update_available: Option<String>,
+    update_required_version: Option<String>,
     update_status: reborn_updater::UpdateStatus,
     /// Usenet accounts with what each is used for.
     usenet_accounts: Vec<AccountView>,
