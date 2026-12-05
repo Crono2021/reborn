@@ -107,6 +107,19 @@ pub struct TitleInfo {
     /// Movie runtime in minutes when provided by `/movie/{id}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_mins: Option<i64>,
+    /// Full release date (`YYYY-MM-DD`): a film's premiere or a series' first
+    /// air date. Feeds the public "new releases" list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
+}
+
+/// What is cached for a series episode.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct EpisodeInfo {
+    /// `None` when TMDB has the episode but no name.
+    pub name: Option<String>,
+    /// Air date (`YYYY-MM-DD`), when TMDB has one.
+    pub air_date: Option<String>,
 }
 
 /// Only `/name.ext` paths with safe characters are kept: the panel turns them
@@ -147,6 +160,25 @@ fn clean_text(s: &str, max: usize) -> Option<String> {
     Some(format!("{}…", cut.trim_end_matches([',', '.', ';', ':'])))
 }
 
+/// A TMDB date (`YYYY-MM-DD`), checked; empty or malformed dates are dropped.
+pub fn clean_date(date: &str) -> Option<String> {
+    let d = date.trim();
+    let b = d.as_bytes();
+    let shape = b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
+    if !shape {
+        return None;
+    }
+    year_of(d)?;
+    let month: u32 = d[5..7].parse().ok()?;
+    let day: u32 = d[8..10].parse().ok()?;
+    ((1..=12).contains(&month) && (1..=31).contains(&day)).then(|| d.to_string())
+}
+
 fn year_of(date: &str) -> Option<i32> {
     date.get(..4)?
         .parse()
@@ -181,7 +213,15 @@ fn parse_title(kind: Kind, v: &serde_json::Value) -> Result<TitleInfo, TmdbError
             .and_then(|o| clean_text(o, MAX_OVERVIEW)),
         poster_path: v["poster_path"].as_str().and_then(clean_poster_path),
         runtime_mins,
+        release_date: v[date].as_str().and_then(clean_date),
     })
+}
+
+fn parse_episode(v: &serde_json::Value) -> EpisodeInfo {
+    EpisodeInfo {
+        name: v["name"].as_str().and_then(|n| clean_text(n, MAX_TITLE)),
+        air_date: v["air_date"].as_str().and_then(clean_date),
+    }
 }
 
 pub struct TmdbClient {
@@ -309,18 +349,18 @@ impl TmdbClient {
         parse_title(kind, &self.get(key, &path).await?)
     }
 
-    /// Name of a series episode (`None` if TMDB has none).
-    pub async fn episode_name(
+    /// Name and air date of a series episode.
+    pub async fn episode(
         &self,
         key: &Secret,
         id: i64,
         season: i64,
         episode: i64,
-    ) -> Result<Option<String>, TmdbError> {
+    ) -> Result<EpisodeInfo, TmdbError> {
         let v = self
             .get(key, &format!("/tv/{id}/season/{season}/episode/{episode}"))
             .await?;
-        Ok(v["name"].as_str().and_then(|n| clean_text(n, MAX_TITLE)))
+        Ok(parse_episode(&v))
     }
 
     /// Checks the key with a cheap request.
@@ -423,8 +463,7 @@ pub enum Wanted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fetched {
     Title(TitleInfo),
-    /// Episode name (`None` when TMDB has the episode but no name).
-    Episode(Option<String>),
+    Episode(EpisodeInfo),
     NotFound,
     /// Transient failure: retried after a back-off.
     Failed,
@@ -459,7 +498,7 @@ pub async fn fill_pending(
                 season,
                 episode,
             } => client
-                .episode_name(&key, id, season, episode)
+                .episode(&key, id, season, episode)
                 .await
                 .map(Fetched::Episode),
         };
@@ -588,6 +627,7 @@ mod tests {
         assert_eq!(m.year, Some(1979));
         assert_eq!(m.overview.as_deref(), Some("Una nave comercial…"));
         assert!(m.poster_path.is_some());
+        assert_eq!(m.release_date.as_deref(), Some("1979-05-25"));
         let s = parse_title(
             Kind::Series,
             &json!({"name": "", "original_name": "Dark", "first_air_date": "", "poster_path": null}),
@@ -597,6 +637,7 @@ mod tests {
             (s.title.as_str(), s.year, s.poster_path),
             ("Dark", None, None)
         );
+        assert_eq!(s.release_date, None);
         assert!(parse_title(Kind::Movie, &json!({})).is_err());
         let long = parse_title(
             Kind::Movie,
@@ -608,6 +649,33 @@ mod tests {
         assert!(
             long.chars().count() <= MAX_OVERVIEW + 1 && long.ends_with('…'),
             "{long}"
+        );
+    }
+
+    #[test]
+    fn dates_are_checked() {
+        assert_eq!(clean_date("2024-02-29").as_deref(), Some("2024-02-29"));
+        assert_eq!(clean_date(" 2024-12-05 ").as_deref(), Some("2024-12-05"));
+        for bad in [
+            "",
+            "2024",
+            "2024-13-01",
+            "2024-00-10",
+            "2024-01-32",
+            "24-01-01x",
+            "2024/01/01",
+            "1500-01-01",
+        ] {
+            assert_eq!(clean_date(bad), None, "{bad}");
+        }
+        let e = parse_episode(&json!({"name": "Piloto", "air_date": "2017-12-01"}));
+        assert_eq!(
+            (e.name.as_deref(), e.air_date.as_deref()),
+            (Some("Piloto"), Some("2017-12-01"))
+        );
+        assert_eq!(
+            parse_episode(&json!({"air_date": null})),
+            EpisodeInfo::default()
         );
     }
 }

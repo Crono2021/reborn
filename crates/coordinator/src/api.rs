@@ -52,6 +52,8 @@ pub struct AppState {
     limiter: RateLimiter,
     /// Stricter per-IP limit for the open Newznab API (`GET /api`).
     public_limiter: RateLimiter,
+    /// Downloads already counted today, for "popular" (see [`GrabSeen`]).
+    grab_seen: GrabSeen,
     login_failures: RateLimiter,
     /// Failed logins from all addresses (defence against IP rotation).
     login_failures_global: Mutex<(Instant, u32)>,
@@ -108,6 +110,36 @@ impl RateLimiter {
         let m = self.map.lock().unwrap();
         m.get(&ip)
             .is_some_and(|(t, n)| t.elapsed() < self.window && *n >= self.max)
+    }
+}
+
+/// Counts at most one download per address, NZB and UTC day, so one client
+/// cannot push a title up the "popular" list. Kept in memory only (never
+/// stored) and forgotten at the end of the day.
+struct GrabSeen {
+    seen: Mutex<(i64, std::collections::HashSet<(IpAddr, String)>)>,
+}
+
+/// Distinct downloads remembered per day; past it nothing more is counted.
+const GRAB_SEEN_MAX: usize = 200_000;
+
+impl GrabSeen {
+    fn new() -> Self {
+        Self {
+            seen: Mutex::new((i64::MIN, std::collections::HashSet::new())),
+        }
+    }
+    /// Whether this download is the first of the day from `ip` for `nzb_id`.
+    fn first(&self, ip: IpAddr, nzb_id: &str, now: i64) -> bool {
+        let day = crate::store::public_day(now);
+        let mut g = self.seen.lock().unwrap();
+        if g.0 != day {
+            *g = (day, std::collections::HashSet::new());
+        }
+        if g.1.len() >= GRAB_SEEN_MAX {
+            return false;
+        }
+        g.1.insert((ip, nzb_id.to_string()))
     }
 }
 
@@ -1624,6 +1656,129 @@ fn xml(status: StatusCode, body: String) -> Response {
         .into_response()
 }
 
+#[derive(Deserialize)]
+struct PublicListParams {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    limit: Option<String>,
+    offset: Option<String>,
+}
+
+/// Default and largest page of the public lists.
+const PUBLIC_LIST_DEFAULT: i64 = 20;
+const PUBLIC_LIST_MAX: i64 = 100;
+
+fn public_json(status: StatusCode, v: serde_json::Value) -> Response {
+    (
+        status,
+        [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
+        Json(v),
+    )
+        .into_response()
+}
+
+/// `GET /api/v1/public/catalog/{recent|new|popular}?type=movie|series`:
+/// open, read-only rows of films or series for streaming clients (see
+/// [`crate::store::ListKind`]). Shares the Newznab API's per-IP limit.
+async fn public_catalog_list(
+    State(st): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(list): Path<String>,
+    Query(p): Query<PublicListParams>,
+) -> Response {
+    use crate::media::Kind;
+    use crate::store::{ListKind, ListQuery};
+    let ip = client_ip(&st, &headers, peer);
+    if !st.public_limiter.hit(ip) {
+        let mut r = public_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({"error": "request limit reached", "code": "rate_limited"}),
+        );
+        r.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return r;
+    }
+    let bad = |msg: &str| {
+        public_json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": msg, "code": "invalid"}),
+        )
+    };
+    let Some(list) = ListKind::parse(&list) else {
+        return public_json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error": "unknown list (recent, new, popular)", "code": "not_found"}),
+        );
+    };
+    let kind = match p.kind.as_deref().map(str::trim) {
+        Some("movie" | "movies") => Kind::Movie,
+        Some("series" | "tv") => Kind::Series,
+        _ => return bad("type must be movie or series"),
+    };
+    let number = |v: Option<&str>, default: i64| -> Option<i64> {
+        match v.map(str::trim).filter(|v| !v.is_empty()) {
+            None => Some(default),
+            Some(v) => v.parse::<i64>().ok().filter(|n| *n >= 0),
+        }
+    };
+    let Some(limit) = number(p.limit.as_deref(), PUBLIC_LIST_DEFAULT) else {
+        return bad("limit must be a non-negative number");
+    };
+    let Some(offset) = number(p.offset.as_deref(), 0) else {
+        return bad("offset must be a non-negative number");
+    };
+    let q = ListQuery {
+        list,
+        kind,
+        limit: limit.min(PUBLIC_LIST_MAX),
+        offset,
+    };
+    let limit = q.limit;
+    match st.store.run(move |s| s.public_list(&q, now())).await {
+        Ok((items, total)) => {
+            let items: Vec<_> = items
+                .into_iter()
+                .map(|e| {
+                    let mut v = serde_json::json!({
+                        "tmdbid": e.tmdb_id,
+                        "type": e.kind.as_str(),
+                        "title": e.title,
+                        "year": e.year,
+                        "overview": e.overview,
+                        "poster": e.poster_path.as_deref().map(crate::tmdb::poster_url),
+                        "release_date": e.release_date,
+                        "added_at": e.added_at,
+                        "nzbs": e.nzbs,
+                    });
+                    if kind == Kind::Series {
+                        v["season"] = e.season.into();
+                        v["episode"] = e.episode.into();
+                        v["episode_name"] = e.episode_name.into();
+                        v["air_date"] = e.air_date.into();
+                    }
+                    if let Some(g) = e.grabs {
+                        v["grabs"] = g.into();
+                    }
+                    v
+                })
+                .collect();
+            public_json(
+                StatusCode::OK,
+                serde_json::json!({
+                    "list": list.as_str(),
+                    "type": kind.as_str(),
+                    "offset": offset,
+                    "limit": limit,
+                    "total": total,
+                    "items": items,
+                }),
+            )
+        }
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
 /// `GET /api`: open, read-only Newznab API (see [`crate::newznab`]).
 async fn newznab_api(
     State(st): State<Shared>,
@@ -1655,12 +1810,18 @@ async fn newznab_api(
                 .run(move |s| s.public_nzb_visible_at(&check_id, now()))
                 .await
             {
-                Ok(true) => match nzb_response(&st, id).await {
+                Ok(true) => match nzb_response(&st, id.clone()).await {
                     Ok(mut r) => {
                         r.headers_mut().insert(
                             header::ACCESS_CONTROL_ALLOW_ORIGIN,
                             HeaderValue::from_static("*"),
                         );
+                        let n = now();
+                        if st.grab_seen.first(ip, &id, n)
+                            && let Err(e) = st.store.run(move |s| s.record_grab(&id, n)).await
+                        {
+                            tracing::warn!(error = %e, "could not count an NZB download");
+                        }
                         r
                     }
                     Err(ApiError(StatusCode::NOT_FOUND, ..)) => {
@@ -1810,6 +1971,7 @@ pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/api", get(newznab_api))
+        .route("/api/v1/public/catalog/{list}", get(public_catalog_list))
         .route("/", get(index))
         .nest("/api/v1/worker", worker)
         .nest("/api/v1/admin", admin.merge(auth))
@@ -1850,6 +2012,7 @@ pub fn state_with_tmdb(
         candidates: Mutex::new(HashMap::new()),
         limiter: RateLimiter::new(Duration::from_secs(60), 600),
         public_limiter: RateLimiter::new(Duration::from_secs(60), PUBLIC_API_PER_MINUTE),
+        grab_seen: GrabSeen::new(),
         login_failures: RateLimiter::new(Duration::from_secs(900), 5),
         login_failures_global: Mutex::new((Instant::now(), 0)),
         complete_slots: Arc::new(tokio::sync::Semaphore::new(4)),

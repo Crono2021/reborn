@@ -193,8 +193,8 @@ async fn ensure_tmdb_meta(
         Err(e) => return Err(map_tmdb_err(e)),
     }
     if let (Kind::Series, Some(se), Some(ep)) = (kind, season, episode) {
-        match client.episode_name(key, tmdb_id, se, ep).await {
-            Ok(name) => {
+        match client.episode(key, tmdb_id, se, ep).await {
+            Ok(info) => {
                 let n2 = crate::api::now();
                 store
                     .run(move |s| {
@@ -204,7 +204,7 @@ async fn ensure_tmdb_meta(
                                 season: se,
                                 episode: ep,
                             },
-                            Fetched::Episode(name),
+                            Fetched::Episode(info),
                             n2,
                         )
                     })

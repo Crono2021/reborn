@@ -392,10 +392,27 @@ CREATE INDEX catalog_nzb ON catalog_files(nzb_id);
 ALTER TABLE workers ADD COLUMN last_upload_bps INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE workers ADD COLUMN last_upload_bps_at INTEGER;
 "#,
+    // Public catalog lists: full TMDB dates for "new releases" (`dated_at`
+    // NULL = cached before dates were kept; the TMDB filler sweeps those
+    // again) and anonymous daily NZB download counts for "popular".
+    r#"
+ALTER TABLE tmdb_meta ADD COLUMN release_date TEXT;
+ALTER TABLE tmdb_meta ADD COLUMN dated_at INTEGER;
+ALTER TABLE tmdb_episode ADD COLUMN air_date TEXT;
+ALTER TABLE tmdb_episode ADD COLUMN dated_at INTEGER;
+CREATE TABLE nzb_grabs (
+    nzb_id TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    grabs INTEGER NOT NULL,
+    PRIMARY KEY (nzb_id, day)
+) WITHOUT ROWID;
+CREATE INDEX nzb_grabs_day ON nzb_grabs(day);
+"#,
 ];
 
 mod external_nzb;
 mod public_catalog;
+mod public_lists;
 mod replica;
 mod replica_tasks;
 mod rounds;
@@ -403,6 +420,9 @@ mod spools;
 mod tmdb;
 pub use external_nzb::{ExternalNzbBatch, ExternalNzbInput, ExternalNzbJob};
 pub use public_catalog::{PublicItem, PublicQuery};
+pub use public_lists::{
+    GRAB_RETENTION_DAYS, ListEntry, ListKind, ListQuery, POPULAR_DAYS, day_of as public_day,
+};
 pub use replica::{
     MAX_REPLICA_ACCOUNTS, ReplicaAccount, ReplicaAccountInput, ReplicaAccountTestInput,
 };
