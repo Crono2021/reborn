@@ -80,7 +80,10 @@ fi
 
 for t in "${targets[@]}"; do
   a=$(arch_of "$t")
-  expected_macho_arch=$(case "$t" in aarch64-*) echo arm64 ;; x86_64-*) echo x86_64 ;; esac)
+  expected_macho_arch="$a"
+  if [ "$a" = x64 ]; then
+    expected_macho_arch=x86_64
+  fi
   echo "==> CLI + coordinator ($t)"
   cargo build --release --locked --target "$t" -p reborn-cli -p reborn-coordinator --features reborn-cli/web
   for bin in reborn reborn-coordinator; do
