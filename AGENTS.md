@@ -12,6 +12,13 @@
 - **Red**: URLs de terceros siempre con `reborn_providers::net_guard` (SSRF).
 - **Pruebas**: mocks de `crates/testkit`; prueba de memoria con
   `REBORN_MEM_TEST_GB=1 cargo test --release -p reborn-transfer --test memory -- --ignored`.
+- **No borrar trabajo ya hecho**: un cambio no elimina, oculta ni desactiva funciones,
+  textos, ajustes, endpoints o pruebas existentes (de cualquier autor) salvo que la tarea
+  lo pida explícitamente y sea necesario; en ese caso se dice en el commit/PR qué se quita
+  y por qué. Al fusionar o resolver conflictos se conservan ambos lados. Antes de abrir
+  un PR, revisa `git diff main...HEAD` buscando líneas borradas que no tocaba borrar.
+  Si cambias un comportamiento visible (ranking, horario, límites, conexiones…),
+  compruébalo en la UI (`VITE_MOCK=1`) y añade o ajusta un test.
 - **Estado del proyecto**: `docs/progress.md` (distingue implementado / simulado /
   validado real / pendiente / bloqueado). No marques nada como validado sin
   servicios reales.
