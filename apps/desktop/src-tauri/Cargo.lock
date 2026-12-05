@@ -3238,7 +3238,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-core"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
@@ -3252,7 +3252,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-desktop"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "libc",
  "libloading",
@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-media"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "regex",
  "serde",
@@ -3293,7 +3293,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-nntp"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "futures",
  "jiff 1.0.3",
@@ -3310,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-nzb"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "quick-xml",
  "serde",
@@ -3319,7 +3319,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-obfuscate"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "crc32fast",
  "data-encoding",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-par2"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3340,7 +3340,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-protocol"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "data-encoding",
  "serde",
@@ -3350,7 +3350,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-provider-alldebrid"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "async-trait",
  "reborn-core",
@@ -3366,7 +3366,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-providers"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3382,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-testkit"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "axum",
  "bytes",
@@ -3402,7 +3402,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-transfer"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3428,7 +3428,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-updater"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "data-encoding",
  "futures",
@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-worker"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3481,7 +3481,7 @@ dependencies = [
 
 [[package]]
 name = "reborn-yenc"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "crc32fast",
  "thiserror 2.0.21",
