@@ -717,3 +717,72 @@ async fn worker_reuses_binary_duplicate_from_different_link_without_posting() {
         "second link must not post a single article to NNTP"
     );
 }
+
+#[tokio::test]
+async fn update_ready_drains_and_min_version_wakes_updater() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+    let (ctx, _dir) = worker(&c, &ad, &nntp, "drain-worker").await;
+    let client = Arc::new(coordinated::client_for(&ctx).unwrap());
+
+    // Queue a link.
+    c.store
+        .import_links("https://hoster.example/drain-test", 0, api::now())
+        .unwrap();
+
+    // 1. When update_ready is true, the worker must not claim jobs.
+    let ready = Arc::new(AtomicBool::new(true));
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(coordinated::run_loop_with_updates(
+        Arc::clone(&ctx),
+        Arc::clone(&client),
+        stop.clone(),
+        timing(),
+        None,
+        coordinated::UpdateHooks {
+            ready: Some(Arc::clone(&ready)),
+            wake: Some(Arc::clone(&wake)),
+        },
+    ));
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let jobs = c.store.list_jobs(None, None, 10, 0).unwrap();
+    assert_eq!(
+        jobs[0].state, "pending",
+        "job must stay pending while update_ready drain flag is set"
+    );
+
+    // 2. Enforce min_worker_version higher than current, clear drain flag:
+    //    worker must still not claim the job, must record update_required_version,
+    //    and must wake the updater.
+    c.store
+        .set_setting(store::KEY_MIN_WORKER_VERSION, Some("999.0.0"))
+        .unwrap();
+    let woken = wake.notified();
+    ready.store(false, Ordering::Release);
+
+    tokio::time::timeout(Duration::from_secs(5), woken)
+        .await
+        .expect("updater should be woken when coordinator requires a newer version");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if ctx.status.snapshot().update_required_version.as_deref() == Some("999.0.0") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let jobs = c.store.list_jobs(None, None, 10, 0).unwrap();
+    assert_eq!(jobs[0].state, "pending");
+
+    stop.cancel();
+    run.await.unwrap().unwrap();
+}

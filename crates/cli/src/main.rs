@@ -319,7 +319,9 @@ async fn enroll_coordinator(
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
-    reborn_updater::cleanup_old_binary();
+    if !matches!(cli.cmd, Cmd::Worker | Cmd::Web { .. }) {
+        reborn_updater::cleanup_old_binary();
+    }
     if let Cmd::Update { check, action } = &cli.cmd {
         return run_update(*check, action.as_ref()).await;
     }
@@ -616,27 +618,34 @@ async fn run(cli: Cli) -> Result<(), String> {
             let stop = ctrl_c_token();
             let current_obs: Arc<tokio::sync::Mutex<Option<Arc<runner::RunObserver>>>> =
                 Arc::default();
-            if let Ok(updater) =
+            let updates = if let Ok(updater) =
                 reborn_updater::Updater::new(reborn_updater::UpdaterConfig::for_component(
                     reborn_updater::Component::Cli,
                     env!("CARGO_PKG_VERSION"),
                     auto_update,
-                ))
-            {
+                )) {
                 let updater = Arc::new(updater);
                 let obs = Arc::clone(&current_obs);
+                let hooks = reborn_worker::coordinated::UpdateHooks {
+                    ready: Some(updater.update_ready_flag()),
+                    wake: Some(updater.wake_handle()),
+                };
                 updater.spawn_auto_loop(
                     move || obs.try_lock().is_ok_and(|g| g.is_none()),
                     stop.clone(),
                 );
-            }
+                hooks
+            } else {
+                Default::default()
+            };
             println!("Worker running. Press Ctrl-C to stop (progress is saved).");
-            reborn_worker::coordinated::run_loop(
+            reborn_worker::coordinated::run_loop_with_updates(
                 ctx,
                 client,
                 stop,
                 Default::default(),
                 Some(current_obs),
+                updates,
             )
             .await
             .map_err(e2s)?;

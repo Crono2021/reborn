@@ -173,13 +173,18 @@ impl LocalService {
         let obs = Arc::clone(&self.worker_observer);
         let werr = Arc::clone(&self.worker_error);
         let task_stop = stop.clone();
+        let updates = coordinated::UpdateHooks {
+            ready: Some(self.updater.update_ready_flag()),
+            wake: Some(self.updater.wake_handle()),
+        };
         let task = tokio::spawn(async move {
-            let result = coordinated::run_loop(
+            let result = coordinated::run_loop_with_updates(
                 ctx,
                 client,
                 task_stop,
                 Default::default(),
                 Some(Arc::clone(&obs)),
+                updates,
             )
             .await;
             *obs.lock().await = None;
@@ -337,6 +342,10 @@ impl LocalService {
             } else {
                 crate::status::update_available(status.network.as_ref())
             },
+            update_required_version: crate::status::update_required(
+                status.update_required_version.as_deref(),
+                status.network.as_ref(),
+            ),
             update_status: self.updater.status(),
             status,
             app_version: crate::status::APP_VERSION,
@@ -602,6 +611,7 @@ pub struct Overview {
     status: crate::status::StatusSnapshot,
     app_version: &'static str,
     update_available: Option<String>,
+    update_required_version: Option<String>,
     update_status: reborn_updater::UpdateStatus,
     /// Usenet accounts with what each is used for.
     usenet_accounts: Vec<AccountView>,

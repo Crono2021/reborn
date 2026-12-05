@@ -318,6 +318,21 @@ def verify_macos_tarball(path: Path) -> None:
             raise ReleaseError(f"macOS CLI tarball {path} has empty entry {m.name!r}")
 
 
+def extract_macos_binary(tar_path: Path, member_name: str, dst: Path) -> None:
+    """Extract a verified binary (`reborn` or `reborn-coordinator`) from a macOS CLI tarball."""
+    with tarfile.open(tar_path, "r:gz") as tf:
+        for m in tf.getmembers():
+            norm = m.name[2:] if m.name.startswith("./") else m.name
+            if m.isfile() and norm == member_name:
+                f = tf.extractfile(m)
+                if f is None:
+                    break
+                dst.write_bytes(f.read())
+                os.chmod(dst, 0o755)
+                return
+    raise ReleaseError(f"missing {member_name!r} inside {tar_path}")
+
+
 def find_single_bundle_file(
     base_dir: Path, expected_parent_dir: str, pattern: str, label: str
 ) -> Path:
@@ -586,7 +601,7 @@ def assemble_release(
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # 6. Copy the 9 auto-updater files (exact names expected by crates/updater).
+    # 6. Copy the 13 auto-updater files (exact names expected by crates/updater).
     updater_specs: list[tuple[str, Path, str]] = [
         ("linux-x86_64-cli", cli_x64, "reborn-linux-x86_64"),
         ("linux-aarch64-cli", cli_arm64, "reborn-linux-aarch64"),
@@ -598,6 +613,22 @@ def assemble_release(
         ("linux-aarch64-appimage", appimage_arm64, "reborn-desktop-linux-aarch64.AppImage"),
         ("windows-x86_64-nsis", nsis_win, "reborn-desktop-windows-x86_64-setup.exe"),
     ]
+    macos_updater_specs: list[tuple[str, Path, str, str]] = [
+        ("macos-aarch64-cli", macos_cli_arm64, "reborn", "reborn-macos-aarch64"),
+        ("macos-x86_64-cli", macos_cli_x64, "reborn", "reborn-macos-x86_64"),
+        (
+            "macos-aarch64-coordinator",
+            macos_cli_arm64,
+            "reborn-coordinator",
+            "reborn-coordinator-macos-aarch64",
+        ),
+        (
+            "macos-x86_64-coordinator",
+            macos_cli_x64,
+            "reborn-coordinator",
+            "reborn-coordinator-macos-x86_64",
+        ),
+    ]
 
     base_url = f"https://github.com/{github_repo}/releases/download/{release_tag}"
     targets: dict[str, dict[str, str]] = {}
@@ -608,9 +639,7 @@ def assemble_release(
             file=sys.stderr,
         )
 
-    for target_key, src_path, dst_name in updater_specs:
-        dst_path = output_dir / dst_name
-        shutil.copy2(src_path, dst_path)
+    def register_updater_target(target_key: str, dst_path: Path, dst_name: str) -> None:
         digest = sha256_file(dst_path)
         entry: dict[str, str] = {
             "url": f"{base_url}/{dst_name}",
@@ -621,6 +650,16 @@ def assemble_release(
                 cli_x64, target_key, version, digest, signing_key
             )
         targets[target_key] = entry
+
+    for target_key, src_path, dst_name in updater_specs:
+        dst_path = output_dir / dst_name
+        shutil.copy2(src_path, dst_path)
+        register_updater_target(target_key, dst_path, dst_name)
+
+    for target_key, tar_path, member_name, dst_name in macos_updater_specs:
+        dst_path = output_dir / dst_name
+        extract_macos_binary(tar_path, member_name, dst_path)
+        register_updater_target(target_key, dst_path, dst_name)
 
     # 7. Assemble the 12 human-downloadable versioned assets (matching v0.1.14).
     create_cli_tar_gz(
@@ -675,17 +714,21 @@ def assemble_release(
     sums_lines = [f"{sha256_file(output_dir / name)}  {name}\n" for name in sum_files]
     (output_dir / "SHA256SUMS.txt").write_text("".join(sums_lines), encoding="utf-8")
 
-    # 10. Final completeness assertion: exact set of 23 release files.
+    # 10. Final completeness assertion: exact set of 27 release files.
     expected_files = {
         "latest.json",
         "SHA256SUMS.txt",
-        # 9 auto-updater assets
+        # 13 auto-updater assets
         "reborn-linux-x86_64",
         "reborn-linux-aarch64",
         "reborn-windows-x86_64.exe",
+        "reborn-macos-aarch64",
+        "reborn-macos-x86_64",
         "reborn-coordinator-linux-x86_64",
         "reborn-coordinator-linux-aarch64",
         "reborn-coordinator-windows-x86_64.exe",
+        "reborn-coordinator-macos-aarch64",
+        "reborn-coordinator-macos-x86_64",
         "reborn-desktop-linux-x86_64.AppImage",
         "reborn-desktop-linux-aarch64.AppImage",
         "reborn-desktop-windows-x86_64-setup.exe",
@@ -778,7 +821,7 @@ def main(argv: list[str] | None = None) -> int:
             signed = all("signature" in t for t in manifest["targets"].values())
             print(
                 f"OK: assembled release {manifest['version']} "
-                f"(23 files, 9 updater targets, ed25519_signed={signed})"
+                f"(27 files, 13 updater targets, ed25519_signed={signed})"
             )
             return 0
         raise ReleaseError(f"unknown command: {args.command}")

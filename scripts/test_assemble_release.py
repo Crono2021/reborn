@@ -301,9 +301,13 @@ class AssembleReleaseTests(unittest.TestCase):
             "linux-x86_64-cli",
             "linux-aarch64-cli",
             "windows-x86_64-cli",
+            "macos-aarch64-cli",
+            "macos-x86_64-cli",
             "linux-x86_64-coordinator",
             "linux-aarch64-coordinator",
             "windows-x86_64-coordinator",
+            "macos-aarch64-coordinator",
+            "macos-x86_64-coordinator",
             "linux-x86_64-appimage",
             "linux-aarch64-appimage",
             "windows-x86_64-nsis",
@@ -314,7 +318,7 @@ class AssembleReleaseTests(unittest.TestCase):
             self.assertTrue(target["url"].startswith("https://github.com/sl13-dev/reborn/releases/download/v0.1.16/"))
 
         files = {p.name for p in self.out.iterdir()}
-        self.assertEqual(len(files), 23)
+        self.assertEqual(len(files), 27)
 
         # Verify byte-identical duplicates for compatibility
         self.assertEqual(
@@ -342,9 +346,9 @@ class AssembleReleaseTests(unittest.TestCase):
         with zipfile.ZipFile(self.out / "reborn-cli_0.1.16_windows-x64.zip") as zf:
             self.assertEqual(sorted(zf.namelist()), ["reborn-coordinator.exe", "reborn.exe"])
 
-        # Verify SHA256SUMS.txt covers all 22 other files with accurate hashes
+        # Verify SHA256SUMS.txt covers all 26 other files with accurate hashes
         sum_lines = (self.out / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(sum_lines), 22)
+        self.assertEqual(len(sum_lines), 26)
         for line in sum_lines:
             digest, fname = line.split("  ", 1)
             self.assertEqual(digest, AR.sha256_file(self.out / fname))

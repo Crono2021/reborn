@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -121,7 +122,7 @@ impl UpdaterConfig {
             public_key_hex,
             auto_update,
             policy: NetPolicy::STRICT,
-            check_interval: Duration::from_secs(6 * 3600),
+            check_interval: Duration::from_secs(30 * 60),
             install_override: None,
         }
     }
@@ -150,6 +151,9 @@ struct InnerState {
     latest_manifest: Option<ReleaseManifest>,
     staged_path: Option<PathBuf>,
     staged_version: Option<String>,
+    /// Version that failed pre-swap self-check or restart, skipped by the
+    /// background auto-loop so a broken release never causes a retry loop.
+    failed_version: Option<String>,
 }
 
 pub struct Updater {
@@ -158,6 +162,8 @@ pub struct Updater {
     http: reqwest::Client,
     inner: Mutex<InnerState>,
     op_lock: tokio::sync::Mutex<()>,
+    wake: Arc<tokio::sync::Notify>,
+    update_ready: Arc<AtomicBool>,
 }
 
 impl Updater {
@@ -199,13 +205,37 @@ impl Updater {
                 latest_manifest: None,
                 staged_path: None,
                 staged_version: None,
+                failed_version: None,
             }),
             op_lock: tokio::sync::Mutex::new(()),
+            wake: Arc::new(tokio::sync::Notify::new()),
+            update_ready: Arc::new(AtomicBool::new(false)),
         })
     }
 
     pub fn install_info(&self) -> &InstallInfo {
         &self.install
+    }
+
+    /// Handle that wakes the background auto-update loop early (for example,
+    /// when the coordinator announces a newer or required worker version).
+    pub fn wake_handle(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.wake)
+    }
+
+    /// Signals the background auto-update loop to check for updates promptly.
+    pub fn trigger_check(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Shared flag set to `true` once a verified update is staged and waiting
+    /// for the worker to drain its current job before restarting.
+    pub fn update_ready_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.update_ready)
+    }
+
+    pub fn is_update_ready(&self) -> bool {
+        self.update_ready.load(Ordering::Acquire)
     }
 
     pub fn status(&self) -> UpdateStatus {
@@ -399,17 +429,47 @@ impl Updater {
             .stream_and_verify(&url, &artifact.sha256, &staged_path)
             .await;
 
+        let res = match res {
+            Ok(()) => {
+                let strategy = self.install.strategy.clone();
+                let component = self.cfg.component;
+                let expected_version = manifest.version.clone();
+                let check_path = staged_path.clone();
+                match tokio::task::spawn_blocking(move || {
+                    install::verify_staged_binary(
+                        &strategy,
+                        component,
+                        &expected_version,
+                        &check_path,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(msg)) => Err(UpdateError::Verification(msg)),
+                    Err(e) => Err(UpdateError::Verification(format!(
+                        "self-check task failed: {e}"
+                    ))),
+                }
+            }
+            Err(e) => Err(e),
+        };
+
         match res {
             Ok(()) => {
                 let mut g = self.inner.lock().unwrap();
                 g.staged_path = Some(staged_path.clone());
                 g.staged_version = Some(manifest.version.clone());
+                g.failed_version = None;
                 g.status.state = UpdateState::ReadyToRestart;
                 Ok(staged_path)
             }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&staged_path).await;
                 let mut g = self.inner.lock().unwrap();
+                if matches!(e, UpdateError::Verification(_)) {
+                    g.failed_version = Some(manifest.version.clone());
+                }
                 g.status.state = UpdateState::Error;
                 g.status.error = Some(e.to_string());
                 Err(e)
@@ -521,10 +581,12 @@ impl Updater {
 
     /// Spawns the automatic background update loop.
     ///
-    /// Checks shortly after startup and periodically with jitter. When an
-    /// update is available and `auto_update_enabled`, downloads and verifies
-    /// it in the background, waits until `is_idle()` returns `true` (never
-    /// interrupting an active transfer), and restarts automatically.
+    /// Checks shortly after startup, periodically with jitter, and whenever
+    /// woken via [`Updater::trigger_check`]. When an update is available and
+    /// `auto_update_enabled`, downloads and verifies it (including pre-swap
+    /// self-check), raises [`Updater::update_ready_flag`] so the worker drains
+    /// after its current job without claiming another, waits until `is_idle()`
+    /// returns `true`, and restarts automatically.
     pub fn spawn_auto_loop<F>(
         self: &Arc<Self>,
         is_idle: F,
@@ -535,57 +597,98 @@ impl Updater {
     {
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            install::cleanup_old_binary();
+            // Delay removing `.reborn-old` until this process has stayed alive
+            // for 60 s so a backup remains on disk if a new build crashes early.
+            let cleanup_stop = stop.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                        install::cleanup_old_binary();
+                    }
+                    _ = cleanup_stop.cancelled() => {}
+                }
+            });
             // Short initial delay so startup stays fast and responsive.
             let initial_delay = Duration::from_secs(15);
             tokio::select! {
                 _ = tokio::time::sleep(initial_delay) => {}
+                _ = this.wake.notified() => {}
                 _ = stop.cancelled() => return,
             }
+            let min_wake_gap = Duration::from_secs(60);
+            let mut last_check: Option<Instant> = None;
             loop {
                 let enabled = this.status().auto_update_enabled;
                 if enabled {
+                    last_check = Some(Instant::now());
                     match this.check_now().await {
-                        Ok(st) if st.state == UpdateState::Available && st.can_self_update => {
-                            tracing::info!(
-                                current = %st.current_version,
-                                latest = ?st.latest_version,
-                                "downloading automatic update in background"
-                            );
-                            if let Ok(staged) = this.download_and_stage().await {
-                                tracing::info!(
-                                    latest = ?st.latest_version,
-                                    "update verified; waiting for idle state to restart"
+                        Ok(st)
+                            if matches!(
+                                st.state,
+                                UpdateState::Available | UpdateState::ReadyToRestart
+                            ) && st.can_self_update =>
+                        {
+                            let skip_failed = {
+                                let g = this.inner.lock().unwrap();
+                                g.failed_version.is_some() && g.failed_version == st.latest_version
+                            };
+                            if skip_failed {
+                                tracing::warn!(
+                                    version = ?st.latest_version,
+                                    "skipping auto-update for version that previously failed verification"
                                 );
-                                loop {
-                                    if stop.is_cancelled() {
-                                        return;
-                                    }
-                                    if !this.status().auto_update_enabled {
-                                        break;
-                                    }
-                                    if is_idle() {
-                                        tracing::info!(
-                                            "worker idle; applying update and restarting"
-                                        );
-                                        {
-                                            let mut g = this.inner.lock().unwrap();
-                                            g.status.state = UpdateState::Restarting;
+                            } else {
+                                tracing::info!(
+                                    current = %st.current_version,
+                                    latest = ?st.latest_version,
+                                    "downloading automatic update in background"
+                                );
+                                if let Ok(staged) = this.download_and_stage().await {
+                                    tracing::info!(
+                                        latest = ?st.latest_version,
+                                        "update verified; draining active job before restart"
+                                    );
+                                    this.update_ready.store(true, Ordering::Release);
+                                    loop {
+                                        if stop.is_cancelled() {
+                                            this.update_ready.store(false, Ordering::Release);
+                                            return;
                                         }
-                                        if let Err(e) = install::apply_and_restart(
-                                            &this.install.strategy,
-                                            &staged,
-                                        ) {
-                                            tracing::error!(error = %e, "auto-update restart failed");
-                                            let mut g = this.inner.lock().unwrap();
-                                            g.status.state = UpdateState::Error;
-                                            g.status.error = Some(e.to_string());
+                                        if !this.status().auto_update_enabled {
+                                            this.update_ready.store(false, Ordering::Release);
+                                            break;
                                         }
-                                        break;
-                                    }
-                                    tokio::select! {
-                                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                                        _ = stop.cancelled() => return,
+                                        if is_idle() {
+                                            tracing::info!(
+                                                "worker idle; applying update and restarting"
+                                            );
+                                            {
+                                                let mut g = this.inner.lock().unwrap();
+                                                g.status.state = UpdateState::Restarting;
+                                            }
+                                            if let Err(e) = install::apply_and_restart(
+                                                &this.install.strategy,
+                                                &staged,
+                                            ) {
+                                                tracing::error!(
+                                                    error = %e,
+                                                    "auto-update restart failed"
+                                                );
+                                                this.update_ready.store(false, Ordering::Release);
+                                                let mut g = this.inner.lock().unwrap();
+                                                g.failed_version = st.latest_version.clone();
+                                                g.status.state = UpdateState::Error;
+                                                g.status.error = Some(e.to_string());
+                                            }
+                                            break;
+                                        }
+                                        tokio::select! {
+                                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                            _ = stop.cancelled() => {
+                                                this.update_ready.store(false, Ordering::Release);
+                                                return;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -596,11 +699,23 @@ impl Updater {
                         }
                     }
                 }
-                // Deterministic-ish jitter (0..15 min) to avoid thundering herd.
-                let jitter_secs = (u64::from(std::process::id()) * 37) % 900;
+                // Deterministic-ish jitter (0..3 min) to avoid thundering herd
+                // while propagating hotfixes quickly.
+                let jitter_secs = (u64::from(std::process::id()) * 37) % 180;
                 let wait = this.cfg.check_interval + Duration::from_secs(jitter_secs);
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
+                    _ = this.wake.notified() => {
+                        if let Some(prev) = last_check {
+                            let elapsed = prev.elapsed();
+                            if elapsed < min_wake_gap {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(min_wake_gap - elapsed) => {}
+                                    _ = stop.cancelled() => return,
+                                }
+                            }
+                        }
+                    }
                     _ = stop.cancelled() => return,
                 }
             }
@@ -616,7 +731,7 @@ mod tests {
     #[tokio::test]
     async fn full_signed_manifest_download_verify_and_stage() {
         let kp = crypto::generate_keypair().unwrap();
-        let payload = b"#!/bin/sh\necho new-reborn-0.2.0\n".to_vec();
+        let payload = b"#!/bin/sh\necho reborn 0.2.0\n".to_vec();
         let sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&payload));
         let target_key = "linux-x86_64-cli";
         let sig =
@@ -682,7 +797,7 @@ mod tests {
         install::replace_binary_on_disk(&staged, &target_bin).unwrap();
         assert_eq!(
             std::fs::read(&target_bin).unwrap(),
-            b"#!/bin/sh\necho new-reborn-0.2.0\n"
+            b"#!/bin/sh\necho reborn 0.2.0\n"
         );
 
         // Tampered signature must be rejected before touching disk.
@@ -721,5 +836,72 @@ mod tests {
             resolve_public_key(Some("ef01".into()), Some("abcd")),
             Some("ef01".into())
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn broken_staged_binary_fails_self_check_without_touching_target() {
+        let payload = b"#!/bin/sh\nexit 1\n".to_vec();
+        let sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&payload));
+        let target_key = "linux-x86_64-cli";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            target_key.to_string(),
+            TargetArtifact {
+                url: format!("http://{addr}/bin"),
+                sha256: sha,
+                signature: None,
+            },
+        );
+        let manifest_json = serde_json::to_vec(&ReleaseManifest {
+            version: "0.2.0".into(),
+            pub_date: None,
+            notes: None,
+            release_url: None,
+            targets,
+        })
+        .unwrap();
+        let app = Router::new()
+            .route(
+                "/latest.json",
+                get(move || async move { manifest_json.clone() }),
+            )
+            .route("/bin", get(move || async move { payload.clone() }));
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_bin = dir.path().join("reborn");
+        std::fs::write(&target_bin, b"good-binary").unwrap();
+
+        let updater = Updater::new(UpdaterConfig {
+            component: Component::Cli,
+            current_version: "0.1.17".into(),
+            manifest_url: format!("http://{addr}/latest.json"),
+            public_key_hex: None,
+            auto_update: true,
+            policy: NetPolicy::LOCAL_TESTING,
+            check_interval: Duration::from_secs(60),
+            install_override: Some(InstallInfo {
+                target_key: target_key.into(),
+                strategy: InstallStrategy::ReplaceBinary {
+                    target_path: target_bin.clone(),
+                },
+                stage_dir: dir.path().to_path_buf(),
+            }),
+        })
+        .unwrap();
+
+        let err = updater.download_and_stage().await.unwrap_err();
+        assert!(matches!(err, UpdateError::Verification(_)));
+        assert_eq!(std::fs::read(&target_bin).unwrap(), b"good-binary");
+        assert_eq!(
+            updater.inner.lock().unwrap().failed_version.as_deref(),
+            Some("0.2.0")
+        );
+
+        srv.abort();
     }
 }

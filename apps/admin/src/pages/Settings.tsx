@@ -50,12 +50,14 @@ export default function SettingsPage() {
   const [chat, setChat] = useState("");
   const [tmdbKey, setTmdbKey] = useState("");
   const [version, setVersion] = useState("");
+  const [minVersion, setMinVersion] = useState("");
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const load = () =>
     Promise.all([api.settings(), api.replicaAccounts()]).then(([v, rep]) => {
       setS(v);
       setChat(v.telegram_chat_id ?? "");
       setVersion(v.latest_worker_version ?? "");
+      setMinVersion(v.min_worker_version ?? "");
       setAccounts(rep.accounts);
       setMaxAccounts(rep.max_accounts);
     });
@@ -419,11 +421,20 @@ export default function SettingsPage() {
       </Group>
 
       <Group icon={Monitor} title={t("settings.groupApp")}>
-        <Card>
-          <SectionTitle hint={t("settings.versionHelp")}>{t("settings.version")}</SectionTitle>
-          <div className="flex flex-wrap gap-2">
-            <Input className="max-w-xs" value={version} placeholder="0.1.2" onChange={(e) => setVersion(e.target.value)} />
-            <Button onClick={() => run(() => api.saveSettings({ latest_worker_version: version }), t("settings.saved"))}>{t("settings.save")}</Button>
+        <Card className="space-y-5">
+          <div>
+            <SectionTitle hint={t("settings.versionHelp")}>{t("settings.version")}</SectionTitle>
+            <div className="flex flex-wrap gap-2">
+              <Input className="max-w-xs" value={version} placeholder="0.1.17" onChange={(e) => setVersion(e.target.value)} />
+              <Button onClick={() => run(() => api.saveSettings({ latest_worker_version: version }), t("settings.saved"))}>{t("settings.save")}</Button>
+            </div>
+          </div>
+          <div className="border-t border-line pt-4">
+            <SectionTitle hint={t("settings.minVersionHelp")}>{t("settings.minVersion")}</SectionTitle>
+            <div className="flex flex-wrap gap-2">
+              <Input className="max-w-xs" value={minVersion} placeholder="0.1.15" onChange={(e) => setMinVersion(e.target.value)} />
+              <Button onClick={() => run(() => api.saveSettings({ min_worker_version: minVersion }), t("settings.saved"))}>{t("settings.save")}</Button>
+            </div>
           </div>
         </Card>
       </Group>

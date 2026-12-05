@@ -18,6 +18,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -570,6 +571,16 @@ async fn sleep_or_stop(d: Duration, stop: &CancellationToken) -> bool {
     }
 }
 
+/// Coordination hooks between the worker pull loop and the background
+/// auto-updater: allows draining cleanly after the current job when an update
+/// is ready, and waking the updater immediately when the coordinator advertises
+/// a newer or required version.
+#[derive(Clone, Default)]
+pub struct UpdateHooks {
+    pub ready: Option<Arc<AtomicBool>>,
+    pub wake: Option<Arc<tokio::sync::Notify>>,
+}
+
 /// The pull loop. Returns when `stop` is cancelled, or with an error when
 /// the account (AllDebrid/Usenet) or the coordinator token has a problem.
 pub async fn run_loop(
@@ -579,6 +590,18 @@ pub async fn run_loop(
     timing: LoopTiming,
     current: Option<Arc<tokio::sync::Mutex<Option<Arc<RunObserver>>>>>,
 ) -> Result<LoopExit, WorkerError> {
+    run_loop_with_updates(ctx, client, stop, timing, current, UpdateHooks::default()).await
+}
+
+/// Like [`run_loop`], wired to the background auto-updater.
+pub async fn run_loop_with_updates(
+    ctx: Arc<WorkerContext>,
+    client: Arc<CoordinatorClient>,
+    stop: CancellationToken,
+    timing: LoopTiming,
+    current: Option<Arc<tokio::sync::Mutex<Option<Arc<RunObserver>>>>>,
+    updates: UpdateHooks,
+) -> Result<LoopExit, WorkerError> {
     let to_err = |e: CoordError| WorkerError::Other(e.to_string());
     ctx.status.want_nick(ctx.config.nick.clone());
     let poller = spawn_overview_poller(
@@ -586,6 +609,7 @@ pub async fn run_loop(
         Arc::clone(&ctx.status),
         nick_identity(&ctx.config.coordinator).map(str::to_owned),
         timing.overview_poll,
+        updates.wake.clone(),
     );
     let (replica_ctx, replica_client, replica_stop) = (ctx.clone(), client.clone(), stop.clone());
     let _replica = AbortOnDrop(tokio::spawn(async move {
@@ -598,6 +622,16 @@ pub async fn run_loop(
                 .status(proto::WorkerStatus::Paused, Some("worker stopped".into()))
                 .await;
             return Ok(LoopExit::Stopped);
+        }
+        if updates
+            .ready
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            // A verified update is staged: do not claim another job so the
+            // updater sees the worker idle and restarts immediately.
+            sleep_or_stop(Duration::from_secs(1), &stop).await;
+            continue;
         }
         let avail = ctx.availability().await;
         if !avail.is_available() {
@@ -631,6 +665,24 @@ pub async fn run_loop(
                 continue;
             }
         };
+        if claim.update_required {
+            ctx.status.set_update_required(
+                claim
+                    .min_worker_version
+                    .clone()
+                    .or_else(|| Some("latest".into())),
+            );
+            if let Some(wake) = &updates.wake {
+                wake.notify_one();
+            }
+            tracing::warn!(
+                min_version = ?claim.min_worker_version,
+                current = crate::status::APP_VERSION,
+                "coordinator requires a newer worker version before assigning jobs"
+            );
+        } else {
+            ctx.status.set_update_required(None);
+        }
         apply_recommended(&ctx, &claim.recommended_limits);
         let Some(a) = claim.assignment else {
             let wait = Duration::from_secs(claim.retry_after_secs)
@@ -879,6 +931,7 @@ fn spawn_overview_poller(
     status: Arc<crate::status::RuntimeStatus>,
     worker_id: Option<String>,
     every: Duration,
+    wake_updater: Option<Arc<tokio::sync::Notify>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -888,7 +941,21 @@ fn spawn_overview_poller(
                 tracing::debug!(error = %e, "nick not shared yet");
             }
             match client.overview().await {
-                Ok(n) => status.set_network(n),
+                Ok(n) => {
+                    let has_newer = n
+                        .latest_worker_version
+                        .as_deref()
+                        .is_some_and(|v| proto::is_newer_version(v, crate::status::APP_VERSION));
+                    let below_min = n.min_worker_version.as_deref().is_some_and(|v| {
+                        !proto::version_meets_minimum(crate::status::APP_VERSION, v)
+                    });
+                    if (has_newer || below_min)
+                        && let Some(wake) = &wake_updater
+                    {
+                        wake.notify_one();
+                    }
+                    status.set_network(n);
+                }
                 Err(e) => tracing::debug!(error = %e, "network overview unavailable"),
             }
             tokio::time::sleep(every).await;

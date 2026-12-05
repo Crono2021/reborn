@@ -63,12 +63,16 @@ async fn healthcheck() -> i32 {
 async fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
+        [command] if command == "--version" || command == "-V" => {
+            println!("reborn-coordinator {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         [command] if command == "healthcheck" => std::process::exit(healthcheck().await),
         [command] if command == "enqueue-external-nzbs" => external_nzb_command(None, false),
         [command] if command == "import-nzb-worker-links" => external_nzb_command(None, true),
         [command, guid] if command == "external-nzb-status" => external_nzb_command(Some(guid), false),
         [] => run_server().await,
-        _ => Err("expected healthcheck, enqueue-external-nzbs, import-nzb-worker-links, or external-nzb-status GUID".into()),
+        _ => Err("expected --version, healthcheck, enqueue-external-nzbs, import-nzb-worker-links, or external-nzb-status GUID".into()),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");
@@ -205,7 +209,6 @@ async fn run() -> Result<(), String> {
     } else {
         None
     };
-    reborn_updater::cleanup_old_binary();
     let _tmdb = api::spawn_tmdb_filler(&state);
     let _replica = api::spawn_replica_checker(&state);
     let _updater = state

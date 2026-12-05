@@ -77,6 +77,7 @@ export default function Dashboard({ ov, onSettings }: { ov: Overview; onSettings
   const speed = useSpeeds(ov);
   const state = stateOf(ov, speed.up);
   const [busy, setBusy] = useState(false);
+  const [updating, setUpdating] = useState(false);
   const style = stateStyle[state];
   const Icon = style.icon;
   const why = useWhy(ov);
@@ -118,8 +119,75 @@ export default function Dashboard({ ov, onSettings }: { ov: Overview; onSettings
         </Button>
       </header>
 
-      {ov.update_available && !isWeb() && (
-        <Notice tone="info" action={<Button variant="secondary" className="h-8 px-3 text-xs" onClick={() => void openExternal("https://github.com/sl13-dev/reborn/releases/latest")}>{t("dash.download")}</Button>}>
+      {ov.update_required_version && (
+        <Notice
+          tone="warn"
+          action={
+            ov.update_status?.can_self_update ? (
+              <Button
+                variant="primary"
+                loading={updating || ov.update_status.state === "downloading" || ov.update_status.state === "restarting"}
+                className="h-8 shrink-0 px-3 text-xs"
+                onClick={async () => {
+                  setUpdating(true);
+                  try {
+                    await ipc.updateApply();
+                  } finally {
+                    setUpdating(false);
+                  }
+                }}
+              >
+                {t("dash.updateNow")}
+              </Button>
+            ) : (
+              <Button
+                variant="secondary"
+                className="h-8 shrink-0 px-3 text-xs"
+                onClick={() => void openExternal(ov.update_status?.release_url ?? "https://github.com/sl13-dev/reborn/releases/latest")}
+              >
+                {t("dash.download")}
+              </Button>
+            )
+          }
+        >
+          <div>
+            {t(ov.update_status?.can_self_update ? "dash.updateRequired" : "dash.updateRequiredManual", {
+              v: ov.update_required_version.replace(/^v/, ""),
+            })}
+            {!ov.update_status?.can_self_update && ov.update_status?.cannot_update_reason && (
+              <span className="mt-1 block text-xs opacity-80">{ov.update_status.cannot_update_reason}</span>
+            )}
+          </div>
+        </Notice>
+      )}
+
+      {!ov.update_required_version && ov.update_available && !isWeb() && (
+        <Notice
+          tone="info"
+          action={
+            ov.update_status?.can_self_update ? (
+              <Button
+                variant="secondary"
+                loading={updating || ov.update_status.state === "downloading" || ov.update_status.state === "restarting"}
+                className="h-8 shrink-0 px-3 text-xs"
+                onClick={async () => {
+                  setUpdating(true);
+                  try {
+                    await ipc.updateApply();
+                  } finally {
+                    setUpdating(false);
+                  }
+                }}
+              >
+                {t("dash.updateNow")}
+              </Button>
+            ) : (
+              <Button variant="secondary" className="h-8 shrink-0 px-3 text-xs" onClick={() => void openExternal("https://github.com/sl13-dev/reborn/releases/latest")}>
+                {t("dash.download")}
+              </Button>
+            )
+          }
+        >
           {t("dash.update", { v: ov.update_available })}
         </Notice>
       )}
