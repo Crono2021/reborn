@@ -464,6 +464,7 @@ async fn nick_titles_and_community_view() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_replica_lease_uses_the_matching_reseller_account() {
     use reborn_protocol::{ReplicaPoll, SpoolFingerprint};
+    use reborn_testkit::nntp_server::StoredArticle;
     use std::sync::atomic::Ordering;
 
     let c = coordinator().await;
@@ -481,6 +482,8 @@ async fn background_replica_lease_uses_the_matching_reseller_account() {
     // cross-check waits for it): the reseller's numbering has grown like a
     // real spool's (~2 350 and ~320 articles/s).
     let replica = MockNntp::start(MockNntpConfig {
+        greeting: 201,
+        posting_allowed: false,
         group_high: [
             ("alt.binaries.boneless".into(), 36_851_580 + 2_350 * 600),
             ("alt.binaries.test".into(), 28_467_488_505 + 320 * 600),
@@ -489,12 +492,44 @@ async fn background_replica_lease_uses_the_matching_reseller_account() {
         ..Default::default()
     })
     .await;
+    let mut body = Vec::new();
+    reborn_yenc::encode_part(
+        &[0x42; 16],
+        &reborn_yenc::PartHeader {
+            name: "video.mkv",
+            part: 1,
+            total: 2,
+            file_size: 32,
+            offset: 0,
+            file_crc32: None,
+            line_len: 128,
+        },
+        &mut body,
+    )
+    .unwrap();
+    replica.state.articles.lock().unwrap().insert(
+        "present@mock.invalid".into(),
+        StoredArticle {
+            headers: String::new(),
+            body: Some(body),
+            part_crc32: None,
+            part_offset: None,
+            part_len: None,
+        },
+    );
     let (mut w, _dir) = worker(&c, &ad, &upload, "replica-worker").await;
     let ctx = Arc::get_mut(&mut w).unwrap();
     let mut profile = ctx.config.usenet_profiles[0].clone();
+    let mut download = profile.clone();
+    download.name = "download".into();
+    download.role = Some(config::UsenetRole::Download);
+    ctx.config.usenet_profiles.push(download);
+    ctx.secrets
+        .set(&names::usenet_password("download"), &Secret::new("pass"))
+        .unwrap();
     profile.name = "reseller".into();
     profile.port = replica.addr.port();
-    profile.role = Some(config::UsenetRole::Download);
+    profile.role = Some(config::UsenetRole::Checker);
     ctx.config.source = Some(config::SourceKind::Alldebrid);
     ctx.config.usenet_profiles.push(profile);
     ctx.secrets
@@ -526,7 +561,7 @@ async fn background_replica_lease_uses_the_matching_reseller_account() {
         .unwrap();
 
     let dir = c._dir.path().join("nzb");
-    let xml = r#"<nzb><file poster="test" date="1" subject="video.mkv"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="16" number="1">missing@mock.invalid</segment></segments></file></nzb>"#;
+    let xml = r#"<nzb><file poster="test" date="1" subject="video.mkv"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="16" number="1">present@mock.invalid</segment><segment bytes="16" number="2">missing@mock.invalid</segment></segments></file></nzb>"#;
     let id = c
         .store
         .import_nzb(xml, "manual_import", None, "probable", &dir, now - 3600)
@@ -566,8 +601,10 @@ async fn background_replica_lease_uses_the_matching_reseller_account() {
     .unwrap();
     stop.cancel();
     run.await.unwrap().unwrap();
+    assert_eq!(upload.state.group_commands.load(Ordering::Relaxed), 0);
     assert_eq!(upload.state.stat_commands.load(Ordering::Relaxed), 0);
-    assert_eq!(replica.state.stat_commands.load(Ordering::Relaxed), 1);
+    assert_eq!(replica.state.stat_commands.load(Ordering::Relaxed), 2);
+    assert_eq!(replica.state.bodies_served.load(Ordering::Relaxed), 1);
     assert_eq!(replica.state.posts_received.load(Ordering::Relaxed), 0);
 }
 

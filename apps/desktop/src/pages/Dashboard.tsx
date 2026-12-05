@@ -210,7 +210,9 @@ const roleIcon = { download: ArrowDown, upload: ArrowUp, both: ArrowDownUp };
 /** Usenet accounts in use. Hidden with a single account. */
 function Accounts({ ov, onSettings }: { ov: Overview; onSettings: () => void }) {
   const { t } = useTranslation();
-  const list = (ov.usenet_accounts ?? []).filter((a) => a.role);
+  const list = (ov.usenet_accounts ?? []).filter(
+    (a): a is typeof a & { role: keyof typeof roleIcon } => a.role != null && a.role !== "checker",
+  );
   if (list.length < 2) return null;
   return (
     <div className="rounded-2xl border border-line bg-card px-4 py-3.5 shadow-card">
@@ -222,7 +224,7 @@ function Accounts({ ov, onSettings }: { ov: Overview; onSettings: () => void }) 
       </div>
       <ul className="mt-2 flex flex-wrap gap-2">
         {list.map((a) => {
-          const Icon = roleIcon[a.role!];
+          const Icon = roleIcon[a.role];
           return (
             <li key={a.name} title={t(`accounts.roleHint.${a.role}`)} className="flex min-w-0 items-center gap-1.5 rounded-lg border border-line bg-field/40 px-2.5 py-1 text-xs">
               <Icon size={12} className="shrink-0 text-violet-600 dark:text-violet-400" />

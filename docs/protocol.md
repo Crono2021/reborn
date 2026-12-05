@@ -71,8 +71,9 @@ archivo para cualquier enlace (antes sólo con `source_id`, es decir, magnets).
 ### Réplicas en Omicron (D39/D40)
 
 - `POST /replica/poll` lleva `fingerprints`, la lista completa de huellas
-  frescas, y `ready`, la capacidad disponible en ese momento. Cada huella
-  tiene `account_id` (aleatorio, local), `measured_at` (Unix s), `high`
+  frescas, y `ready`, la capacidad disponible en ese momento. El worker
+  anuncia únicamente la cuenta dedicada configurada en **Comprobador**.
+  Cada huella tiene `account_id` (aleatorio, local), `measured_at` (Unix s), `high`
   (tres números o `null`, en orden `alt.binaries.boneless`,
   `alt.binaries.misc`, `alt.binaries.test`) y `known_highwinds`. Cada
   elemento de `ready` lleva `account_id` y `connections` (1–4). El protocolo

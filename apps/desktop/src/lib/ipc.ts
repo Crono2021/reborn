@@ -184,9 +184,8 @@ export interface Overview {
   update_status?: UpdateStatus;
   /** Usenet accounts and what each is used for. */
   usenet_accounts?: AccountView[];
-  /** Download account uploads are checked on (null: no check). */
 }
-export type UsenetRole = "download" | "upload" | "both";
+export type UsenetRole = "download" | "upload" | "both" | "checker";
 export type UpdateState =
   | "idle"
   | "checking"
@@ -277,7 +276,7 @@ export const ipc = {
 };
 
 /** Profile names the app uses. */
-export const PROFILE = { source: "origen", destination: "destino" } as const;
+export const PROFILE = { source: "origen", destination: "destino", checker: "comprobador" } as const;
 export const DEFAULT_GROUP = "alt.binaries.flowed";
 export const DEFAULT_SEGMENT = 716800;
 export const DEFAULT_PERCENT = 75;

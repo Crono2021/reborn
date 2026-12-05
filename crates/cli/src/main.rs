@@ -192,12 +192,11 @@ enum CoordCmd {
 enum Setup {
     /// Store and validate the AllDebrid API key (get it at alldebrid.com/apikeys).
     Alldebrid,
-    /// Add or replace a Usenet server profile (up to 5). Upload accounts
-    /// become the main publishing profile; download accounts are used for
-    /// NZB sources and to check uploads.
+    /// Add or replace a Usenet profile (up to 5 transfer accounts and one checker).
     Usenet {
-        #[arg(long, default_value = "main")]
-        name: String,
+        /// Profile name (defaults to 'main' or 'comprobador' for a checker).
+        #[arg(long)]
+        name: Option<String>,
         #[arg(long)]
         host: String,
         #[arg(long, default_value_t = 563)]
@@ -220,9 +219,7 @@ enum Setup {
         usage_percent: u8,
         #[arg(long, default_value = "700 KiB")]
         segment_size: ByteSize,
-        /// What the account is used for: upload, download or both. Only
-        /// download (or both) accounts check uploads; without one, NZBs are
-        /// read through the upload account.
+        /// Account use. A checker only verifies replicas on Omicron.
         #[arg(long, value_enum, default_value_t = RoleArg::Upload)]
         role: RoleArg,
     },
@@ -233,6 +230,7 @@ enum RoleArg {
     Upload,
     Download,
     Both,
+    Checker,
 }
 
 impl From<RoleArg> for reborn_worker::config::UsenetRole {
@@ -241,6 +239,7 @@ impl From<RoleArg> for reborn_worker::config::UsenetRole {
             RoleArg::Upload => Self::Upload,
             RoleArg::Download => Self::Download,
             RoleArg::Both => Self::Both,
+            RoleArg::Checker => Self::Checker,
         }
     }
 }
@@ -391,6 +390,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 },
         } => {
             let role = reborn_worker::config::UsenetRole::from(role);
+            let checker = role == reborn_worker::config::UsenetRole::Checker;
+            let name = name.unwrap_or_else(|| if checker { "comprobador" } else { "main" }.into());
             let profile = UsenetProfile {
                 name: name.clone(),
                 host,
@@ -399,7 +400,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 username: user.clone(),
                 max_connections: connections,
                 usage_percent,
-                newsgroups: vec![group],
+                newsgroups: if checker { vec![] } else { vec![group] },
                 segment_size,
                 ca_pem: None,
                 role: Some(role),
@@ -417,6 +418,14 @@ async fn run(cli: Cli) -> Result<(), String> {
             config.usenet_profiles.push(profile);
             if role.uploads() {
                 config.active_usenet_profile = Some(name.clone());
+            }
+            if checker {
+                if config.active_usenet_profile.as_ref() == Some(&name) {
+                    config.active_usenet_profile = None;
+                }
+                if config.source_usenet_profile.as_ref() == Some(&name) {
+                    config.source_usenet_profile = None;
+                }
             }
             if role.downloads()
                 && config
@@ -465,14 +474,16 @@ async fn run(cli: Cli) -> Result<(), String> {
                     ""
                 }
             );
-            match chk.posting_allowed {
-                Some(true) => println!("✓ The server reports that posting is allowed."),
-                Some(false) => {
-                    println!("✗ The server reports that posting is NOT allowed for this account.")
+            if role.uploads() {
+                match chk.posting_allowed {
+                    Some(true) => println!("✓ The server reports that posting is allowed."),
+                    Some(false) => println!(
+                        "✗ The server reports that posting is NOT allowed for this account."
+                    ),
+                    None => println!(
+                        "? The server does not say whether posting is allowed; only a real post would tell."
+                    ),
                 }
-                None => println!(
-                    "? The server does not say whether posting is allowed; only a real post would tell."
-                ),
             }
             if let Some(p) = &pass {
                 save_secret(&secrets, &names::usenet_password(&name), p)?;

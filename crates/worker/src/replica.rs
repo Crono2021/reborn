@@ -1,4 +1,4 @@
-//! Fingerprint configured accounts and serve Omicron leases between transfers.
+//! Fingerprint the dedicated checker account and serve Omicron leases.
 
 use crate::config::{UsenetProfile, write_private};
 use crate::coordinated::CoordinatorClient;
@@ -151,7 +151,7 @@ impl WorkerContext {
     /// Called by setup after the profile and credentials are saved. A probe
     /// failure is retried by the worker's regular discovery loop.
     pub async fn refresh_usenet_fingerprint(&self, name: &str) {
-        if let Some(profile) = self.config.usenet_profiles.iter().find(|p| p.name == name) {
+        if let Some(profile) = self.config.checker_profiles().find(|p| p.name == name) {
             let saved = load(self, profile);
             let id = saved.map_or_else(reborn_core::ids::random_name_id, |f| f.value.account_id);
             probe(self, profile, true, id).await;
@@ -159,7 +159,7 @@ impl WorkerContext {
     }
 
     pub async fn refresh_missing_usenet_fingerprints(&self) {
-        for profile in &self.config.usenet_profiles {
+        for profile in self.config.checker_profiles() {
             if load(self, profile)
                 .is_none_or(|f| !fresh(f.value.measured_at, reborn_core::now_unix()))
             {
@@ -204,8 +204,7 @@ async fn run_task(
 pub(crate) async fn run(ctx: &WorkerContext, client: &CoordinatorClient, stop: &CancellationToken) {
     let mut accounts: Vec<_> = ctx
         .config
-        .usenet_profiles
-        .iter()
+        .checker_profiles()
         .map(|profile| Account {
             profile,
             fingerprint: load(ctx, profile),
@@ -365,7 +364,7 @@ mod tests {
         })
         .await;
         let dir = tempfile::tempdir().unwrap();
-        let mut p = profile(&mock, "private-account-name", UsenetRole::Upload);
+        let mut p = profile(&mock, "private-account-name", UsenetRole::Checker);
         p.username = Some("private-worker-username".into());
         let cfg = WorkerConfig {
             usenet_profiles: vec![p.clone()],
@@ -424,7 +423,7 @@ mod tests {
             source: Some(crate::config::SourceKind::Alldebrid),
             usenet_profiles: vec![
                 profile(&upload, "upload", UsenetRole::Upload),
-                profile(&dedicated, "replica", UsenetRole::Download),
+                profile(&dedicated, "replica", UsenetRole::Checker),
             ],
             ..Default::default()
         };
@@ -481,5 +480,60 @@ mod tests {
         .await
         .unwrap();
         assert!(cancelled.is_none());
+    }
+
+    #[tokio::test]
+    async fn fingerprinting_ignores_transfer_accounts_and_only_probes_checker() {
+        let transfer = MockNntp::start(MockNntpConfig {
+            credentials: None,
+            group_high: HashMap::from([
+                ("alt.binaries.boneless".into(), 36_851_580),
+                ("alt.binaries.test".into(), 28_467_488_505),
+            ]),
+            ..Default::default()
+        })
+        .await;
+        let checker = MockNntp::start(MockNntpConfig {
+            credentials: None,
+            greeting: 201,
+            posting_allowed: false,
+            group_high: HashMap::from([
+                ("alt.binaries.boneless".into(), 36_851_580),
+                ("alt.binaries.test".into(), 28_467_488_505),
+            ]),
+            ..Default::default()
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let upload_p = profile(&transfer, "upload", UsenetRole::Upload);
+        let download_p = profile(&transfer, "download", UsenetRole::Download);
+        let both_p = profile(&transfer, "both", UsenetRole::Both);
+        let checker_p = profile(&checker, "comprobador", UsenetRole::Checker);
+        let cfg = WorkerConfig {
+            usenet_profiles: vec![
+                upload_p.clone(),
+                download_p.clone(),
+                both_p.clone(),
+                checker_p.clone(),
+            ],
+            active_usenet_profile: Some("upload".into()),
+            source_usenet_profile: Some("download".into()),
+            ..Default::default()
+        };
+        let ctx = WorkerContext::open(
+            Paths::under(dir.path()),
+            cfg,
+            Arc::new(MemorySecretStore::default()),
+        )
+        .unwrap();
+
+        ctx.refresh_missing_usenet_fingerprints().await;
+        assert_eq!(transfer.state.connections_total.load(Ordering::Relaxed), 0);
+        assert_eq!(transfer.state.group_commands.load(Ordering::Relaxed), 0);
+        assert!(load(&ctx, &upload_p).is_none());
+        assert!(load(&ctx, &download_p).is_none());
+        assert!(load(&ctx, &both_p).is_none());
+        assert_eq!(checker.state.group_commands.load(Ordering::Relaxed), 3);
+        assert!(load(&ctx, &checker_p).is_some());
     }
 }

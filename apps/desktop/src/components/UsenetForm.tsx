@@ -56,6 +56,7 @@ export function UsenetForm({
   showGroup = false,
   showConnections = true,
   hidePassword = false,
+  connectionLimit = Infinity,
 }: {
   value: UsenetDraft;
   onChange: (d: UsenetDraft) => void;
@@ -63,10 +64,11 @@ export function UsenetForm({
   showGroup?: boolean;
   showConnections?: boolean;
   hidePassword?: boolean;
+  connectionLimit?: number;
 }) {
   const { t } = useTranslation();
   const set = (p: Partial<UsenetDraft>) => onChange({ ...value, ...p });
-  const effective = effectiveConnections(value.conns, value.percent);
+  const effective = Math.min(connectionLimit, effectiveConnections(value.conns, value.percent));
   return (
     <div className="@container space-y-4">
       <Field label={t("usenet.host")}>
