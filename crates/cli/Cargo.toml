@@ -40,7 +40,6 @@ sha2 = { workspace = true, optional = true }
 subtle = { version = "2.6", optional = true }
 
 [dev-dependencies]
-reborn-coordinator = { workspace = true }
 reborn-testkit = { workspace = true }
 reborn-providers = { workspace = true }
 tempfile = { workspace = true }

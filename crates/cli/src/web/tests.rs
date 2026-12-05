@@ -3,10 +3,10 @@ use crate::web::auth::AuthState;
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
-use reborn_coordinator::{api, serve, store};
 use reborn_core::{ByteRate, ByteSize, Secret};
 use reborn_providers::net_guard::NetPolicy;
 use reborn_testkit::alldebrid_mock::{AllDebridMock, MOCK_API_KEY, MockLink};
+use reborn_testkit::coordinator_mock::CoordinatorMock;
 use reborn_testkit::http_origin::{FileSpec, HttpOrigin};
 use reborn_testkit::nntp_server::{MockNntp, MockNntpConfig};
 use reborn_worker::secrets::{EnvSecretStore, LayeredStore, SecretStore, names};
@@ -17,7 +17,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
 const HOST: &str = "127.0.0.1:8484";
@@ -125,55 +124,10 @@ impl Client {
     }
 }
 
-struct Coordinator {
-    url: String,
-    store: store::Store,
-    _dir: TempDir,
-    task: JoinHandle<()>,
-}
-
-async fn coordinator() -> Coordinator {
-    let dir = tempfile::tempdir().unwrap();
-    let st = store::Store::open(
-        &dir.path().join("coordinator.db"),
-        store::QueueSettings {
-            lease_secs: 30,
-            heartbeat_secs: 1,
-            max_attempts: 3,
-        },
-    )
-    .unwrap();
-    let salt = [7u8; 16];
-    let state = api::state(
-        st.clone(),
-        api::AppConfig {
-            nzb_dir: dir.path().join("nzb"),
-            admin_password_hash: api::hash_password(&salt, "unused-test-password"),
-            admin_salt: salt,
-            secure_cookies: false,
-            trust_proxy: false,
-            offline_after_secs: 300,
-            recommended: Default::default(),
-            telegram: Default::default(),
-        },
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
-        let _ = serve(listener, state).await;
-    });
-    Coordinator {
-        url,
-        store: st,
-        _dir: dir,
-        task,
-    }
-}
-
-impl Drop for Coordinator {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+/// The coordinator's worker protocol (the real coordinator lives in its own
+/// repository, which runs the worker end to end against it).
+async fn coordinator() -> CoordinatorMock {
+    CoordinatorMock::start().await
 }
 
 #[tokio::test]
@@ -191,12 +145,7 @@ async fn cli_enrollment_without_keyring_persists_private_token_and_config() {
         secrets.clone(),
     )
     .unwrap();
-    let first_enrollment = Secret::new(
-        coord
-            .store
-            .create_enrollment_token("headless", 3600, api::now())
-            .unwrap(),
-    );
+    let first_enrollment = Secret::new(coord.enrollment_token());
     crate::enroll_coordinator(
         &mut ctx,
         &secrets,
@@ -210,12 +159,7 @@ async fn cli_enrollment_without_keyring_persists_private_token_and_config() {
     let token_path = temp.path().join(names::COORDINATOR_TOKEN);
     let first_token = Secret::new(std::fs::read_to_string(&token_path).unwrap());
     let first_config = std::fs::read(&ctx.paths.config_file).unwrap();
-    let enrollment = Secret::new(
-        coord
-            .store
-            .create_enrollment_token("headless", 3600, api::now())
-            .unwrap(),
-    );
+    let enrollment = Secret::new(coord.enrollment_token());
 
     let error = crate::enroll_coordinator(
         &mut ctx,
@@ -233,7 +177,7 @@ async fn cli_enrollment_without_keyring_persists_private_token_and_config() {
     assert!(!error.contains(enrollment.expose()));
     assert!(std::fs::read_to_string(&token_path).unwrap() == first_token.expose());
     assert_eq!(std::fs::read(&ctx.paths.config_file).unwrap(), first_config);
-    assert_eq!(coord.store.list_workers(api::now(), 300).unwrap().len(), 1);
+    assert_eq!(coord.worker_count(), 1);
 
     // The failed attempt left the same enrollment token usable.
     crate::enroll_coordinator(
@@ -262,10 +206,7 @@ async fn cli_enrollment_without_keyring_persists_private_token_and_config() {
     assert!(config.coordinator.enabled);
     assert_eq!(config.coordinator.url.as_deref(), Some(coord.url.as_str()));
     assert!(config.coordinator.consent_at.is_some());
-    let id = coord
-        .store
-        .authenticate_worker(token.expose(), api::now())
-        .unwrap();
+    let id = coord.authenticate(token.expose()).unwrap();
     assert_eq!(config.coordinator.worker_id, Some(id));
     assert!(
         !std::fs::read_to_string(&ctx.paths.config_file)
@@ -361,19 +302,7 @@ async fn session_protects_routes_and_api_commands_use_simulated_services() {
     let origin = HttpOrigin::start().await;
     let nntp = mock_nntp().await;
     let coord = coordinator().await;
-    let (worker_id, worker_token) = coord
-        .store
-        .register_worker(
-            &coord
-                .store
-                .create_enrollment_token("web test", 3600, api::now())
-                .unwrap(),
-            "web-worker",
-            "test",
-            "0.1.0",
-            api::now(),
-        )
-        .unwrap();
+    let (worker_id, worker_token) = coord.register_worker("web-worker");
     let (service, secrets) = service(&temp, &ad, &nntp).await;
     secrets
         .session
@@ -392,14 +321,7 @@ async fn session_protects_routes_and_api_commands_use_simulated_services() {
             error: None,
         },
     );
-    assert_eq!(
-        coord
-            .store
-            .import_links(hoster_link, 0, api::now())
-            .unwrap()
-            .added,
-        1
-    );
+    coord.enqueue(hoster_link);
 
     let mut client = Client::new(router(Arc::clone(&service)));
     // The browser receives a session cookie and a CSRF token before commands.
@@ -449,7 +371,7 @@ async fn session_protects_routes_and_api_commands_use_simulated_services() {
     assert_eq!(dest_check["posting_allowed"], true);
 
     // Empty token selects the headless existing-worker-token path. The local
-    // coordinator store is real; all upstream transfer providers remain mocks.
+    // coordinator speaks the real worker protocol; every service is a mock.
     let (status, joined) = client
         .command(
             "coordinator_join",
@@ -469,7 +391,7 @@ async fn session_protects_routes_and_api_commands_use_simulated_services() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if coord.store.stats(api::now(), 300).unwrap().jobs_completed == 1 {
+        if coord.completed().len() == 1 {
             break;
         }
         assert!(
@@ -489,13 +411,7 @@ async fn session_protects_routes_and_api_commands_use_simulated_services() {
     assert_eq!(status, StatusCode::OK, "{stopped}");
     let (status, left) = client.command("coordinator_leave", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{left}");
-    assert_eq!(
-        coord
-            .store
-            .authenticate_worker(&worker_token, api::now())
-            .unwrap(),
-        worker_id
-    );
+    assert_eq!(coord.authenticate(&worker_token), Some(worker_id));
     service.shutdown().await;
 }
 
@@ -555,27 +471,8 @@ async fn manual_browser_fixture() {
     );
     let nntp = mock_nntp().await;
     let coord = coordinator().await;
-    let (worker_id, worker_token) = coord
-        .store
-        .register_worker(
-            &coord
-                .store
-                .create_enrollment_token("manual UI fixture", 3600, api::now())
-                .unwrap(),
-            "web-fixture-worker",
-            "test",
-            "0.1.0",
-            api::now(),
-        )
-        .unwrap();
-    assert_eq!(
-        coord
-            .store
-            .import_links(hoster_link, 0, api::now())
-            .unwrap()
-            .added,
-        1
-    );
+    let (worker_id, worker_token) = coord.register_worker("web-fixture-worker");
+    coord.enqueue(hoster_link);
 
     // Keep a completely fresh config so the browser walks through the actual
     // three-step assistant. The credentials are dummy values in memory only.

@@ -7,10 +7,13 @@
 //! * [`http_origin`]: HTTP server streaming synthetic files with optional
 //!   Range support, ETag, mid-stream disconnects and throttling.
 //! * [`metadata_mock`]: TMDB v3 and TheTVDB v4 mock for the media renamer.
+//! * [`coordinator_mock`]: worker protocol of the coordinator (enrollment,
+//!   leases, completion) for the worker and CLI tests.
 //! * [`shaper`]: TCP proxy adding latency and per-connection / per-line
 //!   bandwidth caps, for benchmarks that need a realistic network path.
 
 pub mod alldebrid_mock;
+pub mod coordinator_mock;
 pub mod http_origin;
 pub mod metadata_mock;
 pub mod nntp_server;

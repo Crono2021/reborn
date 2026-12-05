@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   cli:
-    name: CLI + coordinator (${{ matrix.target }})
+    name: CLI (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
@@ -29,14 +29,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      # The coordinator embeds the admin panel and the CLI embeds the desktop UI.
+      # The CLI embeds the desktop UI. The coordinator is built and released
+      # from its own repository (sl13-dev/reborn-coordinator), Linux only.
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install --frozen-lockfile --filter @reborn/admin... --filter @reborn/desktop...
-      - run: pnpm --filter @reborn/admin build
+      - run: pnpm install --frozen-lockfile --filter @reborn/desktop...
       - run: pnpm --filter @reborn/desktop build
       - uses: Swatinem/rust-cache@v2
         with:
@@ -54,7 +54,7 @@ jobs:
           fi
           for t in ${{ matrix.target }}; do
             rustup target add "$t"
-            cargo build --release --locked --target "$t" -p reborn-cli -p reborn-coordinator --features reborn-cli/web
+            cargo build --release --locked --target "$t" -p reborn-cli --features reborn-cli/web
           done
       - name: Package with checksums
         shell: bash
@@ -62,7 +62,7 @@ jobs:
           set -euo pipefail
           for t in ${{ matrix.target }}; do
             mkdir -p "dist/$t"
-            for b in reborn reborn-coordinator; do
+            for b in reborn; do
               f=target/$t/release/$b; [ -f "$f.exe" ] && f="$f.exe"
               cp "$f" "dist/$t/"
             done
@@ -138,7 +138,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macOS (arm64 + x64 CLI, coordinator & desktop)
+    name: macOS (arm64 + x64 CLI & desktop)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

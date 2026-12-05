@@ -35,7 +35,6 @@ async-trait = { workspace = true }
 crc32fast = { workspace = true }
 
 [dev-dependencies]
-reborn-coordinator = { workspace = true }
 reqwest = { workspace = true }
 reborn-testkit = { workspace = true }
 tempfile = { workspace = true }

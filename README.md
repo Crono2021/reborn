@@ -19,7 +19,7 @@ validación con servicios reales está pendiente (ver [docs/progress.md](docs/pr
 |---|---|
 | Aplicación de escritorio (`apps/desktop`, Tauri) | Asistente, transferencias, NZB, ajustes, modo colaborativo. Windows, macOS, Linux |
 | CLI `reborn` (`crates/cli`) | Lo mismo desde terminal o en servidores/NAS |
-| Coordinador `reborn-coordinator` (`crates/coordinator` + `apps/admin`) | Cola de enlaces, reparto entre workers, catálogo, NZB, panel web |
+| Coordinador `reborn-coordinator` ([repositorio propio](https://github.com/sl13-dev/reborn-coordinator)) | Cola de enlaces, reparto entre workers, catálogo, NZB, panel web. Sólo Linux |
 
 ## Cómo funciona
 
@@ -54,12 +54,12 @@ reborn download salida.nzb --out ./recuperado   # verifica SHA-256
 reborn restore salida.manifest.json ./recuperado
 ```
 
-### Coordinador (Docker)
-```sh
-mkdir -p secrets && openssl rand -base64 24 > secrets/admin_password && chmod 600 secrets/admin_password
-docker compose -f deploy/compose.yaml up -d
-```
-Colócalo detrás de un proxy inverso HTTPS. Ver [docs/deployment.md](docs/deployment.md).
+### Coordinador
+Vive en [sl13-dev/reborn-coordinator](https://github.com/sl13-dev/reborn-coordinator),
+con sus propias releases (Linux x86_64 y aarch64) y su guía de despliegue. Usa
+los crates compartidos de este repositorio (`protocol`, `core`, `nzb`, …)
+fijados a una etiqueta de versión, y ejecuta allí las pruebas de extremo a
+extremo del worker contra el coordinador real.
 
 ## Desarrollo
 
@@ -69,7 +69,7 @@ pnpm, gitleaks.
 ```sh
 git config core.hooksPath .githooks         # escaneo de secretos antes de cada commit
 cargo test --workspace
-pnpm install && pnpm build:admin
+pnpm install
 pnpm --filter @reborn/desktop tauri dev
 ```
 

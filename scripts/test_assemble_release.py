@@ -119,7 +119,6 @@ def make_macos_tarball(dst: Path, extra_entries: dict[str, bytes] | None = None)
     dst.parent.mkdir(parents=True, exist_ok=True)
     entries: dict[str, bytes] = {
         "reborn": b"macho-reborn",
-        "reborn-coordinator": b"macho-coord",
     }
     if extra_entries:
         entries.update(extra_entries)
@@ -178,23 +177,14 @@ class AssembleReleaseTests(unittest.TestCase):
 
     def _populate_complete_artifacts(self) -> None:
         v = self.version
-        # CLI + coordinator binaries
+        # CLI binaries (the coordinator ships from sl13-dev/reborn-coordinator)
         for rel, content in (
             ("reborn-x86_64-unknown-linux-gnu/reborn", make_elf64_stub(AR.EM_X86_64, b"cli-x64")),
-            (
-                "reborn-x86_64-unknown-linux-gnu/reborn-coordinator",
-                make_elf64_stub(AR.EM_X86_64, b"coord-x64"),
-            ),
             (
                 "reborn-aarch64-unknown-linux-gnu/reborn",
                 make_elf64_stub(AR.EM_AARCH64, b"cli-arm64"),
             ),
-            (
-                "reborn-aarch64-unknown-linux-gnu/reborn-coordinator",
-                make_elf64_stub(AR.EM_AARCH64, b"coord-arm64"),
-            ),
             ("reborn-x86_64-pc-windows-msvc/reborn.exe", b"MZwin-cli"),
-            ("reborn-x86_64-pc-windows-msvc/reborn-coordinator.exe", b"MZwin-coord"),
         ):
             p = self.artifacts / rel
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -308,11 +298,6 @@ class AssembleReleaseTests(unittest.TestCase):
             "windows-x86_64-cli",
             "macos-aarch64-cli",
             "macos-x86_64-cli",
-            "linux-x86_64-coordinator",
-            "linux-aarch64-coordinator",
-            "windows-x86_64-coordinator",
-            "macos-aarch64-coordinator",
-            "macos-x86_64-coordinator",
         }
         self.assertEqual(set(manifest["targets"].keys()), expected_targets)
         self.assertEqual(set(manifest["archives"].keys()), expected_archives)
@@ -323,10 +308,8 @@ class AssembleReleaseTests(unittest.TestCase):
             self.assertNotIn("signature", arch)
             self.assertTrue(arch["url"].startswith("https://github.com/sl13-dev/reborn/releases/download/v0.1.16/"))
             self.assertIn("member", arch)
-            if key.endswith("-cli"):
-                self.assertIn(arch["member"], ("reborn", "reborn.exe"))
-            else:
-                self.assertIn(arch["member"], ("reborn-coordinator", "reborn-coordinator.exe"))
+            self.assertTrue(key.endswith("-cli"), key)
+            self.assertIn(arch["member"], ("reborn", "reborn.exe"))
 
         files = {p.name for p in self.out.iterdir()}
         self.assertEqual(len(files), 14)
@@ -356,9 +339,9 @@ class AssembleReleaseTests(unittest.TestCase):
             "reborn-cli_0.1.16_macos-x64.tar.gz",
         ):
             with tarfile.open(self.out / name, "r:gz") as tf:
-                self.assertEqual(sorted(tf.getnames()), ["reborn", "reborn-coordinator"])
+                self.assertEqual(sorted(tf.getnames()), ["reborn"])
         with zipfile.ZipFile(self.out / "reborn-cli_0.1.16_windows-x64.zip") as zf:
-            self.assertEqual(sorted(zf.namelist()), ["reborn-coordinator.exe", "reborn.exe"])
+            self.assertEqual(sorted(zf.namelist()), ["reborn.exe"])
 
         # Verify SHA256SUMS.txt covers all 13 other files with accurate hashes
         sum_lines = (self.out / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
@@ -396,12 +379,9 @@ class AssembleReleaseTests(unittest.TestCase):
         for arch in manifest["archives"].values():
             self.assertIn("signature", arch)
             self.assertRegex(arch["signature"], r"^[0-9a-f]{128}$")
-        # Archive signatures bind `--member` so CLI and coordinator signatures
-        # over the same tarball are distinct.
-        self.assertNotEqual(
-            manifest["archives"]["linux-x86_64-cli"]["signature"],
-            manifest["archives"]["linux-x86_64-coordinator"]["signature"],
-        )
+        # Archive signatures bind the target key, so each archive has its own.
+        signatures = [a["signature"] for a in manifest["archives"].values()]
+        self.assertEqual(len(set(signatures)), len(signatures))
 
     def test_pubkey_without_signing_key_fails(self) -> None:
         with self.assertRaisesRegex(AR.ReleaseError, "REBORN_SIGNING_KEY is missing"):
@@ -496,11 +476,8 @@ class AssembleReleaseTests(unittest.TestCase):
         v = self.version
         required_paths = [
             "reborn-x86_64-unknown-linux-gnu/reborn",
-            "reborn-x86_64-unknown-linux-gnu/reborn-coordinator",
             "reborn-aarch64-unknown-linux-gnu/reborn",
-            "reborn-aarch64-unknown-linux-gnu/reborn-coordinator",
             "reborn-x86_64-pc-windows-msvc/reborn.exe",
-            "reborn-x86_64-pc-windows-msvc/reborn-coordinator.exe",
             f"desktop-ubuntu-22.04/appimage/reborn_{v}_amd64.AppImage",
             f"desktop-ubuntu-22.04/deb/reborn_{v}_amd64.deb",
             f"desktop-ubuntu-24.04-arm/appimage/reborn_{v}_aarch64.AppImage",

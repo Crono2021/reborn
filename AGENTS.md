@@ -2,6 +2,10 @@
 
 - **Layout**: workspace Rust en `crates/*`; la app Tauri (`apps/desktop/src-tauri`)
   es un workspace aparte. Frontends en `apps/*` y `packages/ui` (pnpm).
+- **Coordinador**: está en `sl13-dev/reborn-coordinator` y usa por git, fijados a una
+  etiqueta, los crates compartidos de aquí (`protocol`, `core`, `nzb`, `updater`,
+  `testkit`, `worker`, …). Un cambio de protocolo debe seguir funcionando con
+  coordinadores ya desplegados; los tests de aquí usan `reborn_testkit::coordinator_mock`.
 - **Comprobar siempre**: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, `cargo deny check`, `pnpm -r typecheck`.
 - **Toolchain**: usa rustup (`~/.cargo/bin` delante en PATH); la versión se fija en

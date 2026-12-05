@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 reborn-yenc = { workspace = true }
+reborn-protocol = { workspace = true }
+serde = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }

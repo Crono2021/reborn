@@ -64,9 +64,8 @@ arch_of() { case "$1" in aarch64-*) echo arm64 ;; x86_64-*) echo x64 ;; esac; }
 
 rustup target add "${targets[@]}"
 
-# The coordinator and CLI embed their web interfaces at compile time.
+# The CLI embeds its web interface at compile time.
 pnpm install --frozen-lockfile
-pnpm --filter @reborn/admin build
 pnpm --filter @reborn/desktop build
 
 # libmediainfo for the media renamer (universal, so one copy serves both).
@@ -84,9 +83,9 @@ for t in "${targets[@]}"; do
   if [ "$a" = x64 ]; then
     expected_macho_arch=x86_64
   fi
-  echo "==> CLI + coordinator ($t)"
-  cargo build --release --locked --target "$t" -p reborn-cli -p reborn-coordinator --features reborn-cli/web
-  for bin in reborn reborn-coordinator; do
+  echo "==> CLI ($t)"
+  cargo build --release --locked --target "$t" -p reborn-cli --features reborn-cli/web
+  for bin in reborn; do
     got_arch=$(lipo -archs "target/$t/release/$bin")
     if [ "$got_arch" != "$expected_macho_arch" ]; then
       echo "error: target/$t/release/$bin has arch '$got_arch', expected '$expected_macho_arch'" >&2
@@ -94,7 +93,7 @@ for t in "${targets[@]}"; do
     fi
   done
   # COPYFILE_DISABLE=1 omits macOS AppleDouble (._*) metadata files.
-  COPYFILE_DISABLE=1 tar -C "target/$t/release" -czf "$out/reborn-cli_${ver}_macos-$a.tar.gz" reborn reborn-coordinator
+  COPYFILE_DISABLE=1 tar -C "target/$t/release" -czf "$out/reborn-cli_${ver}_macos-$a.tar.gz" reborn
 
   if [ "$skip_desktop" = 0 ]; then
     echo "==> Desktop app ($t)"
