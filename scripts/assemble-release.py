@@ -401,22 +401,26 @@ def sign_target(
     version: str,
     sha256_hex: str,
     signing_key: str,
+    member: str | None = None,
 ) -> str:
     """Invoke `reborn update sign` passing REBORN_SIGNING_KEY only via environment."""
     env = os.environ.copy()
     env["REBORN_SIGNING_KEY"] = signing_key
+    cmd = [
+        str(reborn_bin),
+        "update",
+        "sign",
+        "--target",
+        target_key,
+        "--version",
+        version,
+        "--sha256",
+        sha256_hex,
+    ]
+    if member is not None:
+        cmd.extend(["--member", member])
     proc = subprocess.run(
-        [
-            str(reborn_bin),
-            "update",
-            "sign",
-            "--target",
-            target_key,
-            "--version",
-            version,
-            "--sha256",
-            sha256_hex,
-        ],
+        cmd,
         capture_output=True,
         text=True,
         env=env,
@@ -676,7 +680,7 @@ def assemble_release(
         }
         if signing_key:
             entry["signature"] = sign_target(
-                cli_x64, target_key, version, digest, signing_key
+                cli_x64, target_key, version, digest, signing_key, member=member
             )
         archives[target_key] = entry
 

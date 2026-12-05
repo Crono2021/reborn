@@ -168,9 +168,11 @@ struct InnerState {
     latest_manifest: Option<ReleaseManifest>,
     staged_path: Option<PathBuf>,
     staged_version: Option<String>,
-    /// Version that failed pre-swap self-check or restart, skipped by the
-    /// background auto-loop so a broken release never causes a retry loop.
-    failed_version: Option<String>,
+    /// Version and consecutive failure count for auto-update attempts.
+    /// After 2 failures on the same version, the background auto-loop skips it
+    /// until a newer version is released so a broken build never loops forever
+    /// while transient errors (e.g. brief load timeout) still get a retry.
+    failed_attempts: Option<(String, u8)>,
 }
 
 pub struct Updater {
@@ -222,7 +224,7 @@ impl Updater {
                 latest_manifest: None,
                 staged_path: None,
                 staged_version: None,
-                failed_version: None,
+                failed_attempts: None,
             }),
             op_lock: tokio::sync::Mutex::new(()),
             wake: Arc::new(tokio::sync::Notify::new()),
@@ -436,14 +438,24 @@ impl Updater {
             let sig = signature.ok_or_else(|| {
                 UpdateError::Verification("release artifact is missing Ed25519 signature".into())
             })?;
-            crypto::verify_artifact(
-                pubkey,
-                &self.install.target_key,
-                &manifest.version,
-                expected_sha256,
-                sig,
-            )
-            .map_err(UpdateError::Verification)?;
+            let verify_res = match &archive_member {
+                Some(member) => crypto::verify_archive_artifact(
+                    pubkey,
+                    &self.install.target_key,
+                    &manifest.version,
+                    member,
+                    expected_sha256,
+                    sig,
+                ),
+                None => crypto::verify_artifact(
+                    pubkey,
+                    &self.install.target_key,
+                    &manifest.version,
+                    expected_sha256,
+                    sig,
+                ),
+            };
+            verify_res.map_err(UpdateError::Verification)?;
         }
 
         let url = Url::parse(raw_url).map_err(|e| UpdateError::Url(e.to_string()))?;
@@ -457,7 +469,13 @@ impl Updater {
             g.status.error = None;
         }
 
-        let ext = if cfg!(windows) { ".exe.new" } else { ".new" };
+        // Use a real `.exe` suffix on Windows so ShellExecute / `Start-Process`
+        // launches NSIS installers cleanly and CLI self-checks work reliably.
+        let ext = match &self.install.strategy {
+            InstallStrategy::WindowsNsisInstaller => "-setup.exe",
+            _ if cfg!(windows) => ".exe",
+            _ => ".new",
+        };
         let safe_ver: String = manifest
             .version
             .chars()
@@ -532,9 +550,13 @@ impl Updater {
         match res {
             Ok(()) => {
                 let mut g = self.inner.lock().unwrap();
-                g.staged_path = Some(staged_path.clone());
+                if let Some(prev) = g.staged_path.replace(staged_path.clone())
+                    && prev != staged_path
+                {
+                    let _ = std::fs::remove_file(prev);
+                }
                 g.staged_version = Some(manifest.version.clone());
-                g.failed_version = None;
+                g.failed_attempts = None;
                 g.status.state = UpdateState::ReadyToRestart;
                 Ok(staged_path)
             }
@@ -542,7 +564,11 @@ impl Updater {
                 let _ = tokio::fs::remove_file(&staged_path).await;
                 let mut g = self.inner.lock().unwrap();
                 if matches!(e, UpdateError::Verification(_)) {
-                    g.failed_version = Some(manifest.version.clone());
+                    let count = match &g.failed_attempts {
+                        Some((v, n)) if v == &manifest.version => n.saturating_add(1),
+                        _ => 1,
+                    };
+                    g.failed_attempts = Some((manifest.version.clone(), count));
                 }
                 g.status.state = UpdateState::Error;
                 g.status.error = Some(e.to_string());
@@ -704,7 +730,9 @@ impl Updater {
                         {
                             let skip_failed = {
                                 let g = this.inner.lock().unwrap();
-                                g.failed_version.is_some() && g.failed_version == st.latest_version
+                                g.failed_attempts.as_ref().is_some_and(|(v, n)| {
+                                    Some(v.as_str()) == st.latest_version.as_deref() && *n >= 2
+                                })
                             };
                             if skip_failed {
                                 tracing::warn!(
@@ -750,7 +778,15 @@ impl Updater {
                                                 );
                                                 this.update_ready.store(false, Ordering::Release);
                                                 let mut g = this.inner.lock().unwrap();
-                                                g.failed_version = st.latest_version.clone();
+                                                if let Some(ver) = st.latest_version.clone() {
+                                                    let count = match &g.failed_attempts {
+                                                        Some((v, n)) if v == &ver => {
+                                                            n.saturating_add(1)
+                                                        }
+                                                        _ => 1,
+                                                    };
+                                                    g.failed_attempts = Some((ver, count));
+                                                }
                                                 g.status.state = UpdateState::Error;
                                                 g.status.error = Some(e.to_string());
                                             }
@@ -1080,8 +1116,8 @@ mod tests {
         assert!(matches!(err, UpdateError::Verification(_)));
         assert_eq!(std::fs::read(&target_bin).unwrap(), b"good-binary");
         assert_eq!(
-            updater.inner.lock().unwrap().failed_version.as_deref(),
-            Some("0.2.0")
+            updater.inner.lock().unwrap().failed_attempts,
+            Some(("0.2.0".into(), 1))
         );
 
         srv.abort();
@@ -1132,17 +1168,19 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let tar_sig = crypto::sign_artifact(
+        let tar_sig = crypto::sign_archive_artifact(
             &kp.private_key_pkcs8_hex,
             "linux-x86_64-cli",
             "0.2.0",
+            "reborn",
             &tar_sha,
         )
         .unwrap();
-        let zip_sig = crypto::sign_artifact(
+        let zip_sig = crypto::sign_archive_artifact(
             &kp.private_key_pkcs8_hex,
             "windows-x86_64-cli",
             "0.2.0",
+            "reborn.exe",
             &zip_sha,
         )
         .unwrap();

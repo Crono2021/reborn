@@ -179,7 +179,8 @@ fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
-/// Removes leftover `*.reborn-old` files created by a previous self-update.
+/// Removes leftover `*.reborn-old` backups and stale `.reborn-update-*`
+/// temporary files from previous self-updates.
 pub fn cleanup_old_binary() {
     let target = std::env::var_os("APPIMAGE")
         .map(PathBuf::from)
@@ -187,6 +188,26 @@ pub fn cleanup_old_binary() {
     if let Some(path) = target {
         let old = old_backup_path(&path);
         let _ = std::fs::remove_file(old);
+        if let Some(parent) = path.parent() {
+            sweep_stale_temp_files(parent);
+        }
+    }
+    sweep_stale_temp_files(&std::env::temp_dir());
+}
+
+fn sweep_stale_temp_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let my_pid = format!("-{}-", std::process::id());
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(".reborn-update-") && !name_str.contains(&my_pid) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -392,11 +413,15 @@ pub fn apply_and_restart(strategy: &InstallStrategy, staged: &Path) -> Result<()
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 const RELAUNCH_SCRIPT: &str = "$p = Get-Process -Id ([int]$env:REBORN_UPDATER_PID) -ErrorAction SilentlyContinue; \
                     if ($p) { $p.WaitForExit(30000) | Out-Null }; \
-                    $inst = Start-Process -FilePath $env:REBORN_UPDATER_INSTALLER -ArgumentList '/S' -Wait -PassThru; \
-                    if ($inst.ExitCode -eq 0 -and $env:REBORN_UPDATER_EXE -and (Test-Path -LiteralPath $env:REBORN_UPDATER_EXE)) { \
-                        Start-Process -FilePath $env:REBORN_UPDATER_EXE \
-                    }; \
-                    Remove-Item -LiteralPath $env:REBORN_UPDATER_INSTALLER -Force -ErrorAction SilentlyContinue";
+                    try { \
+                        Start-Process -FilePath $env:REBORN_UPDATER_INSTALLER -ArgumentList '/S' -Wait | Out-Null \
+                    } catch { \
+                    } finally { \
+                        if ($env:REBORN_UPDATER_EXE -and (Test-Path -LiteralPath $env:REBORN_UPDATER_EXE)) { \
+                            Start-Process -FilePath $env:REBORN_UPDATER_EXE \
+                        }; \
+                        Remove-Item -LiteralPath $env:REBORN_UPDATER_INSTALLER -Force -ErrorAction SilentlyContinue \
+                    }";
                 let exe = std::env::current_exe().unwrap_or_default();
                 let spawned = Command::new("powershell.exe")
                     .args([

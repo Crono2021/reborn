@@ -733,8 +733,9 @@ async fn update_ready_drains_and_min_version_wakes_updater() {
         .import_links("https://hoster.example/drain-test", 0, api::now())
         .unwrap();
 
-    // 1. When update_ready is true, the worker must not claim jobs.
+    // 1. When update_ready is true, the worker must park safely and not claim jobs.
     let ready = Arc::new(AtomicBool::new(true));
+    let parked = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(tokio::sync::Notify::new());
     let stop = CancellationToken::new();
     let run = tokio::spawn(coordinated::run_loop_with_updates(
@@ -745,11 +746,20 @@ async fn update_ready_drains_and_min_version_wakes_updater() {
         None,
         coordinated::UpdateHooks {
             ready: Some(Arc::clone(&ready)),
+            parked: Some(Arc::clone(&parked)),
             wake: Some(Arc::clone(&wake)),
         },
     ));
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !parked.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker should park safely when update_ready is set");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let jobs = c.store.list_jobs(None, None, 10, 0).unwrap();
     assert_eq!(
         jobs[0].state, "pending",

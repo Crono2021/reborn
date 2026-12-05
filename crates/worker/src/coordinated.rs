@@ -572,13 +572,38 @@ async fn sleep_or_stop(d: Duration, stop: &CancellationToken) -> bool {
 }
 
 /// Coordination hooks between the worker pull loop and the background
-/// auto-updater: allows draining cleanly after the current job when an update
-/// is ready, and waking the updater immediately when the coordinator advertises
-/// a newer or required version.
+/// auto-updater:
+/// - `ready`: raised by the updater once a verified update is staged; the loop
+///   will not claim new jobs while `ready` is set.
+/// - `parked`: raised by the loop ONLY while parked safely outside any active
+///   claim, transfer, or complete/fail submission, so the updater never
+///   restarts mid-claim or before a finished NZB is reported.
+/// - `wake`: notified when the coordinator advertises a newly seen newer or
+///   required version.
 #[derive(Clone, Default)]
 pub struct UpdateHooks {
     pub ready: Option<Arc<AtomicBool>>,
+    pub parked: Option<Arc<AtomicBool>>,
     pub wake: Option<Arc<tokio::sync::Notify>>,
+}
+
+struct ParkGuard(Option<Arc<AtomicBool>>);
+
+impl ParkGuard {
+    fn enter(flag: &Option<Arc<AtomicBool>>) -> Self {
+        if let Some(f) = flag {
+            f.store(true, Ordering::Release);
+        }
+        Self(flag.clone())
+    }
+}
+
+impl Drop for ParkGuard {
+    fn drop(&mut self) {
+        if let Some(f) = &self.0 {
+            f.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// The pull loop. Returns when `stop` is cancelled, or with an error when
@@ -616,6 +641,7 @@ pub async fn run_loop_with_updates(
         crate::replica::run(&replica_ctx, &replica_client, &replica_stop).await;
     }));
     let _poller = AbortOnDrop(poller);
+    let mut last_claim_woken: Option<String> = None;
     loop {
         if stop.is_cancelled() {
             let _ = client
@@ -628,14 +654,16 @@ pub async fn run_loop_with_updates(
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
         {
-            // A verified update is staged: do not claim another job so the
-            // updater sees the worker idle and restarts immediately.
+            // A verified update is staged: park safely without claiming
+            // another job so the updater restarts immediately.
+            let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(Duration::from_secs(1), &stop).await;
             continue;
         }
         let avail = ctx.availability().await;
         if !avail.is_available() {
             let _ = client.status(status_of(&avail), None).await;
+            let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(timing.idle_poll, &stop).await;
             continue;
         }
@@ -661,19 +689,23 @@ pub async fn run_loop_with_updates(
                     &e.to_string(),
                     true,
                 );
+                let _parked = ParkGuard::enter(&updates.parked);
                 sleep_or_stop(timing.idle_poll, &stop).await;
                 continue;
             }
         };
         if claim.update_required {
-            ctx.status.set_update_required(
-                claim
-                    .min_worker_version
-                    .clone()
-                    .or_else(|| Some("latest".into())),
-            );
-            if let Some(wake) = &updates.wake {
-                wake.notify_one();
+            ctx.status
+                .set_update_required(claim.min_worker_version.clone());
+            let wake_key = claim
+                .min_worker_version
+                .clone()
+                .unwrap_or_else(|| "required".into());
+            if last_claim_woken.as_deref() != Some(wake_key.as_str()) {
+                last_claim_woken = Some(wake_key);
+                if let Some(wake) = &updates.wake {
+                    wake.notify_one();
+                }
             }
             tracing::warn!(
                 min_version = ?claim.min_worker_version,
@@ -682,11 +714,13 @@ pub async fn run_loop_with_updates(
             );
         } else {
             ctx.status.set_update_required(None);
+            last_claim_woken = None;
         }
         apply_recommended(&ctx, &claim.recommended_limits);
         let Some(a) = claim.assignment else {
             let wait = Duration::from_secs(claim.retry_after_secs)
                 .clamp(timing.idle_poll, timing.max_idle_poll);
+            let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(wait, &stop).await;
             continue;
         };
@@ -735,11 +769,8 @@ pub async fn run_loop_with_updates(
             .await;
         hb.abort();
         ctx.status.set_lease(None);
-        if let Some(c) = &current {
-            *c.lock().await = None;
-        }
         let reason = *stop_reason.lock().unwrap();
-        match result {
+        let outcome: Result<(), WorkerError> = match result {
             Ok(r) => {
                 let req = proto::CompleteRequest {
                     assignment_id: a.assignment_id.clone(),
@@ -813,6 +844,7 @@ pub async fn run_loop_with_updates(
                 if !sent {
                     tracing::warn!(nzb = %r.nzb_path.display(), "result kept locally; coordinator did not accept it");
                 }
+                Ok(())
             }
             Err(e) => {
                 let retryable = !e.is_account_problem() && !e.is_permanent();
@@ -833,13 +865,19 @@ pub async fn run_loop_with_updates(
                             Some(reborn_core::redact(&e.to_string())),
                         )
                         .await;
-                    return Err(e);
-                }
-                if reason.is_none() && !stop.is_cancelled() {
-                    tracing::warn!(error = %e, "job failed");
+                    Err(e)
+                } else {
+                    if reason.is_none() && !stop.is_cancelled() {
+                        tracing::warn!(error = %e, "job failed");
+                    }
+                    Ok(())
                 }
             }
+        };
+        if let Some(c) = &current {
+            *c.lock().await = None;
         }
+        outcome?;
     }
 }
 
@@ -934,6 +972,7 @@ fn spawn_overview_poller(
     wake_updater: Option<Arc<tokio::sync::Notify>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut last_woken_version: Option<String> = None;
         loop {
             if let Some(id) = &worker_id
                 && let Err(e) = sync_nick(&client, &status, id).await
@@ -942,17 +981,24 @@ fn spawn_overview_poller(
             }
             match client.overview().await {
                 Ok(n) => {
-                    let has_newer = n
+                    let newer_min = n
+                        .min_worker_version
+                        .as_deref()
+                        .filter(|v| !proto::version_meets_minimum(crate::status::APP_VERSION, v));
+                    let newer_latest = n
                         .latest_worker_version
                         .as_deref()
-                        .is_some_and(|v| proto::is_newer_version(v, crate::status::APP_VERSION));
-                    let below_min = n.min_worker_version.as_deref().is_some_and(|v| {
-                        !proto::version_meets_minimum(crate::status::APP_VERSION, v)
-                    });
-                    if (has_newer || below_min)
-                        && let Some(wake) = &wake_updater
+                        .filter(|v| proto::is_newer_version(v, crate::status::APP_VERSION));
+                    let advertised = newer_min.or(newer_latest).map(str::to_string);
+                    if let Some(ver) = &advertised
+                        && last_woken_version.as_deref() != Some(ver.as_str())
                     {
-                        wake.notify_one();
+                        last_woken_version = Some(ver.clone());
+                        if let Some(wake) = &wake_updater {
+                            wake.notify_one();
+                        }
+                    } else if advertised.is_none() {
+                        last_woken_version = None;
                     }
                     status.set_network(n);
                 }

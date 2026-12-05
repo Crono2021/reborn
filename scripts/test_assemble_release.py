@@ -396,6 +396,12 @@ class AssembleReleaseTests(unittest.TestCase):
         for arch in manifest["archives"].values():
             self.assertIn("signature", arch)
             self.assertRegex(arch["signature"], r"^[0-9a-f]{128}$")
+        # Archive signatures bind `--member` so CLI and coordinator signatures
+        # over the same tarball are distinct.
+        self.assertNotEqual(
+            manifest["archives"]["linux-x86_64-cli"]["signature"],
+            manifest["archives"]["linux-x86_64-coordinator"]["signature"],
+        )
 
     def test_pubkey_without_signing_key_fails(self) -> None:
         with self.assertRaisesRegex(AR.ReleaseError, "REBORN_SIGNING_KEY is missing"):
@@ -557,6 +563,10 @@ class AssembleReleaseTests(unittest.TestCase):
         AR.verify_compiled_reborn_version(helper, "0.1.16")
         sig = AR.sign_target(helper, "linux-x86_64-cli", "0.1.16", "b" * 64, "secret-key")
         self.assertEqual(sig, "a" * 128)
+        arch_sig = AR.sign_target(
+            helper, "linux-x86_64-cli", "0.1.16", "b" * 64, "secret-key", member="reborn"
+        )
+        self.assertEqual(arch_sig, "a" * 128)
 
 
 if __name__ == "__main__":

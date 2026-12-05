@@ -159,6 +159,9 @@ enum UpdateAction {
         version: String,
         #[arg(long)]
         sha256: String,
+        /// Archive member filename (switches to domain-separated archive signing).
+        #[arg(long)]
+        member: Option<String>,
     },
 }
 
@@ -612,12 +615,14 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Cmd::Worker => {
+            use std::sync::atomic::{AtomicBool, Ordering};
             let auto_update = config.auto_update;
             let ctx = Arc::new(WorkerContext::open(paths, config, secrets).map_err(e2s)?);
             let client = Arc::new(reborn_worker::coordinated::client_for(&ctx).map_err(e2s)?);
             let stop = ctrl_c_token();
             let current_obs: Arc<tokio::sync::Mutex<Option<Arc<runner::RunObserver>>>> =
                 Arc::default();
+            let parked = Arc::new(AtomicBool::new(false));
             let updates = if let Ok(updater) =
                 reborn_updater::Updater::new(reborn_updater::UpdaterConfig::for_component(
                     reborn_updater::Component::Cli,
@@ -625,15 +630,13 @@ async fn run(cli: Cli) -> Result<(), String> {
                     auto_update,
                 )) {
                 let updater = Arc::new(updater);
-                let obs = Arc::clone(&current_obs);
+                let is_parked = Arc::clone(&parked);
                 let hooks = reborn_worker::coordinated::UpdateHooks {
                     ready: Some(updater.update_ready_flag()),
                     wake: Some(updater.wake_handle()),
+                    parked: Some(Arc::clone(&parked)),
                 };
-                updater.spawn_auto_loop(
-                    move || obs.try_lock().is_ok_and(|g| g.is_none()),
-                    stop.clone(),
-                );
+                updater.spawn_auto_loop(move || is_parked.load(Ordering::Acquire), stop.clone());
                 hooks
             } else {
                 Default::default()
@@ -1073,11 +1076,17 @@ async fn run_update(check_only: bool, action: Option<&UpdateAction>) -> Result<(
                 target,
                 version,
                 sha256,
+                member,
             } => {
                 let key = std::env::var("REBORN_SIGNING_KEY").map_err(|_| {
                     "REBORN_SIGNING_KEY environment variable is required".to_string()
                 })?;
-                let sig = reborn_updater::crypto::sign_artifact(&key, target, version, sha256)?;
+                let sig = match member.as_deref() {
+                    Some(m) => reborn_updater::crypto::sign_archive_artifact(
+                        &key, target, version, m, sha256,
+                    )?,
+                    None => reborn_updater::crypto::sign_artifact(&key, target, version, sha256)?,
+                };
                 println!("{sig}");
                 return Ok(());
             }

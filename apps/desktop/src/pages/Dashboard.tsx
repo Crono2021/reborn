@@ -132,6 +132,8 @@ export default function Dashboard({ ov, onSettings }: { ov: Overview; onSettings
                   setUpdating(true);
                   try {
                     await ipc.updateApply();
+                  } catch {
+                    await ipc.updateCheck().catch(() => {});
                   } finally {
                     setUpdating(false);
                   }
@@ -165,15 +167,18 @@ export default function Dashboard({ ov, onSettings }: { ov: Overview; onSettings
         <Notice
           tone="info"
           action={
-            ov.update_status?.can_self_update ? (
+            ov.update_status?.can_self_update &&
+            (ov.update_status.state === "available" || ov.update_status.state === "ready_to_restart") ? (
               <Button
                 variant="secondary"
-                loading={updating || ov.update_status.state === "downloading" || ov.update_status.state === "restarting"}
+                loading={updating}
                 className="h-8 shrink-0 px-3 text-xs"
                 onClick={async () => {
                   setUpdating(true);
                   try {
                     await ipc.updateApply();
+                  } catch {
+                    await ipc.updateCheck().catch(() => {});
                   } finally {
                     setUpdating(false);
                   }
