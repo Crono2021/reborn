@@ -1244,6 +1244,9 @@ struct SettingsView {
     telegram_chat_id: Option<String>,
     /// Whether a bot token is stored (the token itself is never returned).
     telegram_token_set: bool,
+    /// Group and forum topic of the hourly summary (D41).
+    telegram_stats_chat_id: Option<String>,
+    telegram_stats_topic_id: Option<String>,
     latest_worker_version: Option<String>,
     /// Whether collaborators see each other on the app's Home (D31).
     community_visible: bool,
@@ -1270,6 +1273,8 @@ async fn get_settings(State(st): State<Shared>) -> ApiResult<Json<SettingsView>>
                     tmdb_error: s.setting(crate::tmdb::KEY_LAST_ERROR)?,
                     telegram_chat_id: s.setting(KEY_CHAT)?,
                     telegram_token_set: s.setting(KEY_TOKEN)?.is_some(),
+                    telegram_stats_chat_id: s.setting(crate::stats_report::KEY_CHAT)?,
+                    telegram_stats_topic_id: s.setting(crate::stats_report::KEY_TOPIC)?,
                     latest_worker_version: s.setting(KEY_LATEST_VERSION)?,
                     community_visible: s.setting(crate::store::KEY_COMMUNITY_HIDDEN)?.as_deref()
                         != Some("1"),
@@ -1284,6 +1289,9 @@ struct SettingsBody {
     /// Absent = keep; empty = remove.
     telegram_bot_token: Option<String>,
     telegram_chat_id: Option<String>,
+    /// Absent = keep; empty = remove.
+    telegram_stats_chat_id: Option<String>,
+    telegram_stats_topic_id: Option<String>,
     latest_worker_version: Option<String>,
     /// Absent = keep.
     community_visible: Option<bool>,
@@ -1322,6 +1330,22 @@ async fn save_settings(
     {
         return Err(bad("invalid Telegram chat id"));
     }
+    let (stats_chat, stats_topic) = (
+        norm(b.telegram_stats_chat_id),
+        norm(b.telegram_stats_topic_id),
+    );
+    if let Some(c) = &stats_chat
+        && !c.is_empty()
+        && !valid_chat_id(c)
+    {
+        return Err(bad("invalid Telegram chat id for the hourly summary"));
+    }
+    if let Some(t) = &stats_topic
+        && !t.is_empty()
+        && !crate::stats_report::valid_topic_id(t)
+    {
+        return Err(bad("invalid Telegram topic id"));
+    }
     if let Some(v) = &ver
         && !v.is_empty()
         && proto::parse_version(v).is_none()
@@ -1334,6 +1358,8 @@ async fn save_settings(
             for (k, v) in [
                 (KEY_TOKEN, token),
                 (KEY_CHAT, chat),
+                (crate::stats_report::KEY_CHAT, stats_chat),
+                (crate::stats_report::KEY_TOPIC, stats_topic),
                 (KEY_LATEST_VERSION, ver),
                 (crate::tmdb::KEY_API_KEY, tmdb_key),
             ] {
@@ -1397,6 +1423,24 @@ async fn telegram_test(State(st): State<Shared>) -> ApiResult<StatusCode> {
         .send_message(&cfg, "✅ reborn: prueba de respaldo de NZB")
         .await
         .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, "telegram", e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Sends the hourly summary right now (it does not count as the hour's).
+async fn telegram_stats_test(State(st): State<Shared>) -> ApiResult<StatusCode> {
+    let client = st
+        .telegram
+        .clone()
+        .ok_or_else(|| bad("Telegram client unavailable"))?;
+    let sent =
+        crate::stats_report::send(&st.store, &client, st.cfg.offline_after_secs, now(), false)
+            .await
+            .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, "telegram", e))?;
+    if !sent {
+        return Err(bad(
+            "configure the bot token and the summary's chat id first",
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1712,6 +1756,7 @@ pub fn router(state: Shared) -> Router {
         .route("/replica-accounts/test", post(test_replica_account))
         .route("/replica-accounts/{label}", delete(delete_replica_account))
         .route("/telegram/test", post(telegram_test))
+        .route("/telegram/stats-test", post(telegram_stats_test))
         .route("/tmdb/test", post(tmdb_test))
         .route("/home", get(home))
         .route("/update", get(admin_update_status))
@@ -1826,6 +1871,15 @@ pub fn spawn_tmdb_filler(state: &Shared) -> Option<tokio::task::JoinHandle<()>> 
         state.store.clone(),
         client,
         Arc::clone(&state.tmdb_wake),
+    ))
+}
+
+/// Starts the hourly Telegram summary (idle until it is configured).
+pub fn spawn_stats_report(state: &Shared) -> Option<tokio::task::JoinHandle<()>> {
+    Some(crate::stats_report::spawn(
+        state.store.clone(),
+        state.telegram.clone()?,
+        state.cfg.offline_after_secs,
     ))
 }
 

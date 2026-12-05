@@ -5,6 +5,13 @@
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
 
+> **Resumen horario en Telegram (D41, 2026-12-05)** — **Simulado**: el
+> coordinador envía cada hora en punto a un tema de un grupo el número de
+> contenidos, los TB subidos y el top 3 del ranking, con ganancias de la
+> última hora. Configurable en **Ajustes → Avisos y copias** (grupo, tema y botón
+> «Enviar ahora»). Probado con un Telegram simulado; **pendiente** validarlo
+> con el bot y el grupo reales.
+
 > **Alta del worker sin llavero (2026-12-04)** — **Implementado**:
 > `coordinator join` guarda la credencial emitida en `coordinator.token` y la
 > configuración en `worker.json`. También verifica credenciales de worker

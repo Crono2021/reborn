@@ -208,6 +208,7 @@ async fn run() -> Result<(), String> {
     reborn_updater::cleanup_old_binary();
     let _tmdb = api::spawn_tmdb_filler(&state);
     let _replica = api::spawn_replica_checker(&state);
+    let _stats = api::spawn_stats_report(&state);
     let _updater = state
         .updater
         .spawn_auto_loop(|| true, tokio_util::sync::CancellationToken::new());

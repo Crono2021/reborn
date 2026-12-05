@@ -713,6 +713,12 @@ fn availability_rank(status: &str) -> u8 {
 }
 
 impl CommunitySnapshot {
+    /// Every collaborator with uploads, best first, with its grouping key
+    /// (`n:<nick>` or the shared anonymous key).
+    pub fn ranking_with_keys(&self) -> &[(String, reborn_protocol::RankingEntry)] {
+        &self.ranking
+    }
+
     /// What `worker_id` sees: the first entries of each list, its own
     /// entries marked, and its own ranking/online entry appended when it
     /// is not among the first ones.
@@ -996,11 +1002,30 @@ impl Store {
     /// A handful of indexed queries; the API caches the result for a few
     /// seconds, so its cost does not grow with the number of viewers.
     pub fn community(&self, now: i64, offline_after: i64) -> Result<CommunitySnapshot, StoreError> {
+        self.community_snapshot(now, offline_after, true)
+    }
+
+    /// Like [`Store::community`], but computed even when the community view
+    /// is hidden from workers (for the admin's own Telegram summary).
+    pub fn community_report(
+        &self,
+        now: i64,
+        offline_after: i64,
+    ) -> Result<CommunitySnapshot, StoreError> {
+        self.community_snapshot(now, offline_after, false)
+    }
+
+    fn community_snapshot(
+        &self,
+        now: i64,
+        offline_after: i64,
+        respect_hidden: bool,
+    ) -> Result<CommunitySnapshot, StoreError> {
         use reborn_protocol::{ActiveUpload, OnlineCollaborator, RankingEntry, RecentUpload};
         use std::collections::HashMap;
         let c = self.conn.lock().unwrap();
-        let hidden = c
-            .query_row(
+        let hidden = respect_hidden
+            && c.query_row(
                 "SELECT value FROM settings WHERE key = ?1",
                 [KEY_COMMUNITY_HIDDEN],
                 |r| r.get::<_, String>(0),
