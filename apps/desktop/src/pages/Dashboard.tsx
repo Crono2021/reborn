@@ -382,7 +382,7 @@ function Community() {
           </ol>
           {pages > 1 && (
             <div className="flex items-center justify-between gap-2 border-t border-line px-3 py-2 text-xs text-muted">
-              <Button variant="ghost" className="h-8 w-8 px-0" aria-label={t("dash.prev")} disabled={current === 0} onClick={() => setPage(current - 1)}>
+              <Button variant="ghost" className="h-8 w-8 shrink-0 px-0!" aria-label={t("dash.prev")} disabled={current === 0} onClick={() => setPage(current - 1)}>
                 <ChevronLeft size={16} />
               </Button>
               <span className="tabular-nums">{t("dash.page", { n: current + 1, total: pages })}</span>
@@ -391,7 +391,7 @@ function Community() {
                   {t("dash.goToMe")}
                 </Button>
               )}
-              <Button variant="ghost" className="h-8 w-8 px-0" aria-label={t("dash.next")} disabled={current >= pages - 1} onClick={() => setPage(current + 1)}>
+              <Button variant="ghost" className="h-8 w-8 shrink-0 px-0!" aria-label={t("dash.next")} disabled={current >= pages - 1} onClick={() => setPage(current + 1)}>
                 <ChevronRight size={16} />
               </Button>
             </div>
