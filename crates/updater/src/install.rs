@@ -1,6 +1,9 @@
 //! Platform target detection, writability checks, and atomic binary replacement.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Which Reborn binary is running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,7 +179,8 @@ fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
-/// Removes leftover `*.reborn-old` files created by a previous self-update.
+/// Removes leftover `*.reborn-old` backups and stale `.reborn-update-*`
+/// temporary files from previous self-updates.
 pub fn cleanup_old_binary() {
     let target = std::env::var_os("APPIMAGE")
         .map(PathBuf::from)
@@ -184,6 +188,26 @@ pub fn cleanup_old_binary() {
     if let Some(path) = target {
         let old = old_backup_path(&path);
         let _ = std::fs::remove_file(old);
+        if let Some(parent) = path.parent() {
+            sweep_stale_temp_files(parent);
+        }
+    }
+    sweep_stale_temp_files(&std::env::temp_dir());
+}
+
+fn sweep_stale_temp_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let my_pid = format!("-{}-", std::process::id());
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(".reborn-update-") && !name_str.contains(&my_pid) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -228,9 +252,143 @@ pub fn replace_binary_on_disk(staged: &Path, target: &Path) -> Result<(), std::i
     Ok(())
 }
 
+/// Runs a lightweight pre-swap self-check on a verified staged artifact before
+/// replacing the running installation on disk.
+///
+/// For CLI and coordinator binaries this executes `<staged> --version` with a
+/// short timeout and checks that it exits cleanly and reports the expected
+/// version, preventing a broken or incompatible binary from bricking the node.
+/// For GUI bundles (AppImage / Windows NSIS) it validates the executable header.
+pub fn verify_staged_binary(
+    strategy: &InstallStrategy,
+    component: Component,
+    expected_version: &str,
+    staged: &Path,
+) -> Result<(), String> {
+    let meta = std::fs::metadata(staged).map_err(|e| format!("staged file unreadable: {e}"))?;
+    if meta.len() == 0 {
+        return Err("staged file is empty".into());
+    }
+    match (strategy, component) {
+        (InstallStrategy::ReadOnly { reason }, _) => Err(reason.clone()),
+        (InstallStrategy::WindowsNsisInstaller, _) => {
+            let mut magic = [0u8; 2];
+            let mut f = std::fs::File::open(staged)
+                .map_err(|e| format!("cannot open staged installer: {e}"))?;
+            f.read_exact(&mut magic)
+                .map_err(|e| format!("cannot read staged installer header: {e}"))?;
+            if &magic != b"MZ" {
+                return Err("staged Windows installer is not a valid PE executable".into());
+            }
+            Ok(())
+        }
+        (InstallStrategy::ReplaceBinary { .. }, Component::Desktop) => {
+            let mut magic = [0u8; 4];
+            let mut f = std::fs::File::open(staged)
+                .map_err(|e| format!("cannot open staged AppImage: {e}"))?;
+            f.read_exact(&mut magic)
+                .map_err(|e| format!("cannot read staged AppImage header: {e}"))?;
+            if &magic != b"\x7fELF" {
+                return Err("staged AppImage is not a valid ELF executable".into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("cannot mark staged AppImage executable: {e}"))?;
+            }
+            Ok(())
+        }
+        (InstallStrategy::ReplaceBinary { .. }, Component::Cli | Component::Coordinator) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("cannot mark staged binary executable: {e}"))?;
+            }
+            let mut child = {
+                let mut attempts = 0u8;
+                loop {
+                    match Command::new(staged)
+                        .arg("--version")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                    {
+                        Ok(c) => break c,
+                        // On multi-threaded Linux processes, a concurrent fork() can
+                        // briefly hold a writable fd across exec, yielding ETXTBSY.
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                                && attempts < 10 =>
+                        {
+                            attempts += 1;
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "staged binary failed to launch for self-check: {e}"
+                            ));
+                        }
+                    }
+                }
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err("staged binary self-check timed out".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(e) => {
+                        let _ = child.kill();
+                        return Err(format!("staged binary self-check failed: {e}"));
+                    }
+                }
+            };
+            let mut stdout = String::new();
+            if let Some(out) = child.stdout.take() {
+                let _ = out.take(1024).read_to_string(&mut stdout);
+            }
+            let mut stderr = String::new();
+            if let Some(err) = child.stderr.take() {
+                let _ = err.take(1024).read_to_string(&mut stderr);
+            }
+            if !status.success() {
+                let detail = stderr.trim();
+                return Err(if detail.is_empty() {
+                    format!("staged binary self-check exited with {status}")
+                } else {
+                    format!("staged binary self-check exited with {status}: {detail}")
+                });
+            }
+            let expected_ver = expected_version.trim().trim_start_matches('v');
+            let prefix = match component {
+                Component::Cli => "reborn ",
+                Component::Coordinator => "reborn-coordinator ",
+                Component::Desktop => unreachable!(),
+            };
+            let first_line = stdout.lines().next().unwrap_or("").trim();
+            if !first_line.starts_with(prefix) || !first_line.contains(expected_ver) {
+                return Err(format!(
+                    "staged binary reported unexpected version {first_line:?} (expected {prefix}{expected_ver})"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Replaces the running binary and restarts the process in place.
 /// On Unix this calls `execv` (never returns on success).
-/// On Windows this spawns the updated binary (or silent NSIS installer) and exits.
+/// On Windows this spawns the updated binary (or a silent NSIS installer helper
+/// that waits for exit and relaunches the app) and exits.
 pub fn apply_and_restart(strategy: &InstallStrategy, staged: &Path) -> Result<(), std::io::Error> {
     match strategy {
         InstallStrategy::ReplaceBinary { target_path } => {
@@ -239,20 +397,59 @@ pub fn apply_and_restart(strategy: &InstallStrategy, staged: &Path) -> Result<()
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
-                let err = std::process::Command::new(target_path).args(&args).exec();
+                let err = Command::new(target_path).args(&args).exec();
                 Err(err)
             }
             #[cfg(windows)]
             {
-                std::process::Command::new(target_path)
-                    .args(&args)
-                    .spawn()?;
+                Command::new(target_path).args(&args).spawn()?;
                 std::process::exit(0);
             }
         }
         InstallStrategy::WindowsNsisInstaller => {
-            std::process::Command::new(staged).arg("/S").spawn()?;
-            std::process::exit(0);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                const RELAUNCH_SCRIPT: &str = "$p = Get-Process -Id ([int]$env:REBORN_UPDATER_PID) -ErrorAction SilentlyContinue; \
+                    if ($p) { $p.WaitForExit(30000) | Out-Null }; \
+                    try { \
+                        Start-Process -FilePath $env:REBORN_UPDATER_INSTALLER -ArgumentList '/S' -Wait | Out-Null \
+                    } catch { \
+                    } finally { \
+                        if ($env:REBORN_UPDATER_EXE -and (Test-Path -LiteralPath $env:REBORN_UPDATER_EXE)) { \
+                            Start-Process -FilePath $env:REBORN_UPDATER_EXE \
+                        }; \
+                        Remove-Item -LiteralPath $env:REBORN_UPDATER_INSTALLER -Force -ErrorAction SilentlyContinue \
+                    }";
+                let exe = std::env::current_exe().unwrap_or_default();
+                let spawned = Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        RELAUNCH_SCRIPT,
+                    ])
+                    .env("REBORN_UPDATER_PID", std::process::id().to_string())
+                    .env("REBORN_UPDATER_INSTALLER", staged)
+                    .env("REBORN_UPDATER_EXE", &exe)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                if spawned.is_err() {
+                    Command::new(staged).arg("/S").spawn()?;
+                }
+                std::process::exit(0);
+            }
+            #[cfg(not(windows))]
+            {
+                Command::new(staged).arg("/S").spawn()?;
+                std::process::exit(0);
+            }
         }
         InstallStrategy::ReadOnly { reason } => Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,

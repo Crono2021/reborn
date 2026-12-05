@@ -66,7 +66,7 @@ export const api = {
   priority: (id: string, priority: number) => req("POST", `/jobs/${encodeURIComponent(id)}/priority`, { priority }),
   pauseQueue: () => req("POST", "/queue/pause"),
   resumeQueue: () => req("POST", "/queue/resume"),
-  workers: () => req<{ workers: Worker[] }>("GET", "/workers"),
+  workers: () => req<{ workers: Worker[]; min_worker_version?: string | null }>("GET", "/workers"),
   revoke: (id: string) => req("POST", `/workers/${encodeURIComponent(id)}/revoke`),
   enroll: (label: string, ttl_hours: number) =>
     req<{ enrollment_token: string; expires_in_secs: number }>("POST", "/enrollment-tokens", { label, ttl_hours }),
@@ -95,7 +95,7 @@ export const api = {
   nzbUrl: (id: string) => `/api/v1/admin/nzbs/${encodeURIComponent(id)}`,
   exportUrl: () => `/api/v1/admin/export`,
   settings: () => req<Settings>("GET", "/settings"),
-  saveSettings: (b: { telegram_bot_token?: string; telegram_chat_id?: string; latest_worker_version?: string; community_visible?: boolean; tmdb_api_key?: string }) =>
+  saveSettings: (b: { telegram_bot_token?: string; telegram_chat_id?: string; latest_worker_version?: string; min_worker_version?: string; community_visible?: boolean; tmdb_api_key?: string }) =>
     req("POST", "/settings", b),
   telegramTest: () => req("POST", "/telegram/test"),
   tmdbTest: () => req("POST", "/tmdb/test"),
@@ -132,6 +132,7 @@ export interface Settings {
   telegram_chat_id: string | null;
   telegram_token_set: boolean;
   latest_worker_version: string | null;
+  min_worker_version: string | null;
   /** Collaborators see each other (nicks, uploads, ranking) on the app's Home. */
   community_visible: boolean;
   /** A TMDB key is stored (never returned). */

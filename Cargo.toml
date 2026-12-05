@@ -60,6 +60,9 @@ crc32fast = "1.5"
 sha2 = "0.11"
 quick-xml = "0.42"
 zstd = "0.13"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 getrandom = "0.4"
 data-encoding = "2"
 url = "2.5"

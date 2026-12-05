@@ -415,6 +415,8 @@ pub use tmdb::{MediaKey, WorkerActivity};
 
 /// Setting that hides the community view from workers (absent = shown).
 pub const KEY_COMMUNITY_HIDDEN: &str = "community_hidden";
+/// Setting that sets the minimum worker version allowed to claim new jobs.
+pub const KEY_MIN_WORKER_VERSION: &str = "min_worker_version";
 /// Ranking entries returned (the requester's own entry is added if lower).
 pub const RANKING_LIMIT: usize = 50;
 /// Online collaborators returned.
@@ -769,6 +771,16 @@ pub struct ClaimedAssignment {
     pub assignment: reborn_protocol::Assignment,
 }
 
+/// Outcome of a worker attempting to claim a job.
+pub enum ClaimOutcome {
+    Assigned(ClaimedAssignment),
+    Empty,
+    /// Worker is below the coordinator's configured `min_worker_version`.
+    Outdated {
+        min_version: String,
+    },
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -974,6 +986,13 @@ impl Store {
                     .map(|(_, v)| v)
             }
         };
+        let min_worker_version = c
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [KEY_MIN_WORKER_VERSION],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
         Ok(reborn_protocol::NetworkOverview {
             jobs_pending: q(
                 "SELECT COUNT(*) FROM jobs WHERE state IN ('pending','retrying')",
@@ -996,6 +1015,7 @@ impl Store {
                 &[&day_start],
             )?,
             latest_worker_version: latest,
+            min_worker_version,
         })
     }
 
@@ -2054,6 +2074,28 @@ impl Store {
         supports_hoster_source: bool,
         fresh_checkpoint: bool,
     ) -> Result<Option<ClaimedAssignment>, StoreError> {
+        match self.claim_for_worker(
+            worker_id,
+            now,
+            supports_nzb_source,
+            supports_hoster_source,
+            fresh_checkpoint,
+        )? {
+            ClaimOutcome::Assigned(a) => Ok(Some(a)),
+            ClaimOutcome::Empty | ClaimOutcome::Outdated { .. } => Ok(None),
+        }
+    }
+
+    /// Claims a job if the queue is active and the worker meets
+    /// `min_worker_version` (when configured).
+    pub fn claim_for_worker(
+        &self,
+        worker_id: &str,
+        now: i64,
+        supports_nzb_source: bool,
+        supports_hoster_source: bool,
+        fresh_checkpoint: bool,
+    ) -> Result<ClaimOutcome, StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Workers only report their status while they can't work, so a claim
@@ -2067,6 +2109,29 @@ impl Store {
                WHERE worker_id = ?1 AND state = 'active' AND expires_at > ?2)",
             params![worker_id, now],
         )?;
+        let min_version: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [KEY_MIN_WORKER_VERSION],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(min_ver) = min_version.filter(|v| reborn_protocol::parse_version(v).is_some()) {
+            let worker_ver: String = tx
+                .query_row(
+                    "SELECT app_version FROM workers WHERE id = ?1",
+                    [worker_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
+            if !reborn_protocol::version_meets_minimum(&worker_ver, &min_ver) {
+                tx.commit()?;
+                return Ok(ClaimOutcome::Outdated {
+                    min_version: min_ver,
+                });
+            }
+        }
         let paused = tx
             .query_row(
                 "SELECT value FROM settings WHERE key = 'queue_paused'",
@@ -2077,7 +2142,7 @@ impl Store {
             .is_some_and(|v| v == "1");
         if paused {
             tx.commit()?;
-            return Ok(None);
+            return Ok(ClaimOutcome::Empty);
         }
         // One active job per worker.
         let busy: i64 = tx.query_row(
@@ -2086,7 +2151,7 @@ impl Store {
             |r| r.get(0),
         )?;
         if busy > 0 {
-            return Ok(None);
+            return Ok(ClaimOutcome::Empty);
         }
         let job = Self::next_job(
             &tx,
@@ -2097,7 +2162,7 @@ impl Store {
         )?;
         let Some((job_id, link, attempts)) = job else {
             tx.commit()?;
-            return Ok(None);
+            return Ok(ClaimOutcome::Empty);
         };
         let replica_generation = tx.query_row(
             "SELECT replica_generation FROM jobs WHERE id = ?1",
@@ -2130,7 +2195,7 @@ impl Store {
             Some(&format!("attempt {attempt}")),
         );
         tx.commit()?;
-        Ok(Some(ClaimedAssignment {
+        Ok(ClaimOutcome::Assigned(ClaimedAssignment {
             assignment: reborn_protocol::Assignment {
                 job_id,
                 assignment_id,

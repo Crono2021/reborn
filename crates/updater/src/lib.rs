@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -42,6 +43,11 @@ pub struct ReleaseManifest {
     pub release_url: Option<String>,
     #[serde(default)]
     pub targets: BTreeMap<String, TargetArtifact>,
+    /// Archive-packaged binaries (`.tar.gz` / `.zip`) for CLI and coordinator
+    /// targets. Kept separate from `targets` so older updaters without archive
+    /// support (`v0.1.15`–`v0.1.17`) never download an archive as a raw binary.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub archives: BTreeMap<String, ArchiveArtifact>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -49,6 +55,18 @@ pub struct TargetArtifact {
     pub url: String,
     /// Lowercase hex SHA-256 of the downloadable file.
     pub sha256: String,
+    /// Optional hex Ed25519 signature over `(target, version, sha256)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveArtifact {
+    pub url: String,
+    /// Lowercase hex SHA-256 of the downloadable archive file.
+    pub sha256: String,
+    /// Exact executable filename inside the archive (e.g. `reborn` or `reborn.exe`).
+    pub member: String,
     /// Optional hex Ed25519 signature over `(target, version, sha256)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
@@ -121,7 +139,7 @@ impl UpdaterConfig {
             public_key_hex,
             auto_update,
             policy: NetPolicy::STRICT,
-            check_interval: Duration::from_secs(6 * 3600),
+            check_interval: Duration::from_secs(30 * 60),
             install_override: None,
         }
     }
@@ -150,6 +168,11 @@ struct InnerState {
     latest_manifest: Option<ReleaseManifest>,
     staged_path: Option<PathBuf>,
     staged_version: Option<String>,
+    /// Version and consecutive failure count for auto-update attempts.
+    /// After 2 failures on the same version, the background auto-loop skips it
+    /// until a newer version is released so a broken build never loops forever
+    /// while transient errors (e.g. brief load timeout) still get a retry.
+    failed_attempts: Option<(String, u8)>,
 }
 
 pub struct Updater {
@@ -158,6 +181,8 @@ pub struct Updater {
     http: reqwest::Client,
     inner: Mutex<InnerState>,
     op_lock: tokio::sync::Mutex<()>,
+    wake: Arc<tokio::sync::Notify>,
+    update_ready: Arc<AtomicBool>,
 }
 
 impl Updater {
@@ -199,13 +224,37 @@ impl Updater {
                 latest_manifest: None,
                 staged_path: None,
                 staged_version: None,
+                failed_attempts: None,
             }),
             op_lock: tokio::sync::Mutex::new(()),
+            wake: Arc::new(tokio::sync::Notify::new()),
+            update_ready: Arc::new(AtomicBool::new(false)),
         })
     }
 
     pub fn install_info(&self) -> &InstallInfo {
         &self.install
+    }
+
+    /// Handle that wakes the background auto-update loop early (for example,
+    /// when the coordinator announces a newer or required worker version).
+    pub fn wake_handle(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.wake)
+    }
+
+    /// Signals the background auto-update loop to check for updates promptly.
+    pub fn trigger_check(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Shared flag set to `true` once a verified update is staged and waiting
+    /// for the worker to drain its current job before restarting.
+    pub fn update_ready_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.update_ready)
+    }
+
+    pub fn is_update_ready(&self) -> bool {
+        self.update_ready.load(Ordering::Acquire)
     }
 
     pub fn status(&self) -> UpdateStatus {
@@ -353,27 +402,63 @@ impl Updater {
             }
         }
 
-        let artifact = manifest
-            .targets
-            .get(&self.install.target_key)
-            .ok_or_else(|| UpdateError::NoTarget(self.install.target_key.clone()))?;
+        enum ResolvedArtifact<'a> {
+            Direct(&'a TargetArtifact),
+            Archive(&'a ArchiveArtifact),
+        }
+
+        let resolved = if let Some(a) = manifest.targets.get(&self.install.target_key) {
+            ResolvedArtifact::Direct(a)
+        } else if let Some(a) = manifest.archives.get(&self.install.target_key) {
+            ResolvedArtifact::Archive(a)
+        } else {
+            return Err(UpdateError::NoTarget(self.install.target_key.clone()));
+        };
+
+        let (raw_url, expected_sha256, signature, archive_member) = match resolved {
+            ResolvedArtifact::Direct(a) => (
+                a.url.as_str(),
+                a.sha256.as_str(),
+                a.signature.as_deref(),
+                None,
+            ),
+            ResolvedArtifact::Archive(a) => {
+                validate_archive_member(self.cfg.component, &a.member)?;
+                (
+                    a.url.as_str(),
+                    a.sha256.as_str(),
+                    a.signature.as_deref(),
+                    Some(a.member.clone()),
+                )
+            }
+        };
 
         // Verify signature metadata BEFORE downloading if a public key is configured.
         if let Some(pubkey) = &self.cfg.public_key_hex {
-            let sig = artifact.signature.as_deref().ok_or_else(|| {
+            let sig = signature.ok_or_else(|| {
                 UpdateError::Verification("release artifact is missing Ed25519 signature".into())
             })?;
-            crypto::verify_artifact(
-                pubkey,
-                &self.install.target_key,
-                &manifest.version,
-                &artifact.sha256,
-                sig,
-            )
-            .map_err(UpdateError::Verification)?;
+            let verify_res = match &archive_member {
+                Some(member) => crypto::verify_archive_artifact(
+                    pubkey,
+                    &self.install.target_key,
+                    &manifest.version,
+                    member,
+                    expected_sha256,
+                    sig,
+                ),
+                None => crypto::verify_artifact(
+                    pubkey,
+                    &self.install.target_key,
+                    &manifest.version,
+                    expected_sha256,
+                    sig,
+                ),
+            };
+            verify_res.map_err(UpdateError::Verification)?;
         }
 
-        let url = Url::parse(&artifact.url).map_err(|e| UpdateError::Url(e.to_string()))?;
+        let url = Url::parse(raw_url).map_err(|e| UpdateError::Url(e.to_string()))?;
         check_url(&url, self.cfg.policy).map_err(|e| UpdateError::Url(e.to_string()))?;
 
         {
@@ -384,32 +469,107 @@ impl Updater {
             g.status.error = None;
         }
 
-        let ext = if cfg!(windows) { ".exe.new" } else { ".new" };
+        // Use a real `.exe` suffix on Windows so ShellExecute / `Start-Process`
+        // launches NSIS installers cleanly and CLI self-checks work reliably.
+        let ext = match &self.install.strategy {
+            InstallStrategy::WindowsNsisInstaller => "-setup.exe",
+            _ if cfg!(windows) => ".exe",
+            _ => ".new",
+        };
         let safe_ver: String = manifest
             .version
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
             .collect();
+        static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let staged_path = self.install.stage_dir.join(format!(
-            ".reborn-update-{safe_ver}-{}{ext}",
+            ".reborn-update-{safe_ver}-{}-{seq}{ext}",
             std::process::id()
         ));
 
-        let res = self
-            .stream_and_verify(&url, &artifact.sha256, &staged_path)
-            .await;
+        let res = if let Some(member) = archive_member {
+            let archive_path = self.install.stage_dir.join(format!(
+                ".reborn-update-archive-{safe_ver}-{}-{seq}.pkg",
+                std::process::id()
+            ));
+            let dl = self
+                .stream_and_verify(&url, expected_sha256, &archive_path)
+                .await;
+            let extracted = match dl {
+                Ok(()) => {
+                    let url_path = url.path().to_ascii_lowercase();
+                    let src = archive_path.clone();
+                    let dst = staged_path.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        extract_binary_from_archive(&src, &url_path, &member, &dst)
+                    })
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => Err(UpdateError::Verification(format!(
+                            "archive extraction task failed: {e}"
+                        ))),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tokio::fs::remove_file(&archive_path).await;
+            extracted
+        } else {
+            self.stream_and_verify(&url, expected_sha256, &staged_path)
+                .await
+        };
+
+        let res = match res {
+            Ok(()) => {
+                let strategy = self.install.strategy.clone();
+                let component = self.cfg.component;
+                let expected_version = manifest.version.clone();
+                let check_path = staged_path.clone();
+                match tokio::task::spawn_blocking(move || {
+                    install::verify_staged_binary(
+                        &strategy,
+                        component,
+                        &expected_version,
+                        &check_path,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(msg)) => Err(UpdateError::Verification(msg)),
+                    Err(e) => Err(UpdateError::Verification(format!(
+                        "self-check task failed: {e}"
+                    ))),
+                }
+            }
+            Err(e) => Err(e),
+        };
 
         match res {
             Ok(()) => {
                 let mut g = self.inner.lock().unwrap();
-                g.staged_path = Some(staged_path.clone());
+                if let Some(prev) = g.staged_path.replace(staged_path.clone())
+                    && prev != staged_path
+                {
+                    let _ = std::fs::remove_file(prev);
+                }
                 g.staged_version = Some(manifest.version.clone());
+                g.failed_attempts = None;
                 g.status.state = UpdateState::ReadyToRestart;
                 Ok(staged_path)
             }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&staged_path).await;
                 let mut g = self.inner.lock().unwrap();
+                if matches!(e, UpdateError::Verification(_)) {
+                    let count = match &g.failed_attempts {
+                        Some((v, n)) if v == &manifest.version => n.saturating_add(1),
+                        _ => 1,
+                    };
+                    g.failed_attempts = Some((manifest.version.clone(), count));
+                }
                 g.status.state = UpdateState::Error;
                 g.status.error = Some(e.to_string());
                 Err(e)
@@ -521,10 +681,12 @@ impl Updater {
 
     /// Spawns the automatic background update loop.
     ///
-    /// Checks shortly after startup and periodically with jitter. When an
-    /// update is available and `auto_update_enabled`, downloads and verifies
-    /// it in the background, waits until `is_idle()` returns `true` (never
-    /// interrupting an active transfer), and restarts automatically.
+    /// Checks shortly after startup, periodically with jitter, and whenever
+    /// woken via [`Updater::trigger_check`]. When an update is available and
+    /// `auto_update_enabled`, downloads and verifies it (including pre-swap
+    /// self-check), raises [`Updater::update_ready_flag`] so the worker drains
+    /// after its current job without claiming another, waits until `is_idle()`
+    /// returns `true`, and restarts automatically.
     pub fn spawn_auto_loop<F>(
         self: &Arc<Self>,
         is_idle: F,
@@ -535,57 +697,108 @@ impl Updater {
     {
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            install::cleanup_old_binary();
+            // Delay removing `.reborn-old` until this process has stayed alive
+            // for 60 s so a backup remains on disk if a new build crashes early.
+            let cleanup_stop = stop.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                        install::cleanup_old_binary();
+                    }
+                    _ = cleanup_stop.cancelled() => {}
+                }
+            });
             // Short initial delay so startup stays fast and responsive.
             let initial_delay = Duration::from_secs(15);
             tokio::select! {
                 _ = tokio::time::sleep(initial_delay) => {}
+                _ = this.wake.notified() => {}
                 _ = stop.cancelled() => return,
             }
+            let min_wake_gap = Duration::from_secs(60);
+            let mut last_check: Option<Instant> = None;
             loop {
                 let enabled = this.status().auto_update_enabled;
                 if enabled {
+                    last_check = Some(Instant::now());
                     match this.check_now().await {
-                        Ok(st) if st.state == UpdateState::Available && st.can_self_update => {
-                            tracing::info!(
-                                current = %st.current_version,
-                                latest = ?st.latest_version,
-                                "downloading automatic update in background"
-                            );
-                            if let Ok(staged) = this.download_and_stage().await {
-                                tracing::info!(
-                                    latest = ?st.latest_version,
-                                    "update verified; waiting for idle state to restart"
+                        Ok(st)
+                            if matches!(
+                                st.state,
+                                UpdateState::Available | UpdateState::ReadyToRestart
+                            ) && st.can_self_update =>
+                        {
+                            let skip_failed = {
+                                let g = this.inner.lock().unwrap();
+                                g.failed_attempts.as_ref().is_some_and(|(v, n)| {
+                                    Some(v.as_str()) == st.latest_version.as_deref() && *n >= 2
+                                })
+                            };
+                            if skip_failed {
+                                tracing::warn!(
+                                    version = ?st.latest_version,
+                                    "skipping auto-update for version that previously failed verification"
                                 );
-                                loop {
-                                    if stop.is_cancelled() {
-                                        return;
-                                    }
-                                    if !this.status().auto_update_enabled {
-                                        break;
-                                    }
-                                    if is_idle() {
-                                        tracing::info!(
-                                            "worker idle; applying update and restarting"
-                                        );
-                                        {
-                                            let mut g = this.inner.lock().unwrap();
-                                            g.status.state = UpdateState::Restarting;
+                            } else {
+                                tracing::info!(
+                                    current = %st.current_version,
+                                    latest = ?st.latest_version,
+                                    "downloading automatic update in background"
+                                );
+                                if let Ok(staged) = this.download_and_stage().await {
+                                    tracing::info!(
+                                        latest = ?st.latest_version,
+                                        "update verified; draining active job before restart"
+                                    );
+                                    this.update_ready.store(true, Ordering::Release);
+                                    loop {
+                                        if stop.is_cancelled() {
+                                            this.update_ready.store(false, Ordering::Release);
+                                            return;
                                         }
-                                        if let Err(e) = install::apply_and_restart(
-                                            &this.install.strategy,
-                                            &staged,
-                                        ) {
-                                            tracing::error!(error = %e, "auto-update restart failed");
-                                            let mut g = this.inner.lock().unwrap();
-                                            g.status.state = UpdateState::Error;
-                                            g.status.error = Some(e.to_string());
+                                        if !this.status().auto_update_enabled {
+                                            this.update_ready.store(false, Ordering::Release);
+                                            break;
                                         }
-                                        break;
-                                    }
-                                    tokio::select! {
-                                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                                        _ = stop.cancelled() => return,
+                                        if is_idle() {
+                                            tracing::info!(
+                                                "worker idle; applying update and restarting"
+                                            );
+                                            {
+                                                let mut g = this.inner.lock().unwrap();
+                                                g.status.state = UpdateState::Restarting;
+                                            }
+                                            if let Err(e) = install::apply_and_restart(
+                                                &this.install.strategy,
+                                                &staged,
+                                            ) {
+                                                tracing::error!(
+                                                    error = %e,
+                                                    "auto-update restart failed"
+                                                );
+                                                this.update_ready.store(false, Ordering::Release);
+                                                let mut g = this.inner.lock().unwrap();
+                                                if let Some(ver) = st.latest_version.clone() {
+                                                    let count = match &g.failed_attempts {
+                                                        Some((v, n)) if v == &ver => {
+                                                            n.saturating_add(1)
+                                                        }
+                                                        _ => 1,
+                                                    };
+                                                    g.failed_attempts = Some((ver, count));
+                                                }
+                                                g.status.state = UpdateState::Error;
+                                                g.status.error = Some(e.to_string());
+                                            }
+                                            break;
+                                        }
+                                        tokio::select! {
+                                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                            _ = stop.cancelled() => {
+                                                this.update_ready.store(false, Ordering::Release);
+                                                return;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -596,16 +809,134 @@ impl Updater {
                         }
                     }
                 }
-                // Deterministic-ish jitter (0..15 min) to avoid thundering herd.
-                let jitter_secs = (u64::from(std::process::id()) * 37) % 900;
+                // Deterministic-ish jitter (0..3 min) to avoid thundering herd
+                // while propagating hotfixes quickly.
+                let jitter_secs = (u64::from(std::process::id()) * 37) % 180;
                 let wait = this.cfg.check_interval + Duration::from_secs(jitter_secs);
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
+                    _ = this.wake.notified() => {
+                        if let Some(prev) = last_check {
+                            let elapsed = prev.elapsed();
+                            if elapsed < min_wake_gap {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(min_wake_gap - elapsed) => {}
+                                    _ = stop.cancelled() => return,
+                                }
+                            }
+                        }
+                    }
                     _ = stop.cancelled() => return,
                 }
             }
         })
     }
+}
+
+fn validate_archive_member(component: Component, member: &str) -> Result<(), UpdateError> {
+    if member.is_empty()
+        || member.contains('/')
+        || member.contains('\\')
+        || member.contains('\0')
+        || member == "."
+        || member == ".."
+    {
+        return Err(UpdateError::Manifest(format!(
+            "invalid archive member name {member:?}"
+        )));
+    }
+    let allowed = match component {
+        Component::Cli => matches!(member, "reborn" | "reborn.exe"),
+        Component::Coordinator => matches!(member, "reborn-coordinator" | "reborn-coordinator.exe"),
+        Component::Desktop => false,
+    };
+    if !allowed {
+        return Err(UpdateError::Manifest(format!(
+            "unexpected archive member {member:?} for {component:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn extract_binary_from_archive(
+    archive_path: &Path,
+    url_path_lower: &str,
+    member: &str,
+    dest: &Path,
+) -> Result<(), UpdateError> {
+    use std::io::Read;
+
+    if url_path_lower.ends_with(".tar.gz") || url_path_lower.ends_with(".tgz") {
+        let file = std::fs::File::open(archive_path)?;
+        let gz = flate2::read::GzDecoder::new(file);
+        let mut archive = tar::Archive::new(gz);
+        let entries = archive
+            .entries()
+            .map_err(|e| UpdateError::Verification(format!("invalid tar.gz archive: {e}")))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| UpdateError::Verification(format!("invalid tar entry: {e}")))?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry
+                .path()
+                .map_err(|e| UpdateError::Verification(format!("invalid tar entry path: {e}")))?;
+            let raw = path.to_string_lossy();
+            let norm = raw.strip_prefix("./").unwrap_or(&raw);
+            if norm == member {
+                let mut out = std::fs::File::create(dest)?;
+                let copied = std::io::copy(&mut entry.take(MAX_BINARY_BYTES + 1), &mut out)?;
+                if copied == 0 {
+                    return Err(UpdateError::Verification(format!(
+                        "archive member {member:?} is empty"
+                    )));
+                }
+                if copied > MAX_BINARY_BYTES {
+                    return Err(UpdateError::Verification(
+                        "extracted binary exceeds 512 MiB limit".into(),
+                    ));
+                }
+                out.sync_all()?;
+                return Ok(());
+            }
+        }
+        return Err(UpdateError::Verification(format!(
+            "archive does not contain {member:?}"
+        )));
+    }
+
+    if url_path_lower.ends_with(".zip") {
+        let file = std::fs::File::open(archive_path)?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| UpdateError::Verification(format!("invalid zip archive: {e}")))?;
+        let entry = archive.by_name(member).map_err(|_| {
+            UpdateError::Verification(format!("archive does not contain {member:?}"))
+        })?;
+        if !entry.is_file() {
+            return Err(UpdateError::Verification(format!(
+                "archive member {member:?} is not a regular file"
+            )));
+        }
+        let mut out = std::fs::File::create(dest)?;
+        let copied = std::io::copy(&mut entry.take(MAX_BINARY_BYTES + 1), &mut out)?;
+        if copied == 0 {
+            return Err(UpdateError::Verification(format!(
+                "archive member {member:?} is empty"
+            )));
+        }
+        if copied > MAX_BINARY_BYTES {
+            return Err(UpdateError::Verification(
+                "extracted binary exceeds 512 MiB limit".into(),
+            ));
+        }
+        out.sync_all()?;
+        return Ok(());
+    }
+
+    Err(UpdateError::Manifest(format!(
+        "unsupported archive extension in {url_path_lower:?}"
+    )))
 }
 
 #[cfg(test)]
@@ -616,7 +947,7 @@ mod tests {
     #[tokio::test]
     async fn full_signed_manifest_download_verify_and_stage() {
         let kp = crypto::generate_keypair().unwrap();
-        let payload = b"#!/bin/sh\necho new-reborn-0.2.0\n".to_vec();
+        let payload = b"#!/bin/sh\necho reborn 0.2.0\n".to_vec();
         let sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&payload));
         let target_key = "linux-x86_64-cli";
         let sig =
@@ -641,6 +972,7 @@ mod tests {
             notes: Some("Auto-update test".into()),
             release_url: Some("https://github.com/sl13-dev/reborn/releases/tag/v0.2.0".into()),
             targets,
+            archives: BTreeMap::new(),
         };
         let manifest_json = serde_json::to_vec(&manifest).unwrap();
         let app = Router::new()
@@ -682,7 +1014,7 @@ mod tests {
         install::replace_binary_on_disk(&staged, &target_bin).unwrap();
         assert_eq!(
             std::fs::read(&target_bin).unwrap(),
-            b"#!/bin/sh\necho new-reborn-0.2.0\n"
+            b"#!/bin/sh\necho reborn 0.2.0\n"
         );
 
         // Tampered signature must be rejected before touching disk.
@@ -721,5 +1053,233 @@ mod tests {
             resolve_public_key(Some("ef01".into()), Some("abcd")),
             Some("ef01".into())
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn broken_staged_binary_fails_self_check_without_touching_target() {
+        let payload = b"#!/bin/sh\nexit 1\n".to_vec();
+        let sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&payload));
+        let target_key = "linux-x86_64-cli";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            target_key.to_string(),
+            TargetArtifact {
+                url: format!("http://{addr}/bin"),
+                sha256: sha,
+                signature: None,
+            },
+        );
+        let manifest_json = serde_json::to_vec(&ReleaseManifest {
+            version: "0.2.0".into(),
+            pub_date: None,
+            notes: None,
+            release_url: None,
+            targets,
+            archives: BTreeMap::new(),
+        })
+        .unwrap();
+        let app = Router::new()
+            .route(
+                "/latest.json",
+                get(move || async move { manifest_json.clone() }),
+            )
+            .route("/bin", get(move || async move { payload.clone() }));
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_bin = dir.path().join("reborn");
+        std::fs::write(&target_bin, b"good-binary").unwrap();
+
+        let updater = Updater::new(UpdaterConfig {
+            component: Component::Cli,
+            current_version: "0.1.17".into(),
+            manifest_url: format!("http://{addr}/latest.json"),
+            public_key_hex: None,
+            auto_update: true,
+            policy: NetPolicy::LOCAL_TESTING,
+            check_interval: Duration::from_secs(60),
+            install_override: Some(InstallInfo {
+                target_key: target_key.into(),
+                strategy: InstallStrategy::ReplaceBinary {
+                    target_path: target_bin.clone(),
+                },
+                stage_dir: dir.path().to_path_buf(),
+            }),
+        })
+        .unwrap();
+
+        let err = updater.download_and_stage().await.unwrap_err();
+        assert!(matches!(err, UpdateError::Verification(_)));
+        assert_eq!(std::fs::read(&target_bin).unwrap(), b"good-binary");
+        assert_eq!(
+            updater.inner.lock().unwrap().failed_attempts,
+            Some(("0.2.0".into(), 1))
+        );
+
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signed_tar_gz_and_zip_archives_extract_and_verify() {
+        use std::io::Write;
+
+        let kp = crypto::generate_keypair().unwrap();
+        let cli_payload = b"#!/bin/sh\necho reborn 0.2.0\n".to_vec();
+        let coord_payload = b"#!/bin/sh\necho reborn-coordinator 0.2.0\n".to_vec();
+
+        // Build a .tar.gz containing both reborn and reborn-coordinator.
+        let mut tar_gz_bytes = Vec::new();
+        {
+            let gz =
+                flate2::write::GzEncoder::new(&mut tar_gz_bytes, flate2::Compression::default());
+            let mut builder = tar::Builder::new(gz);
+            for (name, data) in [
+                ("reborn", &cli_payload),
+                ("reborn-coordinator", &coord_payload),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                builder
+                    .append_data(&mut hdr, name, data.as_slice())
+                    .unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let tar_sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&tar_gz_bytes));
+
+        // Build a .zip containing reborn.exe.
+        let mut zip_bytes = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            zw.start_file("reborn.exe", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(&cli_payload).unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&zip_bytes));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let tar_sig = crypto::sign_archive_artifact(
+            &kp.private_key_pkcs8_hex,
+            "linux-x86_64-cli",
+            "0.2.0",
+            "reborn",
+            &tar_sha,
+        )
+        .unwrap();
+        let zip_sig = crypto::sign_archive_artifact(
+            &kp.private_key_pkcs8_hex,
+            "windows-x86_64-cli",
+            "0.2.0",
+            "reborn.exe",
+            &zip_sha,
+        )
+        .unwrap();
+
+        let mut archives = BTreeMap::new();
+        archives.insert(
+            "linux-x86_64-cli".into(),
+            ArchiveArtifact {
+                url: format!("http://{addr}/reborn-cli_0.2.0_linux-x64.tar.gz"),
+                sha256: tar_sha,
+                member: "reborn".into(),
+                signature: Some(tar_sig),
+            },
+        );
+        archives.insert(
+            "windows-x86_64-cli".into(),
+            ArchiveArtifact {
+                url: format!("http://{addr}/reborn-cli_0.2.0_windows-x64.zip"),
+                sha256: zip_sha,
+                member: "reborn.exe".into(),
+                signature: Some(zip_sig),
+            },
+        );
+        let manifest_json = serde_json::to_vec(&ReleaseManifest {
+            version: "0.2.0".into(),
+            pub_date: None,
+            notes: None,
+            release_url: None,
+            targets: BTreeMap::new(),
+            archives,
+        })
+        .unwrap();
+
+        let app = Router::new()
+            .route(
+                "/latest.json",
+                get(move || async move { manifest_json.clone() }),
+            )
+            .route(
+                "/reborn-cli_0.2.0_linux-x64.tar.gz",
+                get(move || async move { tar_gz_bytes.clone() }),
+            )
+            .route(
+                "/reborn-cli_0.2.0_windows-x64.zip",
+                get(move || async move { zip_bytes.clone() }),
+            );
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_bin = dir.path().join("reborn");
+        std::fs::write(&target_bin, b"old").unwrap();
+
+        // 1. .tar.gz extraction + verification
+        let updater = Updater::new(UpdaterConfig {
+            component: Component::Cli,
+            current_version: "0.1.17".into(),
+            manifest_url: format!("http://{addr}/latest.json"),
+            public_key_hex: Some(kp.public_key_hex.clone()),
+            auto_update: true,
+            policy: NetPolicy::LOCAL_TESTING,
+            check_interval: Duration::from_secs(60),
+            install_override: Some(InstallInfo {
+                target_key: "linux-x86_64-cli".into(),
+                strategy: InstallStrategy::ReplaceBinary {
+                    target_path: target_bin.clone(),
+                },
+                stage_dir: dir.path().to_path_buf(),
+            }),
+        })
+        .unwrap();
+        let staged = updater.download_and_stage().await.unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), cli_payload);
+
+        // 2. .zip extraction + verification
+        let zip_updater = Updater::new(UpdaterConfig {
+            component: Component::Cli,
+            current_version: "0.1.17".into(),
+            manifest_url: format!("http://{addr}/latest.json"),
+            public_key_hex: Some(kp.public_key_hex),
+            auto_update: true,
+            policy: NetPolicy::LOCAL_TESTING,
+            check_interval: Duration::from_secs(60),
+            install_override: Some(InstallInfo {
+                target_key: "windows-x86_64-cli".into(),
+                strategy: InstallStrategy::ReplaceBinary {
+                    target_path: target_bin,
+                },
+                stage_dir: dir.path().to_path_buf(),
+            }),
+        })
+        .unwrap();
+        let zip_staged = zip_updater.download_and_stage().await.unwrap();
+        assert_eq!(std::fs::read(&zip_staged).unwrap(), cli_payload);
+
+        // 3. Path traversal / wrong member is rejected
+        assert!(validate_archive_member(Component::Cli, "../reborn").is_err());
+        assert!(validate_archive_member(Component::Cli, "reborn-coordinator").is_err());
+        assert!(validate_archive_member(Component::Desktop, "reborn").is_err());
+
+        srv.abort();
     }
 }

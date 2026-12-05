@@ -100,6 +100,7 @@ export interface NetworkOverview {
   files_published_today: number;
   bytes_published_today: number;
   latest_worker_version: string | null;
+  min_worker_version?: string | null;
 }
 /** Collaborators, ranking and catalog progress shared by the coordinator. */
 export interface CommunityOverview {
@@ -181,6 +182,7 @@ export interface Overview {
   status: RuntimeStatus;
   app_version: string;
   update_available: string | null;
+  update_required_version?: string | null;
   update_status?: UpdateStatus;
   /** Usenet accounts and what each is used for. */
   usenet_accounts?: AccountView[];

@@ -69,6 +69,9 @@ pub struct StatusSnapshot {
     pub lease_expires_at: Option<i64>,
     pub network: Option<NetworkOverview>,
     pub network_at: Option<i64>,
+    /// Minimum version required by the coordinator when this worker is blocked
+    /// from claiming jobs until it updates.
+    pub update_required_version: Option<String>,
     pub premium: Option<bool>,
     pub premium_until: Option<u64>,
     pub premium_checked_at: Option<i64>,
@@ -140,6 +143,10 @@ impl RuntimeStatus {
         });
     }
 
+    pub fn set_update_required(&self, min_version: Option<String>) {
+        self.with(|s| s.update_required_version = min_version);
+    }
+
     /// The nick to show to the coordinator (from the current configuration).
     pub fn want_nick(&self, nick: Option<String>) {
         self.1.lock().unwrap().wanted = nick;
@@ -178,6 +185,20 @@ pub fn update_available(network: Option<&NetworkOverview>) -> Option<String> {
     network
         .and_then(|n| n.latest_worker_version.clone())
         .filter(|v| reborn_protocol::is_newer_version(v, APP_VERSION))
+}
+
+/// The minimum version required by the coordinator, if this build is below it.
+pub fn update_required(
+    from_claim: Option<&str>,
+    network: Option<&NetworkOverview>,
+) -> Option<String> {
+    let min = from_claim.or_else(|| network.and_then(|n| n.min_worker_version.as_deref()))?;
+    if reborn_protocol::parse_version(min).is_some()
+        && reborn_protocol::version_meets_minimum(APP_VERSION, min)
+    {
+        return None;
+    }
+    Some(min.to_string())
 }
 
 #[cfg(test)]
@@ -242,5 +263,20 @@ mod tests {
         assert_eq!(update_available(Some(&n(APP_VERSION))), None);
         assert_eq!(update_available(Some(&n("0.0.1"))), None);
         assert_eq!(update_available(None), None);
+
+        let min_net = |v: &str| NetworkOverview {
+            min_worker_version: Some(v.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            update_required(None, Some(&min_net("999.0.0"))).as_deref(),
+            Some("999.0.0")
+        );
+        assert_eq!(update_required(None, Some(&min_net(APP_VERSION))), None);
+        assert_eq!(update_required(None, Some(&min_net("0.0.1"))), None);
+        assert_eq!(
+            update_required(Some("999.0.0"), None).as_deref(),
+            Some("999.0.0")
+        );
     }
 }
