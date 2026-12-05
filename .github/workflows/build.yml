@@ -181,9 +181,10 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPO: ${{ github.repository }}
         run: |
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" release/* --clobber
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPO}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release/* --repo "${GITHUB_REPO}" --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" release/* --generate-notes
+            gh release create "${GITHUB_REF_NAME}" release/* --repo "${GITHUB_REPO}" --generate-notes
           fi
