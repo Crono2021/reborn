@@ -107,8 +107,9 @@ contenedor. Configura el proxy para conservar el `Host` público y enviar
 en el host, basta con el bind predeterminado. Consulta la
 [guía de la CLI](cli-guide.md#interfaz-web) para systemd y el asistente.
 
-> Estado: la imagen Docker no se ha podido construir en este equipo porque el
-> daemon de Docker no estaba en ejecución; el build está cubierto en CI.
+> Estado: la imagen se construye en CI (`docker.yml`) y la publicada
+> (`reborndocker/reborn-worker`) se ha probado en amd64 y arm64 sin alta; falta
+> probarla contra un coordinador real.
 
 ## Binarios para una versión (release)
 
