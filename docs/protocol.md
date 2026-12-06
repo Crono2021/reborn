@@ -163,9 +163,10 @@ cero resultados.
 Categorías según la calidad: películas `2000` (`2030` SD, `2040` HD/720p/1080p,
 `2045` 4K) y series `5000` (`5030`, `5040`, `5045`). Cada resultado lleva los
 atributos `newznab:attr` `category`, `size`, `tmdbid`, `season`, `episode`,
-`tvtitle` (nombre del episodio, si TMDB ya lo dio), `year`, `language` (audio)
-y `resolution` (calidad). El título se compone con TMDB:
-`Nombre (Año) S02E08 1080p [esp,eng]`; sin datos de TMDB, `TMDB <id>`.
+`tvtitle` (nombre del episodio, si TMDB ya lo dio), `year`, `language` (audio,
+códigos ISO 639-2 separados por comas; el `esp` del catálogo se publica como
+`spa`) y `resolution` (calidad). El título se compone con TMDB:
+`Nombre (Año) S02E08 1080p [spa,eng]`; sin datos de TMDB, `TMDB <id>`.
 
 Con un comprobador de Omicron visto en las últimas 24 h, la búsqueda y
 `t=get` sirven sólo NZB en estado `verified`. En ausencia de comprobadores
