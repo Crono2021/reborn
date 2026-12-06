@@ -1020,3 +1020,177 @@ async fn restart_mid_file_resumes_job_without_reposting_confirmed_articles() {
     assert_eq!(j.state, "completed");
     assert_eq!(j.attempts, 1, "resume never bumped attempts");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prefetches_next_link_before_completion_is_submitted() {
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let origin = HttpOrigin::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+    // Job 1 is big enough to get PAR2 volumes (>= 5 segments), so the
+    // finalize signal fires while volumes still upload.
+    let size1 = 610_000u64;
+    let size2 = 250_000u64;
+    let url1 = origin.add("f1", FileSpec::new(size1, 11));
+    let url2 = origin.add("f2", FileSpec::new(size2, 12));
+    let link1 = "https://hoster.example/p1";
+    let link2 = "https://hoster.example/p2";
+    ad.add_link(
+        link1,
+        MockLink {
+            filename: "p1.bin".into(),
+            size: size1,
+            download_urls: vec![url1],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    ad.add_link(
+        link2,
+        MockLink {
+            filename: "p2.bin".into(),
+            size: size2,
+            download_urls: vec![url2],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    let links = format!("{link1}\n{link2}\n");
+    assert_eq!(
+        c.store.import_links(&links, 0, api::now()).unwrap().added,
+        2
+    );
+
+    let (w1, _d1) = worker(&c, &ad, &nntp, "w1").await;
+    let stop = CancellationToken::new();
+    let client = Arc::new(coordinated::client_for(&w1).unwrap());
+    let handle = tokio::spawn(coordinated::run_loop(
+        Arc::clone(&w1),
+        client,
+        stop.clone(),
+        timing(),
+        None,
+    ));
+
+    // The second job's link must be resolved while the first job is still
+    // running (its completion not yet accepted by the coordinator).
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while ad.unlock_count(link2) < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "prefetch did not resolve the second link in time"
+        );
+        let st = c.store.stats(api::now(), 300).unwrap();
+        assert!(
+            st.jobs_completed == 0,
+            "prefetch must happen before job 1 completes"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Both jobs complete.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let st = c.store.stats(api::now(), 300).unwrap();
+        if st.jobs_completed == 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "timeout: {st:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop.cancel();
+    assert!(matches!(
+        handle.await.unwrap(),
+        Ok(coordinated::LoopExit::Stopped)
+    ));
+    let catalog = c.store.catalog(None, Some("confirmed"), 100).unwrap();
+    assert_eq!(catalog.len(), 2, "both jobs published");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dead_prefetched_link_is_failed_and_replaced() {
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let origin = HttpOrigin::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+    let size1 = 610_000u64;
+    let size2 = 250_000u64;
+    let size3 = 300_000u64;
+    let url1 = origin.add("f1", FileSpec::new(size1, 21));
+    let url3 = origin.add("f3", FileSpec::new(size3, 23));
+    let link1 = "https://hoster.example/q1";
+    let link2 = "https://hoster.example/q2";
+    let link3 = "https://hoster.example/q3";
+    ad.add_link(
+        link1,
+        MockLink {
+            filename: "q1.bin".into(),
+            size: size1,
+            download_urls: vec![url1],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    ad.add_link(
+        link2,
+        MockLink {
+            filename: "q2.bin".into(),
+            size: size2,
+            download_urls: vec![],
+            delayed_polls: 0,
+            // Dead link: the AllDebrid unlock fails.
+            error: Some("LINK_DOWN".into()),
+        },
+    );
+    ad.add_link(
+        link3,
+        MockLink {
+            filename: "q3.bin".into(),
+            size: size3,
+            download_urls: vec![url3],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    let links = format!("{link1}\n{link2}\n{link3}\n");
+    assert_eq!(
+        c.store.import_links(&links, 0, api::now()).unwrap().added,
+        3
+    );
+
+    let (w1, _d1) = worker(&c, &ad, &nntp, "w1").await;
+    let stop = CancellationToken::new();
+    let client = Arc::new(coordinated::client_for(&w1).unwrap());
+    let handle = tokio::spawn(coordinated::run_loop(
+        Arc::clone(&w1),
+        client,
+        stop.clone(),
+        timing(),
+        None,
+    ));
+
+    // Job 1 completes; the dead prefetched link is failed and replaced by
+    // job 3 while the worker keeps running (no account problem).
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let st = c.store.stats(api::now(), 300).unwrap();
+        if st.jobs_completed == 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "timeout: {st:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The dead job was reported as failed (retrying).
+    let dead = c
+        .store
+        .list_jobs(Some("retrying"), None, 100, 0)
+        .unwrap()
+        .into_iter()
+        .find(|job| job.link == link2);
+    assert!(dead.is_some(), "dead prefetched link reported as failed");
+
+    stop.cancel();
+    assert!(matches!(
+        handle.await.unwrap(),
+        Ok(coordinated::LoopExit::Stopped)
+    ));
+}

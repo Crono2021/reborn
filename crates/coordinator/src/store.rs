@@ -2134,6 +2134,7 @@ impl Store {
             supports_nzb_source,
             supports_hoster_source,
             true,
+            false,
         )
     }
 
@@ -2146,6 +2147,7 @@ impl Store {
         supports_nzb_source: bool,
         supports_hoster_source: bool,
         fresh_checkpoint: bool,
+        prefetch: bool,
     ) -> Result<Option<ClaimedAssignment>, StoreError> {
         match self.claim_for_worker(
             worker_id,
@@ -2153,6 +2155,7 @@ impl Store {
             supports_nzb_source,
             supports_hoster_source,
             fresh_checkpoint,
+            prefetch,
         )? {
             ClaimOutcome::Assigned(a) => Ok(Some(a)),
             ClaimOutcome::Empty | ClaimOutcome::Outdated { .. } => Ok(None),
@@ -2160,7 +2163,10 @@ impl Store {
     }
 
     /// Claims a job if the queue is active and the worker meets
-    /// `min_worker_version` (when configured).
+    /// `min_worker_version` (when configured). With `prefetch` a worker
+    /// holding exactly one active assignment may receive a second one to
+    /// prepare (resolve its link) while it finishes the first — never more
+    /// than two.
     pub fn claim_for_worker(
         &self,
         worker_id: &str,
@@ -2168,6 +2174,7 @@ impl Store {
         supports_nzb_source: bool,
         supports_hoster_source: bool,
         fresh_checkpoint: bool,
+        prefetch: bool,
     ) -> Result<ClaimOutcome, StoreError> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2217,13 +2224,19 @@ impl Store {
             tx.commit()?;
             return Ok(ClaimOutcome::Empty);
         }
-        // One active job per worker.
+        // One active job per worker; with `prefetch` the worker may hold a
+        // second assignment to prepare while it finishes the first — never
+        // more than two.
         let busy: i64 = tx.query_row(
             "SELECT COUNT(*) FROM assignments WHERE worker_id = ?1 AND state = 'active' AND expires_at > ?2",
             params![worker_id, now],
             |r| r.get(0),
         )?;
-        if busy > 0 {
+        if prefetch && busy >= 2 {
+            // A prefetch claim never grants a third active assignment.
+            return Ok(ClaimOutcome::Empty);
+        }
+        if busy > 0 && !prefetch {
             // A restart (or crash before lease expiry) must resume, not
             // requeue: re-issue the worker's oldest active assignment with a
             // fresh lease token (fencing the old one) and an extended lease.

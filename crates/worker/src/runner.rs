@@ -22,6 +22,14 @@ use std::time::Duration;
 
 const NZBINDEX_DOWNLOAD: &str = "https://nzbindex.com/download/";
 
+/// True for links resolved through an NZB index (fetched from Usenet) rather
+/// than through AllDebrid.
+fn is_nzb_index_link(link: &str) -> bool {
+    reborn_provider_alldebrid::normalize_link(link)
+        .as_deref()
+        .is_some_and(|url| url.starts_with(NZBINDEX_DOWNLOAD))
+}
+
 enum LinkSource {
     AllDebrid(AllDebridProvider),
     Usenet(Vec<Arc<dyn ByteSource>>),
@@ -212,6 +220,10 @@ pub struct RunObserver {
     pub files: std::sync::Mutex<Vec<(String, Option<u64>)>>,
     /// True while waiting for a free transfer slot.
     pub queued: std::sync::atomic::AtomicBool,
+    /// Fired by the transfer once every data file is posted and only PAR2 /
+    /// finalization work remains. The run loop uses it to prefetch the next
+    /// job's link (no Usenet sockets) while the tail of this one uploads.
+    pub on_finalize: Option<reborn_transfer::job::OnFinalize>,
 }
 
 impl RunObserver {
@@ -316,6 +328,25 @@ impl WorkerContext {
         let provider = AllDebridProvider::new(cfg)?;
         *self.alldebrid_cache.lock().unwrap() = Some((key_fp, base_override, provider.clone()));
         Ok(provider)
+    }
+
+    /// Resolves a hoster link (AllDebrid unlock) with the same retry policy
+    /// as a normal run, without opening any Usenet socket. Used to prefetch
+    /// the next assignment's link while the current job is still uploading.
+    /// NZB-index links are resolved through Usenet at run time instead, so
+    /// they return `Ok(None)` (nothing to prepare).
+    pub async fn resolve_for_prefetch(
+        &self,
+        link: &str,
+        max_attempts: u32,
+    ) -> Result<Option<ResolvedLink>, WorkerError> {
+        if is_nzb_index_link(link) {
+            return Ok(None);
+        }
+        let provider = self.alldebrid()?;
+        self.with_retries(max_attempts, || provider.resolve(link))
+            .await
+            .map(Some)
     }
 
     pub fn profile(&self) -> Result<&UsenetProfile, WorkerError> {
@@ -516,6 +547,44 @@ impl WorkerContext {
         let r = self
             .run_link_inner(
                 link,
+                None,
+                control,
+                observer,
+                max_attempts,
+                par2_allowed,
+                replica_generation,
+                dup_checker,
+            )
+            .await;
+        match &r {
+            Ok(_) => self.status.clear_error(),
+            Err(WorkerError::Transfer(TransferError::Cancelled)) => {}
+            Err(_) if control.is_cancelled() => {}
+            Err(e) => self.status.record_worker_error(e, false),
+        }
+        r
+    }
+
+    /// Like [`Self::run_link_with_options`], but skips the link resolution
+    /// (the AllDebrid unlock) using a link resolved while a previous job was
+    /// still uploading. The caller checks staleness (resolved links expire)
+    /// and falls back to [`Self::run_link_with_options`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_prefetched(
+        &self,
+        link: &str,
+        resolved: &ResolvedLink,
+        control: &TransferControl,
+        observer: Option<Arc<RunObserver>>,
+        max_attempts: u32,
+        par2_allowed: bool,
+        replica_generation: Option<(&str, u32)>,
+        dup_checker: Option<Arc<dyn DuplicateChecker>>,
+    ) -> Result<JobResult, WorkerError> {
+        let r = self
+            .run_link_inner(
+                link,
+                Some(resolved),
                 control,
                 observer,
                 max_attempts,
@@ -537,6 +606,7 @@ impl WorkerContext {
     async fn run_link_inner(
         &self,
         link: &str,
+        prefetched: Option<&ResolvedLink>,
         control: &TransferControl,
         observer: Option<Arc<RunObserver>>,
         max_attempts: u32,
@@ -566,7 +636,11 @@ impl WorkerContext {
         // Which accounts post and fetch (see `plan_accounts`).
         let plan = self.plan_accounts(nzb_link.is_some())?;
         let engine = self.engine(&plan, par2_allowed)?;
-        let (source, resolved) = if let Some(nzb_link) = nzb_link {
+        let (source, resolved) = if let Some(pre) = prefetched.filter(|_| nzb_link.is_none()) {
+            // Resolved while a previous job was still uploading: reuse it.
+            let provider = self.alldebrid()?;
+            (LinkSource::AllDebrid(provider), pre.clone())
+        } else if let Some(nzb_link) = nzb_link {
             // Release any idle upload sockets before `resolve_nzb` inspects
             // or downloads from Usenet so shared accounts never exceed their
             // connection limit (even if profiles differ in port or TLS).
@@ -641,7 +715,16 @@ impl WorkerContext {
                 {
                     return Err(WorkerError::Transfer(TransferError::Cancelled));
                 }
-                match transfer_job(&engine, &job_id, inputs, control, &progress).await {
+                match transfer_job_with_observer(
+                    &engine,
+                    &job_id,
+                    inputs,
+                    control,
+                    &progress,
+                    observer.as_ref().and_then(|o| o.on_finalize.as_ref()),
+                )
+                .await
+                {
                     Ok(o) => return Ok(o),
                     Err(e) if e.is_account_problem() => return Err(WorkerError::AccountProblem(e.to_string())),
                     Err(TransferError::SourceChanged(why))

@@ -1246,3 +1246,71 @@ fn migration_adds_not_before_to_an_existing_database() {
         "claimable after the delay"
     );
 }
+
+#[test]
+fn prefetch_grants_second_only_with_exactly_one_active() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links(
+        "https://hoster.example/a\nhttps://hoster.example/b\n",
+        0,
+        T0,
+    )
+    .unwrap();
+    let (w, _) = worker(&s, "w");
+    // No assignment yet: a prefetch claim behaves like a normal one.
+    let first = s
+        .claim_for_worker(&w, T0, false, true, false, true)
+        .unwrap();
+    let a1 = first.assignment().expect("first job assigned");
+    // Exactly one active: prefetch may take a second.
+    let second = s
+        .claim_for_worker(&w, T0, false, true, false, true)
+        .unwrap();
+    let a2 = second
+        .assignment()
+        .expect("second job assigned for prefetch");
+    assert_ne!(a1.assignment_id, a2.assignment_id);
+    // Two active: no third, even with prefetch.
+    let third = s
+        .claim_for_worker(&w, T0, false, true, false, true)
+        .unwrap();
+    assert!(third.assignment().is_none(), "never more than two active");
+    // Without the prefetch flag, one active assignment already means busy.
+    let s2 = Store::open_in_memory(settings()).unwrap();
+    s2.import_links(
+        "https://hoster.example/a\nhttps://hoster.example/b\n",
+        0,
+        T0,
+    )
+    .unwrap();
+    let (w2, _) = worker(&s2, "w2");
+    let only = s2
+        .claim_for_worker(&w2, T0, false, true, false, false)
+        .unwrap()
+        .assignment()
+        .expect("first job assigned")
+        .clone();
+    // Without the flag a worker holding a job is resuming it (restart): it
+    // gets the same assignment back, never a second job.
+    let again = s2
+        .claim_for_worker(&w2, T0 + 1, false, true, false, false)
+        .unwrap()
+        .assignment()
+        .expect("active assignment re-issued")
+        .clone();
+    assert_eq!(again.assignment_id, only.assignment_id);
+    assert_eq!(again.job_id, only.job_id);
+}
+
+trait AssignmentOf {
+    fn assignment(&self) -> Option<&reborn_protocol::Assignment>;
+}
+
+impl AssignmentOf for ClaimOutcome {
+    fn assignment(&self) -> Option<&reborn_protocol::Assignment> {
+        match self {
+            ClaimOutcome::Assigned(c) => Some(&c.assignment),
+            _ => None,
+        }
+    }
+}

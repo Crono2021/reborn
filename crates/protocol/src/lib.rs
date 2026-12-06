@@ -101,6 +101,11 @@ pub struct ClaimRequest {
     /// Worker can use a fresh checkpoint for a replica repair.
     #[serde(default)]
     pub supports_replica_generation: bool,
+    /// Worker asks to prepare a second assignment while it finishes the
+    /// current one (at most one extra; never more than two active).
+    /// Older coordinators ignore the field and answer Empty when busy.
+    #[serde(default)]
+    pub prefetch: bool,
 }
 
 fn yes() -> bool {
@@ -538,6 +543,26 @@ mod version_tests {
         assert!(c.enabled);
         assert_eq!(c.catalog.done, 2);
         assert!(c.online.is_empty());
+    }
+
+    #[test]
+    fn claim_request_prefetch_defaults_for_old_workers() {
+        // An old worker never sends `prefetch`: it must deserialize as false.
+        let r: ClaimRequest =
+            serde_json::from_str(r#"{"protocol_version":1,"supports_hoster_source":true}"#)
+                .unwrap();
+        assert!(!r.prefetch);
+        assert!(!r.supports_nzb_source);
+        // A newer coordinator ignores the extra field when replying.
+        let json = serde_json::to_string(&ClaimRequest {
+            protocol_version: 1,
+            supports_nzb_source: false,
+            supports_hoster_source: true,
+            supports_replica_generation: true,
+            prefetch: true,
+        })
+        .unwrap();
+        assert!(json.contains("\"prefetch\":true"));
     }
 
     #[test]

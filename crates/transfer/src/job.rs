@@ -31,7 +31,24 @@ pub async fn transfer_job(
     control: &TransferControl,
     progress: &[Arc<Progress>],
 ) -> Result<JobOutcome, TransferError> {
-    let result = transfer_job_inner(engine, job_id, files, control, progress).await;
+    transfer_job_with_observer(engine, job_id, files, control, progress, None).await
+}
+
+/// Callback fired once the last data file has been posted and only PAR2 /
+/// finalization work remains. Workers use it to prefetch the next job's
+/// link while the tail of this one uploads.
+pub type OnFinalize = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// [`transfer_job`] with a finalize-phase observer.
+pub async fn transfer_job_with_observer(
+    engine: &Engine,
+    job_id: &str,
+    files: Vec<FileInput>,
+    control: &TransferControl,
+    progress: &[Arc<Progress>],
+    on_finalize: Option<&OnFinalize>,
+) -> Result<JobOutcome, TransferError> {
+    let result = transfer_job_inner(engine, job_id, files, control, progress, on_finalize).await;
     if !engine.has_shared_pool() {
         engine.pool.close_all().await;
     }
@@ -44,7 +61,9 @@ async fn transfer_job_inner(
     files: Vec<FileInput>,
     control: &TransferControl,
     progress: &[Arc<Progress>],
+    on_finalize: Option<&OnFinalize>,
 ) -> Result<JobOutcome, TransferError> {
+    let files_len = files.len();
     if files.is_empty() {
         return Err(TransferError::Config("job has no files".into()));
     }
@@ -74,6 +93,14 @@ async fn transfer_job_inner(
         let mut outcome = engine
             .transfer_file(f, control, Arc::clone(&progress[i]))
             .await?;
+        if let Some(cb) = on_finalize
+            && i + 1 == files_len
+        {
+            // Last data file posted: only PAR2/finalization remains. Signal
+            // now so a worker can prefetch the next job's link while the
+            // volumes upload.
+            cb();
+        }
         if outcome.par2_skipped {
             push_warning(crate::naming::PAR2_SKIPPED_WARNING);
         }

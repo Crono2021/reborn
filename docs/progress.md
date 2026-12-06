@@ -226,6 +226,30 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 >   lector propio.
 > - **Sin validar con servicios reales** (sin claves de TMDB/TheTVDB).
 
+> **Tubería de trabajos: prefetch y completado en segundo plano (2026-12-06)** — **Simulado**
+> (tests con mocks; medición del hueco entre trabajos de producción: ~5–6 s p50 entre el
+> último artículo del trabajo N y el primero del N+1, 14–15 % del tiempo):
+> - Protocolo: `ClaimRequest.prefetch` (`#[serde(default)]`). Con `prefetch: true`, un worker
+>   con exactamente una asignación activa puede recibir una segunda — nunca tres. Los
+>   coordinadores antiguos ignoran el campo y responden Empty (busy): el worker simplemente
+>   no hace prefetch.
+> - Worker: cuando la fase de datos del trabajo actual termina (`on_finalize` en
+>   `RunObserver`, disparado por `transfer_job_with_observer` antes de publicar los volúmenes
+>   PAR2), una tarea en segundo plano reclama con `prefetch: true`, desbloquea el enlace con
+>   AllDebrid (sin sockets NNTP) y arranca sus heartbeats. Al volver el trabajo actual, el
+>   siguiente arranca con el enlace ya resuelto. Enlace prefetched muerto: `fail()` como hoy
+>   y se intenta otro mientras la subida actual sigue. Los enlaces resueltos caducan
+>  (`MAX_PREFETCH_AGE`, 10 min): si esperó demasiado, se resuelve de nuevo.
+> - Worker: `client.complete()` (con sus reintentos) se envía en segundo plano
+>  (`Completions`, máximo 2 en vuelo); nunca se descarta un resultado en silencio y en el
+>  apagado limpio se espera a los envíos pendientes (60 s). Nunca se abren más sockets NNTP
+>  que antes: el trabajo N+1 publica sólo cuando el N devuelve.
+> - Pruebas (mocks): prefetch en el coordinador (sólo con exactamente una activa; nunca tres;
+>  claim sin el campo sin cambios), worker (el segundo enlace se resuelve antes de enviar el
+>  completado del primero; enlace prefetched muerto reemplazado; completado en segundo plano
+>  esperado en el apagado). **Pendiente** compilar/ejecutar centralmente (medida en producción
+>  tras el despliegue).
+
 ## Resumen por fase
 
 | Fase | Estado |

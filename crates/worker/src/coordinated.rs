@@ -205,7 +205,15 @@ impl CoordinatorClient {
     }
 
     /// Asks for a job this worker can fetch: NZBs and/or hoster links.
-    pub async fn claim(&self, nzb: bool, hoster: bool) -> Result<proto::ClaimResponse, CoordError> {
+    /// With `prefetch` the worker asks for a second assignment to prepare
+    /// while it finishes the current one; coordinators that do not know the
+    /// field answer Empty when busy.
+    pub async fn claim(
+        &self,
+        nzb: bool,
+        hoster: bool,
+        prefetch: bool,
+    ) -> Result<proto::ClaimResponse, CoordError> {
         self.post(
             "claim",
             &proto::ClaimRequest {
@@ -213,6 +221,7 @@ impl CoordinatorClient {
                 supports_nzb_source: nzb,
                 supports_hoster_source: hoster,
                 supports_replica_generation: true,
+                prefetch,
             },
             true,
         )
@@ -633,7 +642,6 @@ pub async fn run_loop_with_updates(
     current: Option<Arc<tokio::sync::Mutex<Option<Arc<RunObserver>>>>>,
     updates: UpdateHooks,
 ) -> Result<LoopExit, WorkerError> {
-    let to_err = |e: CoordError| WorkerError::Other(e.to_string());
     ctx.status.want_nick(ctx.config.nick.clone());
     let poller = spawn_overview_poller(
         Arc::clone(&client),
@@ -649,9 +657,102 @@ pub async fn run_loop_with_updates(
     let _poller = AbortOnDrop(poller);
     let _retention = AbortOnDrop(crate::retention::spawn(&ctx, &stop));
     let mut last_claim_woken: Option<String> = None;
+    // Assignment claimed with `prefetch: true` and resolved in the
+    // background while the previous job finishes uploading.
+    let mut prefetched: Option<Prefetched> = None;
+    let completions = Arc::new(Completions::new());
+    run_inner(
+        ctx,
+        client,
+        stop,
+        timing,
+        current,
+        updates,
+        completions,
+        &mut last_claim_woken,
+        &mut prefetched,
+    )
+    .await
+}
+
+/// State for one job claimed with `prefetch: true` and resolved in the
+/// background while the previous job finishes uploading.
+struct Prefetched {
+    assignment: proto::Assignment,
+    /// `None` for NZB-index links (resolved through Usenet at run time).
+    resolved: Option<reborn_providers::ResolvedLink>,
+    resolved_at: std::time::Instant,
+    accepts_par2: bool,
+    /// Keeps the lease alive until the job starts; dropping the prefetch
+    /// stops the renewals, so they never outlive it.
+    heartbeats: AbortOnDrop,
+    stop_reason: Arc<std::sync::Mutex<Option<proto::StopReason>>>,
+    control: TransferControl,
+}
+
+/// Hands a prepared-but-unstarted assignment back to the queue (the worker
+/// is stopping, parking or paused) so it does not sit leased until expiry.
+async fn release_prefetched(client: &CoordinatorClient, prefetched: &mut Option<Prefetched>) {
+    let Some(p) = prefetched.take() else { return };
+    tracing::info!(job = %p.assignment.job_id, "releasing prefetched assignment");
+    let _ = client
+        .fail(&proto::FailRequest {
+            assignment_id: p.assignment.assignment_id,
+            lease_token: p.assignment.lease_token,
+            error: "released before start: worker not available".into(),
+            retryable: true,
+            retry_after_secs: None,
+        })
+        .await;
+}
+
+/// The coordinator's view of a failed run: whether it may be retried and,
+/// for a hoster link confirmed down, how long to wait first.
+fn fail_request(a: &proto::Assignment, e: &WorkerError) -> proto::FailRequest {
+    let retryable = !e.is_account_problem() && !e.is_permanent();
+    // A confirmed dead hoster link is retried hours later, not immediately:
+    // asking again now just burns the worker's time. Expired AllDebrid
+    // generation/delayed ids share the class but only need a fresh resolve,
+    // so they keep the immediate retry.
+    let retry_after_secs = match e {
+        WorkerError::Source(SourceError::Unavailable(m))
+            if !m.starts_with("DELAYED_INVALID_ID") && !m.starts_with("STREAM_INVALID_GEN_ID") =>
+        {
+            Some(UNAVAILABLE_RETRY_SECS)
+        }
+        _ => None,
+    };
+    proto::FailRequest {
+        assignment_id: a.assignment_id.clone(),
+        lease_token: a.lease_token.clone(),
+        error: reborn_core::redact(&e.to_string()),
+        retryable,
+        retry_after_secs,
+    }
+}
+
+/// How long a resolved link may sit unused before it must be resolved again
+/// (AllDebrid unlocks expire).
+const MAX_PREFETCH_AGE: Duration = Duration::from_secs(10 * 60);
+
+#[allow(clippy::too_many_arguments)]
+async fn run_inner(
+    ctx: Arc<WorkerContext>,
+    client: Arc<CoordinatorClient>,
+    stop: CancellationToken,
+    timing: LoopTiming,
+    current: Option<Arc<tokio::sync::Mutex<Option<Arc<RunObserver>>>>>,
+    updates: UpdateHooks,
+    completions: Arc<Completions>,
+    last_claim_woken: &mut Option<String>,
+    prefetched: &mut Option<Prefetched>,
+) -> Result<LoopExit, WorkerError> {
+    let to_err = |e: CoordError| WorkerError::Other(e.to_string());
     loop {
         if stop.is_cancelled() {
+            release_prefetched(&client, prefetched).await;
             ctx.nntp_pool.close_all().await;
+            completions.wait_idle().await;
             let _ = client
                 .status(proto::WorkerStatus::Paused, Some("worker stopped".into()))
                 .await;
@@ -664,6 +765,7 @@ pub async fn run_loop_with_updates(
         {
             // A verified update is staged: park safely without claiming
             // another job so the updater restarts immediately.
+            release_prefetched(&client, prefetched).await;
             ctx.nntp_pool.close_all().await;
             let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(Duration::from_secs(1), &stop).await;
@@ -671,14 +773,60 @@ pub async fn run_loop_with_updates(
         }
         let avail = ctx.availability().await;
         if !avail.is_available() {
+            release_prefetched(&client, prefetched).await;
             ctx.nntp_pool.close_all().await;
             let _ = client.status(status_of(&avail), None).await;
             let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(timing.idle_poll, &stop).await;
             continue;
         }
+        // A prefetched assignment (claimed with `prefetch: true` and already
+        // resolved while the previous job uploaded) runs directly — no new
+        // claim round-trip, which is the whole point of the pipeline.
+        if let Some(p) = prefetched.take() {
+            let Prefetched {
+                assignment,
+                resolved,
+                resolved_at,
+                accepts_par2,
+                heartbeats,
+                stop_reason,
+                control,
+            } = p;
+            // The run's own heartbeats take over (with live progress); the
+            // prefetch's kept the lease until now.
+            drop(heartbeats);
+            let age = resolved_at.elapsed();
+            let resolved = if age >= MAX_PREFETCH_AGE {
+                tracing::info!(job = %assignment.job_id, age = ?age, "prefetched link too old; resolving again");
+                None
+            } else {
+                tracing::info!(job = %assignment.job_id, age = ?age, "starting prefetched assignment");
+                resolved
+            };
+            *prefetched = run_one(
+                &ctx,
+                &client,
+                assignment,
+                resolved,
+                control,
+                stop_reason,
+                accepts_par2,
+                timing,
+                &stop,
+                &current,
+                &completions,
+            )
+            .await?;
+            continue;
+        }
+        // A plain claim while the previous result is still being submitted
+        // would look like a restart to the coordinator (an active
+        // assignment), so wait for pending submissions first. The pipelined
+        // path (prefetch) never gets here between jobs.
+        completions.wait_idle().await;
         let (nzb, hoster) = ctx.source_capabilities();
-        let claim = match client.claim(nzb, hoster).await {
+        let claim = match client.claim(nzb, hoster, false).await {
             Ok(c) => {
                 ctx.status.coordinator_ok();
                 c
@@ -690,6 +838,7 @@ pub async fn run_loop_with_updates(
                     &CoordError::Unauthorized.to_string(),
                     false,
                 );
+                *prefetched = None;
                 return Err(to_err(CoordError::Unauthorized));
             }
             Err(e) => {
@@ -714,7 +863,7 @@ pub async fn run_loop_with_updates(
                 .clone()
                 .unwrap_or_else(|| "required".into());
             if last_claim_woken.as_deref() != Some(wake_key.as_str()) {
-                last_claim_woken = Some(wake_key);
+                *last_claim_woken = Some(wake_key);
                 if let Some(wake) = &updates.wake {
                     wake.notify_one();
                 }
@@ -726,7 +875,7 @@ pub async fn run_loop_with_updates(
             );
         } else {
             ctx.status.set_update_required(None);
-            last_claim_woken = None;
+            *last_claim_woken = None;
         }
         apply_recommended(&ctx, &claim.recommended_limits);
         let Some(a) = claim.assignment else {
@@ -738,180 +887,378 @@ pub async fn run_loop_with_updates(
             continue;
         };
         tracing::info!(job = %a.job_id, attempt = a.attempt, "assignment received");
-        let control = TransferControl::new();
-        let observer = Arc::new(RunObserver::default());
-        if let Some(c) = &current {
-            *c.lock().await = Some(Arc::clone(&observer));
+        *prefetched = run_one(
+            &ctx,
+            &client,
+            a,
+            None,
+            TransferControl::new(),
+            Arc::new(std::sync::Mutex::new(None::<proto::StopReason>)),
+            claim.accepts_par2_companions,
+            timing,
+            &stop,
+            &current,
+            &completions,
+        )
+        .await?;
+    }
+}
+
+/// Runs one assignment to completion (transfer, result submission, prefetch
+/// of the next assignment while the tail uploads). Returns the prefetched
+/// next assignment, if one was resolved in time.
+#[allow(clippy::too_many_arguments)]
+async fn run_one(
+    ctx: &Arc<WorkerContext>,
+    client: &Arc<CoordinatorClient>,
+    a: proto::Assignment,
+    pre_resolved: Option<reborn_providers::ResolvedLink>,
+    control: TransferControl,
+    stop_reason: Arc<std::sync::Mutex<Option<proto::StopReason>>>,
+    accepts_par2: bool,
+    timing: LoopTiming,
+    stop: &CancellationToken,
+    current: &Option<Arc<tokio::sync::Mutex<Option<Arc<RunObserver>>>>>,
+    completions: &Arc<Completions>,
+) -> Result<Option<Prefetched>, WorkerError> {
+    let finalize = Arc::new(tokio::sync::Notify::new());
+    let finalize_wake = Arc::clone(&finalize);
+    let observer = Arc::new(RunObserver {
+        on_finalize: Some(Arc::new(move || finalize_wake.notify_one())),
+        ..RunObserver::default()
+    });
+    if let Some(c) = current {
+        *c.lock().await = Some(Arc::clone(&observer));
+    }
+    let hb = spawn_heartbeats(
+        Arc::clone(client),
+        a.clone(),
+        Arc::clone(&observer),
+        control.clone(),
+        Arc::clone(&stop_reason),
+        timing,
+        stop.clone(),
+        Arc::clone(&ctx.status),
+    );
+    if ctx.config.par2.is_enabled() && !accepts_par2 {
+        tracing::info!(
+            job = %a.job_id,
+            "coordinator does not advertise PAR2 companion support; disabling PAR2 for this assignment"
+        );
+    }
+    let dup_checker: Arc<dyn crate::runner::DuplicateChecker> =
+        Arc::new(CoordinatorDuplicateChecker {
+            client: Arc::clone(client),
+            job_id: a.job_id.clone(),
+            assignment_id: a.assignment_id.clone(),
+            lease_token: a.lease_token.clone(),
+            control: control.clone(),
+            stop_reason: Arc::clone(&stop_reason),
+        });
+    // While the current job uploads, prepare the next one (bounded to one
+    // extra assignment; only its link is resolved — no Usenet sockets).
+    // `pf_unneeded` cancels a prefetch that has not started yet (the job
+    // ended before reaching its PAR2/finalize tail); one already claiming or
+    // resolving is awaited below so its assignment is never orphaned.
+    let pf_unneeded = stop.child_token();
+    let pf_task = {
+        let pf_client = Arc::clone(client);
+        let pf_ctx = Arc::clone(ctx);
+        let pf_stop = stop.clone();
+        let pf_unneeded = pf_unneeded.clone();
+        let pf_finalize = Arc::clone(&finalize);
+        tokio::spawn(async move {
+            tokio::select! {
+                // A finalize signal that already fired wins over the
+                // "unneeded" cancel sent when the job returns.
+                biased;
+                _ = pf_finalize.notified() => {}
+                _ = pf_unneeded.cancelled() => return None,
+            }
+            prefetch_next(&pf_ctx, &pf_client, timing, &pf_stop).await
+        })
+    };
+    let result = match pre_resolved {
+        Some(resolved) => {
+            ctx.run_prefetched(
+                &a.link,
+                &resolved,
+                &control,
+                Some(Arc::clone(&observer)),
+                5,
+                accepts_par2,
+                Some((&a.job_id, a.replica_generation)),
+                Some(dup_checker),
+            )
+            .await
         }
+        None => {
+            ctx.run_link_with_options(
+                &a.link,
+                &control,
+                Some(Arc::clone(&observer)),
+                5,
+                accepts_par2,
+                Some((&a.job_id, a.replica_generation)),
+                Some(dup_checker),
+            )
+            .await
+        }
+    };
+    // Fold what the prefetch task prepared back: one that never started is
+    // cancelled; one in flight is awaited (it is the claim + resolve the next
+    // iteration would do anyway, so waiting costs nothing).
+    pf_unneeded.cancel();
+    let prefetched = pf_task.await.unwrap_or(None);
+    hb.abort();
+    ctx.status.set_lease(None);
+    let reason = *stop_reason.lock().unwrap();
+    let outcome: Result<(), WorkerError> = match result {
+        Ok(r) => {
+            let req = proto::CompleteRequest {
+                assignment_id: a.assignment_id.clone(),
+                lease_token: a.lease_token.clone(),
+                nzb_xml: r.nzb_xml,
+                files: r
+                    .outcome
+                    .files
+                    .iter()
+                    .map(|f| proto::CompletedFile {
+                        original_name: f.record.original_name.clone(),
+                        publish_name: f.record.publish_name.clone(),
+                        size: f.record.size,
+                        sha256: f.record.sha256.clone().unwrap_or_default(),
+                        sample_hash: f.record.sample_hash.clone(),
+                        original_path: f.record.original_path.clone(),
+                        media_info: f.media_info.as_ref().map(|m| proto::FileMediaInfo {
+                            width: m.width,
+                            height: m.height,
+                            video_codec: m.video_codec.clone(),
+                            hdr_format: m.hdr_format.clone(),
+                            audio: m
+                                .audio
+                                .iter()
+                                .map(|a| proto::AudioStreamInfo {
+                                    codec: a.codec.clone(),
+                                    channels: a.channels,
+                                    language: a.language.clone(),
+                                })
+                                .collect(),
+                            subtitles: m
+                                .subtitles
+                                .iter()
+                                .map(|s| proto::SubtitleStreamInfo {
+                                    language: s.language.clone(),
+                                    forced: s.forced,
+                                })
+                                .collect(),
+                            duration_secs: m.duration_secs,
+                            container_title: m.container_title.clone(),
+                            container_ext: m.container_ext.clone(),
+                        }),
+                    })
+                    .collect(),
+                source_id: observer.source_id.lock().unwrap().clone(),
+                bytes_downloaded: observer.totals().bytes_downloaded,
+                bytes_uploaded: observer.totals().bytes_uploaded,
+                verification: None,
+            };
+            // Submit in the background (bounded, awaited on shutdown).
+            completions
+                .submit(
+                    Arc::clone(client),
+                    req,
+                    r.nzb_path.clone(),
+                    timing,
+                    stop.clone(),
+                )
+                .await;
+            Ok(())
+        }
+        Err(e) => {
+            // A graceful stop cancelled the transfer mid-job: keep the lease
+            // so the restarted worker reclaims (resumes) this assignment
+            // instead of requeueing it for another worker. Lease expiry
+            // requeues it if the worker never comes back. Any error while the
+            // worker is stopping is a consequence of the stop (the transfer,
+            // the download or the link resolution was cancelled).
+            let stopped_by_shutdown = reason.is_none() && stop.is_cancelled();
+            if reason.is_none() && !stopped_by_shutdown {
+                let _ = client.fail(&fail_request(&a, &e)).await;
+            }
+            if e.is_account_problem() {
+                let _ = client
+                    .status(
+                        proto::WorkerStatus::ProviderRestricted,
+                        Some(reborn_core::redact(&e.to_string())),
+                    )
+                    .await;
+                Err(e)
+            } else {
+                if reason.is_none() && !stop.is_cancelled() {
+                    tracing::warn!(error = %e, "job failed");
+                }
+                Ok(())
+            }
+        }
+    };
+    if let Some(c) = current {
+        *c.lock().await = None;
+    }
+    if let Err(e) = outcome {
+        ctx.nntp_pool.close_all().await;
+        // An account problem stops the loop: hand the prefetched assignment
+        // (if any) back instead of holding it until its lease expires.
+        let mut leftover = prefetched;
+        release_prefetched(client, &mut leftover).await;
+        return Err(e);
+    }
+    Ok(prefetched)
+}
+
+/// Claims (`prefetch: true`) and resolves the next assignment while the
+/// current job uploads its tail. At most two links per window: a dead one is
+/// reported exactly as an inline run would report it and one more is tried.
+async fn prefetch_next(
+    ctx: &Arc<WorkerContext>,
+    client: &Arc<CoordinatorClient>,
+    timing: LoopTiming,
+    stop: &CancellationToken,
+) -> Option<Prefetched> {
+    for _ in 0..2 {
+        let (nzb, hoster) = ctx.source_capabilities();
+        // Unreachable, busy or older coordinator (answers Empty): no
+        // prefetch this time.
+        let claim = client.claim(nzb, hoster, true).await.ok()?;
+        let a = claim.assignment?;
+        tracing::info!(job = %a.job_id, attempt = a.attempt, "prefetching next assignment");
+        let control = TransferControl::new();
         let stop_reason = Arc::new(std::sync::Mutex::new(None::<proto::StopReason>));
-        let hb = spawn_heartbeats(
-            Arc::clone(&client),
+        let heartbeats = AbortOnDrop(spawn_heartbeats(
+            Arc::clone(client),
             a.clone(),
-            Arc::clone(&observer),
+            Arc::new(RunObserver::default()),
             control.clone(),
             Arc::clone(&stop_reason),
             timing,
             stop.clone(),
             Arc::clone(&ctx.status),
-        );
-        if ctx.config.par2.is_enabled() && !claim.accepts_par2_companions {
-            tracing::info!(
-                job = %a.job_id,
-                "coordinator does not advertise PAR2 companion support; disabling PAR2 for this assignment"
-            );
-        }
-        let dup_checker: Arc<dyn crate::runner::DuplicateChecker> =
-            Arc::new(CoordinatorDuplicateChecker {
-                client: Arc::clone(&client),
-                job_id: a.job_id.clone(),
-                assignment_id: a.assignment_id.clone(),
-                lease_token: a.lease_token.clone(),
-                control: control.clone(),
-                stop_reason: Arc::clone(&stop_reason),
-            });
-        let result = ctx
-            .run_link_with_options(
-                &a.link,
-                &control,
-                Some(Arc::clone(&observer)),
-                5,
-                claim.accepts_par2_companions,
-                Some((&a.job_id, a.replica_generation)),
-                Some(dup_checker),
-            )
-            .await;
-        hb.abort();
-        ctx.status.set_lease(None);
-        let reason = *stop_reason.lock().unwrap();
-        let outcome: Result<(), WorkerError> = match result {
-            Ok(r) => {
-                let req = proto::CompleteRequest {
-                    assignment_id: a.assignment_id.clone(),
-                    lease_token: a.lease_token.clone(),
-                    nzb_xml: r.nzb_xml,
-                    files: r
-                        .outcome
-                        .files
-                        .iter()
-                        .map(|f| proto::CompletedFile {
-                            original_name: f.record.original_name.clone(),
-                            publish_name: f.record.publish_name.clone(),
-                            size: f.record.size,
-                            sha256: f.record.sha256.clone().unwrap_or_default(),
-                            sample_hash: f.record.sample_hash.clone(),
-                            original_path: f.record.original_path.clone(),
-                            media_info: f.media_info.as_ref().map(|m| proto::FileMediaInfo {
-                                width: m.width,
-                                height: m.height,
-                                video_codec: m.video_codec.clone(),
-                                hdr_format: m.hdr_format.clone(),
-                                audio: m
-                                    .audio
-                                    .iter()
-                                    .map(|a| proto::AudioStreamInfo {
-                                        codec: a.codec.clone(),
-                                        channels: a.channels,
-                                        language: a.language.clone(),
-                                    })
-                                    .collect(),
-                                subtitles: m
-                                    .subtitles
-                                    .iter()
-                                    .map(|s| proto::SubtitleStreamInfo {
-                                        language: s.language.clone(),
-                                        forced: s.forced,
-                                    })
-                                    .collect(),
-                                duration_secs: m.duration_secs,
-                                container_title: m.container_title.clone(),
-                                container_ext: m.container_ext.clone(),
-                            }),
-                        })
-                        .collect(),
-                    source_id: observer.source_id.lock().unwrap().clone(),
-                    bytes_downloaded: observer.totals().bytes_downloaded,
-                    bytes_uploaded: observer.totals().bytes_uploaded,
-                    verification: None,
-                };
-                // Completion is idempotent on the coordinator: retry on network errors.
-                let mut sent = false;
-                for i in 0..5 {
-                    match client.complete(&req).await {
-                        Ok(()) => {
-                            sent = true;
-                            break;
-                        }
-                        Err(CoordError::Unauthorized) => break,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "could not submit result yet");
-                            if sleep_or_stop(timing.min_heartbeat * (i + 1), &stop).await {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if !sent {
-                    tracing::warn!(nzb = %r.nzb_path.display(), "result kept locally; coordinator did not accept it");
-                }
-                Ok(())
+        ));
+        // AllDebrid unlock only; NZB-index links have nothing to prepare.
+        let resolved = tokio::select! {
+            r = ctx.resolve_for_prefetch(&a.link, 5) => r,
+            // Stopping: keep nothing; the lease expires (or the restarted
+            // worker is handed its older, in-progress job first).
+            _ = stop.cancelled() => return None,
+        };
+        match resolved {
+            Ok(resolved) => {
+                return Some(Prefetched {
+                    assignment: a,
+                    resolved,
+                    resolved_at: std::time::Instant::now(),
+                    accepts_par2: claim.accepts_par2_companions,
+                    heartbeats,
+                    stop_reason,
+                    control,
+                });
+            }
+            Err(e) if e.is_account_problem() => {
+                // Our AllDebrid account is the problem, not the link: give the
+                // job back untouched and let the inline run surface the error.
+                drop(heartbeats);
+                let _ = client
+                    .fail(&proto::FailRequest {
+                        assignment_id: a.assignment_id.clone(),
+                        lease_token: a.lease_token.clone(),
+                        error: reborn_core::redact(&e.to_string()),
+                        retryable: true,
+                        retry_after_secs: None,
+                    })
+                    .await;
+                return None;
             }
             Err(e) => {
-                // A graceful stop cancelled the transfer mid-job: keep the
-                // lease so the restarted worker reclaims (resumes) this
-                // assignment instead of requeueing it for another worker.
-                // Lease expiry requeues it if the worker never comes back.
-                // Any error while the worker is stopping is a consequence of
-                // the stop (the transfer, the download or the link resolution
-                // was cancelled), so the job is kept for the restart.
-                let stopped_by_shutdown = reason.is_none() && stop.is_cancelled();
-                let retryable = !e.is_account_problem() && !e.is_permanent();
-                // A confirmed dead hoster link is retried hours later, not
-                // immediately: asking again now just burns the worker's time.
-                // Expired AllDebrid generation/delayed ids share the class but
-                // only need a fresh resolve, so they keep the immediate retry.
-                let retry_after_secs = match &e {
-                    WorkerError::Source(SourceError::Unavailable(m))
-                        if !m.starts_with("DELAYED_INVALID_ID")
-                            && !m.starts_with("STREAM_INVALID_GEN_ID") =>
-                    {
-                        Some(UNAVAILABLE_RETRY_SECS)
+                drop(heartbeats);
+                tracing::warn!(job = %a.job_id, error = %e, "prefetched link failed to resolve");
+                let _ = client.fail(&fail_request(&a, &e)).await;
+            }
+        }
+    }
+    None
+}
+
+/// Background submission of `complete` results so the run loop can claim the
+/// next job immediately. Bounded: at most [`Completions::MAX_PENDING`]
+/// submissions in flight; the caller waits for a slot when full. Nothing is
+/// dropped silently: a failed submission after all retries keeps today's
+/// "result kept locally" behavior (the NZB stays on disk).
+struct Completions {
+    pending: tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Semaphore bounds in-flight submissions (and thus memory retained by
+    /// their requests).
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Completions {
+    /// At most this many `complete` submissions may run in the background.
+    const MAX_PENDING: usize = 2;
+
+    fn new() -> Self {
+        Self {
+            pending: tokio::sync::Mutex::new(Vec::new()),
+            slots: std::sync::Arc::new(tokio::sync::Semaphore::new(Self::MAX_PENDING)),
+        }
+    }
+
+    /// Submits `req` in the background with the same retry policy as the
+    /// inline path. Waits when too many submissions are pending.
+    async fn submit(
+        &self,
+        client: Arc<CoordinatorClient>,
+        req: proto::CompleteRequest,
+        nzb_path: std::path::PathBuf,
+        timing: LoopTiming,
+        stop: CancellationToken,
+    ) {
+        let slots = Arc::clone(&self.slots);
+        let permit = slots.acquire_owned().await.expect("semaphore never closed");
+        let mut pending = self.pending.lock().await;
+        pending.retain(|h| !h.is_finished());
+        let handle = tokio::spawn(async move {
+            let _permit = permit;
+            // Completion is idempotent on the coordinator: retry on errors.
+            let mut sent = false;
+            for i in 0..5 {
+                match client.complete(&req).await {
+                    Ok(()) => {
+                        sent = true;
+                        break;
                     }
-                    _ => None,
-                };
-                if reason.is_none() && !stopped_by_shutdown {
-                    let _ = client
-                        .fail(&proto::FailRequest {
-                            assignment_id: a.assignment_id.clone(),
-                            lease_token: a.lease_token.clone(),
-                            error: reborn_core::redact(&e.to_string()),
-                            retryable,
-                            retry_after_secs,
-                        })
-                        .await;
-                }
-                if e.is_account_problem() {
-                    let _ = client
-                        .status(
-                            proto::WorkerStatus::ProviderRestricted,
-                            Some(reborn_core::redact(&e.to_string())),
-                        )
-                        .await;
-                    Err(e)
-                } else {
-                    if reason.is_none() && !stop.is_cancelled() {
-                        tracing::warn!(error = %e, "job failed");
+                    Err(CoordError::Unauthorized) => break,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not submit result yet");
+                        if sleep_or_stop(timing.min_heartbeat * (i + 1), &stop).await {
+                            break;
+                        }
                     }
-                    Ok(())
                 }
             }
-        };
-        if let Some(c) = &current {
-            *c.lock().await = None;
+            if !sent {
+                tracing::warn!(nzb = %nzb_path.display(), "result kept locally; coordinator did not accept it");
+            }
+        });
+        pending.push(handle);
+    }
+
+    /// Awaits all pending submissions (with an overall timeout). Used on
+    /// graceful shutdown so no result is lost, and before a plain claim.
+    async fn wait_idle(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let handles: Vec<_> = self.pending.lock().await.drain(..).collect();
+        for h in handles {
+            let _ = tokio::time::timeout_at(deadline, h).await;
         }
-        if outcome.is_err() {
-            ctx.nntp_pool.close_all().await;
-        }
-        outcome?;
     }
 }
 

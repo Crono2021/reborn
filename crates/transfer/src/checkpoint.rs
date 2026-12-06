@@ -1353,11 +1353,17 @@ mod tests {
         conn.query_row(sql, [], |r| r.get(0)).unwrap()
     }
 
+    /// The newest `files.updated_at`: retention boundaries are relative to
+    /// it, so tests do not depend on the wall clock ticking mid-test.
+    fn last_update(s: &CheckpointStore) -> i64 {
+        count(s, "SELECT max(updated_at) FROM files")
+    }
+
     #[test]
     fn prune_completed_job_after_retention() {
         let s = CheckpointStore::open_in_memory().unwrap();
         complete_file_simple(&s, "f1");
-        let t = reborn_core::now_unix();
+        let t = last_update(&s);
         // Younger than the completed cutoff: kept.
         let early = t + PRUNE_COMPLETED_AFTER_SECS as i64;
         assert_eq!(s.prune(early).unwrap().jobs, 0);
@@ -1378,7 +1384,7 @@ mod tests {
         let s = CheckpointStore::open_in_memory().unwrap();
         s.get_or_create_file(&rec2("f1", "j1")).unwrap();
         s.plan_segment("f1", &seg(0, "m0@x")).unwrap();
-        let t = reborn_core::now_unix();
+        let t = last_update(&s);
         // in_progress: kept past the 6 h completed cutoff.
         let six_h = t + PRUNE_COMPLETED_AFTER_SECS as i64;
         assert_eq!(s.prune(six_h).unwrap().jobs, 0);
@@ -1397,7 +1403,7 @@ mod tests {
         complete_file_simple(&s, "f1");
         s.get_or_create_file(&rec2("f2", "j1")).unwrap();
         s.plan_segment("f2", &seg(0, "m2@x")).unwrap();
-        let t = reborn_core::now_unix();
+        let t = last_update(&s);
         // Past the completed cutoff, still under 72 h: mixed job kept whole.
         let now = t + PRUNE_COMPLETED_AFTER_SECS as i64 + 1;
         assert_eq!(s.prune(now).unwrap().jobs, 0);
@@ -1466,7 +1472,6 @@ mod tests {
         let s = CheckpointStore::open_in_memory().unwrap();
         // Many jobs, each with segments well over one batch: prune must loop
         // in small transactions and still finish with everything deleted.
-        let t = reborn_core::now_unix();
         for j in 0..12 {
             let job = format!("j{j}");
             for f in 0..3 {
@@ -1484,7 +1489,7 @@ mod tests {
                 s.complete_file(&fid, "abc").unwrap();
             }
         }
-        let now = t + PRUNE_COMPLETED_AFTER_SECS as i64 + 1;
+        let now = last_update(&s) + PRUNE_COMPLETED_AFTER_SECS as i64 + 1;
         let stats = s.prune(now).unwrap();
         assert_eq!(stats.jobs, 12);
         assert_eq!(stats.files, 36);
@@ -1498,7 +1503,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("cp.db");
         let s = CheckpointStore::open(&p).unwrap();
-        let t = reborn_core::now_unix();
         for f in 0..40 {
             let fid = format!("f{f}");
             let mut r = rec2(&fid, "jbig");
@@ -1513,6 +1517,7 @@ mod tests {
             }
             s.complete_file(&fid, "abc").unwrap();
         }
+        let t = last_update(&s);
         let before = p.metadata().unwrap().len();
         let stats = s.prune(t + PRUNE_COMPLETED_AFTER_SECS as i64 + 1).unwrap();
         assert_eq!(stats.jobs, 1);
