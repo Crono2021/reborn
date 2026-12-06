@@ -974,6 +974,120 @@ async fn strong_obfuscation_sanitizes_mkv_headers_preserving_tracks_and_clusters
 }
 
 #[tokio::test]
+async fn strong_obfuscation_sanitizes_mp4_in_place_and_keeps_tracks() {
+    use reborn_providers::{ByteSource, OpenedStream, SourceError, Validators};
+
+    struct MemSource(Vec<u8>);
+    #[async_trait::async_trait]
+    impl ByteSource for MemSource {
+        async fn open(&self, offset: u64) -> Result<OpenedStream, SourceError> {
+            let start = (offset as usize).min(self.0.len());
+            let chunks: Vec<Result<bytes::Bytes, SourceError>> = self.0[start..]
+                .chunks(16_384)
+                .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+                .collect();
+            Ok(OpenedStream {
+                start_offset: start as u64,
+                range_supported: true,
+                validators: Validators {
+                    size: Some(self.0.len() as u64),
+                    ..Default::default()
+                },
+                name_hints: Default::default(),
+                stream: Box::pin(futures::stream::iter(chunks)),
+            })
+        }
+    }
+
+    fn mp4_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(typ);
+        out.extend_from_slice(payload);
+        out
+    }
+    fn itunes_tag(atom: &[u8; 4], text: &str) -> Vec<u8> {
+        let mut data = vec![0, 0, 0, 1, 0, 0, 0, 0];
+        data.extend_from_slice(text.as_bytes());
+        mp4_box(atom, &mp4_box(b"data", &data))
+    }
+
+    let ftyp = mp4_box(b"ftyp", b"isom\0\0\x02\0isomiso2mp41");
+    let mut mvhd_body = vec![0u8; 100];
+    mvhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd_body[16..20].copy_from_slice(&7_200_000u32.to_be_bytes());
+    let mvhd = mp4_box(b"mvhd", &mvhd_body);
+
+    let ilst = mp4_box(
+        b"ilst",
+        &[
+            itunes_tag(b"\xA9nam", "Mi.Pelicula.MP4.2026.2160p-GROUP"),
+            itunes_tag(b"\xA9too", "Lavf61.7.100"),
+        ]
+        .concat(),
+    );
+    let meta = mp4_box(b"meta", &[vec![0u8; 4], ilst].concat());
+    let chpl = mp4_box(b"chpl", b"\x01\x00\x00\x00\x00\x00\x00\x00\x01Intro");
+    let udta = mp4_box(b"udta", &[meta, chpl.clone()].concat());
+
+    let mdia = mp4_box(b"mdia", b"VIDEO_HEVC_STSD_STCO_OFFSET_TABLE_UNMODIFIED");
+    let trak = mp4_box(b"trak", &mdia);
+    let moov = mp4_box(b"moov", &[mvhd, udta, trak].concat());
+    let mdat = mp4_box(b"mdat", &vec![0x5Du8; 250_000]);
+    let mp4 = [ftyp, moov, mdat.clone()].concat();
+
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let e = engine(&m, CheckpointStore::open_in_memory().unwrap());
+    let out = transfer_job(
+        &e,
+        "job-mp4",
+        vec![FileInput {
+            file_id: "mp4-1".into(),
+            job_id: "job-mp4".into(),
+            file_index: 0,
+            file_count: 1,
+            original_name: "Mi.Pelicula.MP4.2026.mp4".into(),
+            path: vec![],
+            size: mp4.len() as u64,
+            source: Arc::new(MemSource(mp4.clone())),
+        }],
+        &TransferControl::new(),
+        &[Arc::new(Progress::default())],
+    )
+    .await
+    .unwrap();
+
+    let mut rebuilt = Vec::new();
+    let d = download_file(&nntp_cfg(&m), &out.nzb.files[0], Some(&mut rebuilt))
+        .await
+        .unwrap();
+    assert_eq!(
+        rebuilt.len(),
+        mp4.len(),
+        "exact same byte length for stco/co64 seeking"
+    );
+    assert_eq!(d.sha256, out.manifest.files[0].sha256);
+
+    let text = String::from_utf8_lossy(&rebuilt);
+    assert!(!text.contains("Mi.Pelicula.MP4"));
+    assert!(!text.contains("Lavf61"));
+
+    // Streaming probe ran BEFORE MediaSanitizer wiped moov/udta/meta, so
+    // the coordinator receives the original container title while Usenet never sees it.
+    let probed = out.files[0]
+        .media_info
+        .as_ref()
+        .expect("streaming media_info captured");
+    assert_eq!(probed.container_title, "Mi.Pelicula.MP4.2026.2160p-GROUP");
+    assert_eq!(probed.container_ext, "mp4");
+
+    // Chapters, track mdia/sample tables and mdat payload must be untouched bit-for-bit.
+    assert!(rebuilt.windows(chpl.len()).any(|w| w == chpl.as_slice()));
+    assert!(rebuilt.windows(mdia.len()).any(|w| w == mdia.as_slice()));
+    assert!(rebuilt.windows(mdat.len()).any(|w| w == mdat.as_slice()));
+}
+
+#[tokio::test]
 async fn default_par2_posts_obfuscated_recovery_volumes_and_repairs_damage() {
     let origin = HttpOrigin::start().await;
     let m = MockNntp::start(MockNntpConfig::default()).await;
