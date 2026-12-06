@@ -127,6 +127,18 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > mínimo se reduce a un cuarto de la RAM, con un suelo de 1 MiB. El valor
 > antiguo de 128 MiB guardado en la configuración activa el cálculo automático.
 
+> **Benchmark del pipeline (2026-12-06)** — **Validado con NNTP real** en dos
+> equipos con 26 y 14 conexiones fijas. Cada variante completó dos rondas
+> de 8 GiB de datos sintéticos en un coordinador aislado. El mock de
+> AllDebrid añadió 800 ms de latencia por petición y dos enlaces caídos por
+> ronda. El caudal útil divide los bytes de origen por el tiempo de ambas
+> rondas. La base `5dfcbc6` dio **64,6 MB/s** y el PR #21 `7381317` dio
+> **94,1 MB/s** (+45,6 %). El pipeline `4caa3b7` dio **92,9 MB/s** (−1,2 %
+> frente al PR #21). El pipeline hizo **4 intentos** sobre enlaces caídos frente a
+> **17** en el PR #21, con los mismos 16 trabajos válidos completados. Las
+> dos pasadas sitúan el caudal del pipeline cerca del PR #21. La confirmación
+> de enlaces con cuentas reales de AllDebrid queda pendiente.
+
 > **TMDB, panel renovado y rondas de reintento (2026-12-03)** — **Simulado**:
 > - **TMDB en el coordinador** (`crates/coordinator/src/tmdb.rs`): clave v3 o
 >   token v4 guardados como `Secret` desde Ajustes; título, año, sinopsis corta,
@@ -259,22 +271,23 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 >   no hace prefetch.
 > - Worker: cuando la fase de datos del trabajo actual termina (`on_finalize` en
 >   `RunObserver`, disparado por `transfer_job_with_observer` antes de publicar los volúmenes
->   PAR2), una tarea en segundo plano reclama con `prefetch: true`, desbloquea el enlace con
->   AllDebrid (sin sockets NNTP) y arranca sus heartbeats. Al volver el trabajo actual, el
->   siguiente arranca con el enlace ya resuelto. Enlace prefetched muerto: `fail()` como hoy
->   y se intenta otro mientras la subida actual sigue. Los enlaces resueltos caducan
+>   PAR2), una tarea en segundo plano reclama con `prefetch: true`, consulta los metadatos
+>   en AllDebrid y arranca sus heartbeats. Al arrancar el siguiente trabajo se reutilizan
+>   los metadatos. `link/unlock` se hace al abrir el archivo. Si la preparación detecta un
+>   enlace caído, se informa con `fail()` y se intenta otro. Los metadatos caducan
 >  (`MAX_PREFETCH_AGE`, 10 min): si esperó demasiado, se resuelve de nuevo.
 > - Worker: `client.complete()` (con sus reintentos) se envía en segundo plano
->  (`Completions`, máximo 2 en vuelo); nunca se descarta un resultado en silencio y en el
->  apagado limpio se espera a los envíos pendientes (60 s). Nunca se abren más sockets NNTP
->  que antes: el trabajo N+1 publica sólo cuando el N devuelve.
-> - Pruebas (mocks): prefetch en el coordinador (sólo con exactamente una activa; nunca tres;
->  claim sin el campo sin cambios), worker (el segundo enlace se resuelve antes de enviar el
->  completado del primero; enlace prefetched muerto reemplazado; completado en segundo plano
->  esperado en el apagado). Un prefetch en curso se espera (nunca se aborta,
+>  (`Completions`, máximo 2 en vuelo) mientras se resuelve el prefetch. El worker conserva
+>  los heartbeats de la asignación terminada durante el envío y sus reintentos. El apagado
+>  limpio espera hasta 60 s por los envíos pendientes. El trabajo N+1 publica cuando acaba
+>  el N y se registra su resultado para la deduplicación.
+> - Pruebas (mocks) del límite de dos asignaciones, de la entrega del primer resultado
+>  mientras AllDebrid retiene la respuesta de metadatos del segundo enlace, de la sustitución
+>  de un enlace preparado que está caído y del apagado con envíos pendientes. Un prefetch en
+>  curso se espera (nunca se aborta,
 >  para no dejar asignaciones huérfanas); los enlaces NZB no se resuelven con AllDebrid; el
 >  trabajo preparado se devuelve a la cola si el worker se para, se pausa o va a actualizarse.
->  **Pendiente**: medida en producción tras el despliegue.
+>  **Pendiente** el efecto de este ajuste de entrega en NNTP real.
 
 ## Resumen por fase
 
