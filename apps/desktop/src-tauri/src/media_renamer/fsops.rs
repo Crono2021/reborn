@@ -70,6 +70,7 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+#[cfg(not(windows))]
 fn fallback(from: &Path, to: &Path) -> io::Result<()> {
     // hard link fails atomically when `to` exists
     match std::fs::hard_link(from, to) {

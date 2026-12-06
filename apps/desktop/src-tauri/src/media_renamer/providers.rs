@@ -97,9 +97,10 @@ impl std::fmt::Display for ProviderError {
 
 // ------------------------------------------------------------- scoring --
 
+#[cfg(test)]
+pub use reborn_media::score::compare_strings;
 pub use reborn_media::score::{
-    calculate_score, compare_strings, remove_non_search_characters, remove_sortable_name,
-    year_penalty,
+    calculate_score, remove_non_search_characters, remove_sortable_name, year_penalty,
 };
 
 /// `MediaSearchResult.calculateScore`.

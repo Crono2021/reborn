@@ -343,7 +343,7 @@ function Accounts({ ov, onSettings }: { ov: Overview; onSettings: () => void }) 
 }
 
 function Community() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [c, setC] = useState<CommunityOverview | null>(null);
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState(0);
@@ -385,6 +385,12 @@ function Community() {
         <div className="flex flex-1 flex-wrap items-center gap-2 text-xs">
           <Pill>{t("dash.online", { n: online })}</Pill>
           <Pill>{t("dash.queue", { n: c.catalog.pending })}</Pill>
+          {c.total_jobs_completed > 0 && (
+            <Pill>{t("dash.totalJobs", { n: c.total_jobs_completed.toLocaleString(i18n.language) })}</Pill>
+          )}
+          {c.total_bytes_uploaded > 0 && (
+            <Pill>{t("dash.totalUploaded", { size: formatBytes(c.total_bytes_uploaded) })}</Pill>
+          )}
           {me && (
             <Pill strong>
               <Trophy size={12} /> {t("dash.position", { n: me.position })}

@@ -66,7 +66,7 @@ const es = {
     updateRequired: "Tu versión es anterior a la mínima requerida (v{{v}}). El coordinador no asignará trabajos hasta que actualices.",
     updateRequiredManual: "Tu versión es anterior a la mínima requerida (v{{v}}). Actualiza manualmente para volver a recibir trabajos.",
     community: "La red", networkSpeed: "subiendo entre todos", online: "{{n}} conectados", position: "Vas el {{n}}º", ranking: "Ranking", showRanking: "Ver ranking", hideRanking: "Ocultar ranking", anon: "Anónimo", you: "tú", jobs: "{{n}} subidas",
-    queue: "{{n}} en cola",
+    queue: "{{n}} en cola", totalUploaded: "{{size}} subidos", totalJobs: "{{n}} completadas",
     page: "{{n}} de {{total}}", prev: "Anterior", next: "Siguiente", goToMe: "Ir a mi posición",
   },
   settings: {
@@ -187,6 +187,11 @@ const es = {
     mediainfo: { found: "MediaInfo {{version}}: {{path}}", missing: "No se ha podido cargar MediaInfo: los datos técnicos se leen de las cabeceras MKV/MP4 y pueden ser incompletos (DTS-HD, Atmos…)." },
     confirm: "¿Renombrar {{n}} elementos? Podrás deshacerlo.", confirmYes: "Sí, renombrar",
     report: "Renombrados: {{ok}}. Omitidos: {{skip}}. Fallidos: {{fail}}.", undone: "Deshecho: {{n}} archivos vuelven a su nombre.",
+    history: {
+      button: "Historial", title: "Historial de renombrados", refresh: "Actualizar",
+      empty: "Todavía no hay renombrados guardados.", emptyHint: "Cada renombrado o deshacer queda registrado localmente en este equipo.",
+      action: { rename: "Renombrado", undo: "Deshecho" },
+    },
   },
   common: { show: "Mostrar", hide: "Ocultar", close: "Cerrar", cancel: "Cancelar" },
   web: { login: "Iniciar sesión", loginText: "Introduce la contraseña de Reborn Web.", password: "Contraseña", enter: "Entrar", logout: "Cerrar sesión",
@@ -262,7 +267,7 @@ const en: typeof es = {
     updateRequired: "Your version is below the minimum required (v{{v}}). The coordinator will not assign jobs until you update.",
     updateRequiredManual: "Your version is below the minimum required (v{{v}}). Update manually to receive jobs again.",
     community: "The network", networkSpeed: "uploading together", online: "{{n}} online", position: "You are #{{n}}", ranking: "Ranking", showRanking: "Show ranking", hideRanking: "Hide ranking", anon: "Anonymous", you: "you", jobs: "{{n}} uploads",
-    queue: "{{n}} queued",
+    queue: "{{n}} queued", totalUploaded: "{{size}} uploaded", totalJobs: "{{n}} completed",
     page: "{{n}} of {{total}}", prev: "Previous", next: "Next", goToMe: "Go to my position",
   },
   settings: {
@@ -383,6 +388,11 @@ const en: typeof es = {
     mediainfo: { found: "MediaInfo {{version}}: {{path}}", missing: "MediaInfo could not be loaded: technical data comes from the MKV/MP4 headers and may be incomplete (DTS-HD, Atmos…)." },
     confirm: "Rename {{n}} items? You can undo it.", confirmYes: "Yes, rename",
     report: "Renamed: {{ok}}. Skipped: {{skip}}. Failed: {{fail}}.", undone: "Undone: {{n}} files are back to their names.",
+    history: {
+      button: "History", title: "Rename history", refresh: "Refresh",
+      empty: "No renames recorded yet.", emptyHint: "Every rename or undo is logged locally on this computer.",
+      action: { rename: "Renamed", undo: "Undone" },
+    },
   },
   common: { show: "Show", hide: "Hide", close: "Close", cancel: "Cancel" },
   web: { login: "Sign in", loginText: "Enter the Reborn Web password.", password: "Password", enter: "Sign in", logout: "Sign out",
