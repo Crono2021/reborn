@@ -13,6 +13,14 @@ la imagen son argumentos de `reborn`; no añadas otro `reborn`. `REBORN_HOME`
 ya apunta a `/data`, donde el volumen conserva `worker.json` y cualquier
 `coordinator.token` generado durante el alta.
 
+La imagen está publicada en Docker Hub para amd64 y arm64 como
+`reborndocker/reborn-worker` (etiquetas `X.Y.Z`, `X.Y` y `latest` en cada
+versión; `edge` y `sha-<commit>` en publicaciones manuales). Para usarla en vez
+de compilarla, haz `docker pull reborndocker/reborn-worker:latest` y sustituye
+`reborn-worker` por ese nombre en los comandos de abajo.
+Hay una guía paso a paso con Docker Compose, pensada para compartir con
+quien quiera colaborar: [Instalar un worker con Docker](worker-docker.md).
+
 ```sh
 docker build -f deploy/Dockerfile --target worker -t reborn-worker .
 docker volume create reborn-worker
@@ -101,8 +109,9 @@ contenedor. Configura el proxy para conservar el `Host` público y enviar
 en el host, basta con el bind predeterminado. Consulta la
 [guía de la CLI](cli-guide.md#interfaz-web) para systemd y el asistente.
 
-> Estado: la imagen Docker no se ha podido construir en este equipo porque el
-> daemon de Docker no estaba en ejecución; el build está cubierto en CI.
+> Estado: la imagen se construye en CI (`docker.yml`) y la publicada
+> (`reborndocker/reborn-worker`) se ha probado en amd64 y arm64 sin alta; falta
+> probarla contra un coordinador real.
 
 ## Binarios para una versión (release)
 
