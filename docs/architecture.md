@@ -172,10 +172,14 @@ también en docs/security.md):
 
 ## Redundancia PAR 2.0 en streaming (D37)
 
-- Activada por defecto (**5 %**, techo de RAM del codificador **128 MiB** por
-  archivo para bloques de recuperación + metadatos IFSC/checksums, aparte del
-  `buffer_budget` de 64 MiB del motor de streaming; 0 disco; desactivable con
-  `--par2 0` o ajustable con `--par2` / `--par2-max-ram`).
+- Activada por defecto (**5 %**, techo de RAM del codificador
+  **auto-dimensionado a la máquina** — `clamp(RAM total / 16, 128 MiB,
+  1 GiB)`, detectada de `/proc/meminfo` en Linux con *fallback* de 128 MiB —
+  por archivo para bloques de recuperación + metadatos IFSC/checksums, aparte
+  del `buffer_budget` de 64 MiB del motor de streaming; 0 disco; desactivable
+  con `--par2 0` o ajustable con `--par2` / `--par2-max-ram`, cuyo valor
+  explícito siempre gana y es el único que se persiste en el archivo de
+  configuración).
 - Durante la lectura del archivo (`read_loop`), cada segmento se comparte
   *zero-copy* (`Bytes`) entre los publicadores NNTP y una tarea dedicada de
   `reborn-par2` que calcula en paralelo (pool de hilos persistente por núcleo +

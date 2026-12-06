@@ -424,7 +424,10 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 
 - **Generación PAR 2.0 en streaming** (D37): implementada en `crates/par2`
   (0 dependencias externas, 0 disco, SIMD `AVX2`/`SSSE3`/`NEON` + pool por
-  núcleo, activada por defecto al 5 % con techo de 128 MiB/archivo) e integrada
+  núcleo, activada por defecto al 5 % con techo de RAM auto-dimensionado a la
+  máquina — `clamp(RAM total / 16, 128 MiB, 1 GiB)`, `/proc/meminfo` en Linux,
+  128 MiB si no se detecta; un `--par2-max-ram` explícito siempre gana y el
+  valor auto no se persiste —) e integrada
   en motor, checkpoint SQLite (`par2_sets`), worker, CLI (`--par2`,
   `--par2-max-ram`) y coordinador (`accepts_par2_companions`). Validado con
   `par2cmdline` 0.8.1 real (verificación y reparación de archivos MKV con

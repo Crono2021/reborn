@@ -149,7 +149,7 @@ async fn transfer_job_inner(
                             // volumes are skipped and partial volumes use STAT).
                             let par2_cfg = Par2Config {
                                 redundancy_percent: set.redundancy_percent,
-                                max_ram_bytes: set.max_ram_bytes,
+                                max_ram_bytes: Some(set.max_ram_bytes),
                             };
                             let regenerated = engine
                                 .regenerate_par2_volumes(

@@ -39,7 +39,7 @@ fn real_par2cmdline_verifies_and_repairs_corrupted_slices() {
     let seg_size = 200_000u64;
     let cfg = Par2Config {
         redundancy_percent: 15,
-        max_ram_bytes: 32 * 1024 * 1024,
+        max_ram_bytes: Some(32 * 1024 * 1024),
     };
     let mut enc = StreamingPar2::new(file_name.into(), 1, size as u64, seg_size, cfg).unwrap();
     let plan = enc.plan();
@@ -114,7 +114,7 @@ fn real_file_benchmark_and_repair() {
     let src_path = std::env::var("REBORN_PAR2_REAL_FILE").expect("set REBORN_PAR2_REAL_FILE");
     let original = std::fs::read(&src_path).unwrap();
     let seg_size = 716_800u64;
-    let cfg = Par2Config::default(); // 5%, 128 MiB max RAM
+    let cfg = Par2Config::default(); // 5%, machine-sized auto max RAM
 
     let dir = tempfile::tempdir().unwrap();
     let pub_name = "k2v9qmzt4h8p3n6w1r5y7c0b2d.mkv";

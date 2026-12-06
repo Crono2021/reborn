@@ -255,7 +255,7 @@ async fn memory_stays_bounded_with_par2_enabled() {
         newsgroups: vec!["alt.binaries.test".into()],
         par2: Par2Config {
             redundancy_percent: 5,
-            max_ram_bytes: par2_cap,
+            max_ram_bytes: Some(par2_cap),
         },
         ..Default::default()
     };

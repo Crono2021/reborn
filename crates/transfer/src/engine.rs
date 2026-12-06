@@ -1193,7 +1193,7 @@ impl Engine {
                         state: Par2SetState::InProgress,
                         capped: par2_capped,
                         redundancy_percent: ctx.cfg.par2.redundancy_percent,
-                        max_ram_bytes: ctx.cfg.par2.max_ram_bytes,
+                        max_ram_bytes: ctx.cfg.par2.effective_max_ram_bytes(),
                     },
                 ))
             } else if par2_skipped {
@@ -1204,7 +1204,7 @@ impl Engine {
                         state: Par2SetState::Skipped,
                         capped: par2_capped,
                         redundancy_percent: ctx.cfg.par2.redundancy_percent,
-                        max_ram_bytes: ctx.cfg.par2.max_ram_bytes,
+                        max_ram_bytes: ctx.cfg.par2.effective_max_ram_bytes(),
                     },
                 ))
             } else if par2_capped {
@@ -1215,7 +1215,7 @@ impl Engine {
                         state: Par2SetState::CappedOmitted,
                         capped: true,
                         redundancy_percent: ctx.cfg.par2.redundancy_percent,
-                        max_ram_bytes: ctx.cfg.par2.max_ram_bytes,
+                        max_ram_bytes: ctx.cfg.par2.effective_max_ram_bytes(),
                     },
                 ))
             } else {
@@ -1463,7 +1463,7 @@ async fn read_loop(
                 if omitted_by_ram {
                     tracing::warn!(
                         file = %ctx.file_id,
-                        max_ram_bytes = ctx.cfg.par2.max_ram_bytes,
+                        max_ram_bytes = ctx.cfg.par2.effective_max_ram_bytes(),
                         segment_size = ctx.cfg.segment_size,
                         "PAR2 omitted: max_ram_bytes cannot fit one segment-aligned recovery slice"
                     );
