@@ -235,6 +235,7 @@ struct FileMode {
     publish_name: Option<String>,
     allow_par2: bool,
     upload_sink: Option<Arc<Progress>>,
+    on_prefetch: Option<crate::job::OnFinalize>,
 }
 
 impl FileMode {
@@ -242,6 +243,7 @@ impl FileMode {
         publish_name: None,
         allow_par2: true,
         upload_sink: None,
+        on_prefetch: None,
     };
 }
 
@@ -439,6 +441,29 @@ impl Engine {
             .await
     }
 
+    /// Like [`Engine::transfer_file`], firing `on_prefetch` once the reader
+    /// reaches the prefetch threshold (immediately for small files, or at ~85%
+    /// for larger ones) so the worker can prepare the next job well before the
+    /// PAR2 tail starts.
+    pub(crate) async fn transfer_file_with_prefetch(
+        &self,
+        input: FileInput,
+        control: &TransferControl,
+        progress: Arc<Progress>,
+        on_prefetch: Option<crate::job::OnFinalize>,
+    ) -> Result<FileOutcome, TransferError> {
+        self.transfer_file_inner(
+            input,
+            FileMode {
+                on_prefetch,
+                ..FileMode::DATA
+            },
+            control,
+            progress,
+        )
+        .await
+    }
+
     /// Posts an in-memory PAR 2.0 volume (`<base>.par2` or `<base>.volX+Y.par2`)
     /// through the same NNTP pool and obfuscation policy without touching disk,
     /// without charging the download limiter, and forwarding uploaded bytes to
@@ -471,6 +496,7 @@ impl Engine {
                     publish_name: Some(name),
                     allow_par2: false,
                     upload_sink: Some(upload_sink),
+                    on_prefetch: None,
                 },
                 control,
                 par2_progress,
@@ -795,6 +821,7 @@ impl Engine {
             publish_name: publish_name_override,
             allow_par2,
             upload_sink,
+            on_prefetch,
         } = mode;
         // Acquiring the job's identity refreshes retention before loading
         // any checkpoint rows that the transfer will use.
@@ -967,8 +994,19 @@ impl Engine {
             let ev_tx = ev_tx.clone();
             let rec = rec.clone();
             let source = Arc::clone(&input.source);
+            let on_prefetch = on_prefetch.clone();
             tokio::spawn(async move {
-                let r = read_loop(&ctx, source, rec, job_tx, ev_tx.clone(), budget).await;
+                let r = read_loop(
+                    &ctx,
+                    source,
+                    rec,
+                    job_tx,
+                    queue_depth,
+                    ev_tx.clone(),
+                    budget,
+                    on_prefetch,
+                )
+                .await;
                 if let Err(e) = &r
                     && !matches!(e, TransferError::Cancelled)
                 {
@@ -1026,8 +1064,8 @@ impl Engine {
 
         // Collector: batch segment confirmations and advance the contiguous
         // checkpoint off the NNTP posting hot path.
-        const CONFIRM_BATCH_MAX: usize = 32;
-        const CONFIRM_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+        const CONFIRM_BATCH_MAX: usize = 64;
+        const CONFIRM_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
         let mut contiguous = rec.confirmed_contiguous;
         let mut pending: BTreeMap<u64, (Sha256State, u32)> = BTreeMap::new();
         let mut pending_confirms: Vec<(u64, u64)> = Vec::with_capacity(CONFIRM_BATCH_MAX);
@@ -1341,14 +1379,53 @@ fn is_sanitizable_media_file(name: &str, media_info: Option<&MediaProbeInfo>) ->
     })
 }
 
-#[allow(clippy::type_complexity)]
+/// Maximum segments planned in one SQLite transaction when `job_tx` already
+/// has buffered work for posters (cuts WAL write amplification ~16x without
+/// stalling cold starts or slow downloads).
+const PLAN_BATCH_MAX: usize = 16;
+
+/// Files at or below this size trigger next-job prefetch immediately on the
+/// first segment so short files never stall waiting for AllDebrid resolution.
+const EARLY_PREFETCH_SMALL_FILE_BYTES: u64 = 300 * 1024 * 1024;
+
+async fn flush_planned(
+    ctx: &Ctx,
+    pending: &mut Vec<(SegJob, SegmentRecord)>,
+    job_tx: &mpsc::Sender<SegJob>,
+) -> Result<(), TransferError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let batch: Vec<(SegJob, SegmentRecord)> = std::mem::take(pending);
+    let segs: Vec<SegmentRecord> = batch.iter().map(|(_, s)| s.clone()).collect();
+    let id = ctx.file_id.clone();
+    let planned = ctx
+        .store
+        .run(move |s| s.plan_segments_batch(&id, &segs))
+        .await?;
+    for ((mut job, _), rec) in batch.into_iter().zip(planned) {
+        job.message_id = rec.message_id;
+        let waited = std::time::Instant::now();
+        if job_tx.send(job).await.is_err() {
+            return Err(TransferError::Cancelled);
+        }
+        if let Some(split) = &ctx.cfg.split {
+            split.record_blocked(waited.elapsed());
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 async fn read_loop(
     ctx: &Ctx,
     source: Arc<dyn ByteSource>,
     rec: FileRecord,
     job_tx: mpsc::Sender<SegJob>,
+    queue_depth: usize,
     ev_tx: mpsc::UnboundedSender<Event>,
     budget: Arc<Semaphore>,
+    mut on_prefetch: Option<crate::job::OnFinalize>,
 ) -> Result<
     (
         String,
@@ -1476,7 +1553,7 @@ async fn read_loop(
                         "PAR2 capped by max_ram_bytes"
                     );
                 }
-                let (tx, mut rx) = mpsc::channel::<Bytes>(2);
+                let (tx, mut rx) = mpsc::channel::<Bytes>(16);
                 let stop_par2 = ctx.stop.clone();
                 let handle = tokio::task::spawn_blocking(move || {
                     while let Some(chunk) = rx.blocking_recv() {
@@ -1529,7 +1606,20 @@ async fn read_loop(
             .collect()
     };
 
+    let prefetch_at = if ctx.size <= EARLY_PREFETCH_SMALL_FILE_BYTES {
+        start_idx
+    } else {
+        (ctx.total.saturating_mul(85) / 100).max(start_idx)
+    };
+    let mut pending_plan: Vec<(SegJob, SegmentRecord)> = Vec::with_capacity(PLAN_BATCH_MAX);
+    let flush_queue_threshold = queue_depth / 2;
+
     for idx in start_idx..ctx.total {
+        if idx >= prefetch_at
+            && let Some(cb) = on_prefetch.take()
+        {
+            cb();
+        }
         wait_unpaused(ctx).await;
         if ctx.stop.is_cancelled() {
             return Err(TransferError::Cancelled);
@@ -1702,7 +1792,8 @@ async fn read_loop(
                 }
             }
         }
-        let (message_id, needs_stat) = match existing {
+        let file_crc32 = (idx + 1 == ctx.total).then(|| crc.clone().finalize());
+        match existing {
             Some(s) if s.crc32 != seg_crc => {
                 return Err(TransferError::SourceChanged(format!(
                     "segment {} differs from what was planned",
@@ -1710,6 +1801,7 @@ async fn read_loop(
                 )));
             }
             Some(s) if s.confirmed => {
+                flush_planned(ctx, &mut pending_plan, &job_tx).await?;
                 let _ = ev_tx.send(Event::Confirmed {
                     idx,
                     len: len as u64,
@@ -1719,7 +1811,27 @@ async fn read_loop(
                 });
                 continue;
             }
-            Some(s) => (s.message_id, true),
+            Some(s) => {
+                flush_planned(ctx, &mut pending_plan, &job_tx).await?;
+                let job = SegJob {
+                    idx,
+                    offset: idx * seg_size,
+                    data: seg_bytes,
+                    crc32: seg_crc,
+                    message_id: s.message_id,
+                    needs_stat: true,
+                    file_crc32,
+                    snapshot,
+                    _permit: permit,
+                };
+                let waited = std::time::Instant::now();
+                if job_tx.send(job).await.is_err() {
+                    return Err(TransferError::Cancelled);
+                }
+                if let Some(split) = &ctx.cfg.split {
+                    split.record_blocked(waited.elapsed());
+                }
+            }
             None => {
                 let domain = if ctx.cfg.obfuscation.is_per_article() {
                     ctx.identity
@@ -1733,38 +1845,38 @@ async fn read_loop(
                     .map_err(|e| TransferError::Config(e.to_string()))?;
                 let seg = SegmentRecord {
                     idx,
-                    message_id: mid,
+                    message_id: mid.clone(),
                     offset: idx * seg_size,
                     len: len as u64,
                     crc32: seg_crc,
                     article_bytes: None,
                     confirmed: false,
                 };
-                let id = ctx.file_id.clone();
-                let planned = ctx.store.run(move |s| s.plan_segment(&id, &seg)).await?;
-                (planned.message_id, false)
+                let job = SegJob {
+                    idx,
+                    offset: idx * seg_size,
+                    data: seg_bytes,
+                    crc32: seg_crc,
+                    message_id: mid,
+                    needs_stat: false,
+                    file_crc32,
+                    snapshot,
+                    _permit: permit,
+                };
+                pending_plan.push((job, seg));
+                // Flush immediately whenever the poster queue has spare room
+                // (cold start, small files, slow source) so posters never wait;
+                // otherwise coalesce up to PLAN_BATCH_MAX segments per commit.
+                if pending_plan.len() >= PLAN_BATCH_MAX
+                    || idx + 1 == ctx.total
+                    || job_tx.capacity() > flush_queue_threshold
+                {
+                    flush_planned(ctx, &mut pending_plan, &job_tx).await?;
+                }
             }
-        };
-        let file_crc32 = (idx + 1 == ctx.total).then(|| crc.clone().finalize());
-        let job = SegJob {
-            idx,
-            offset: idx * seg_size,
-            data: seg_bytes,
-            crc32: seg_crc,
-            message_id,
-            needs_stat,
-            file_crc32,
-            snapshot,
-            _permit: permit,
-        };
-        let waited = std::time::Instant::now();
-        if job_tx.send(job).await.is_err() {
-            return Err(TransferError::Cancelled);
-        }
-        if let Some(split) = &ctx.cfg.split {
-            split.record_blocked(waited.elapsed());
         }
     }
+    flush_planned(ctx, &mut pending_plan, &job_tx).await?;
     drop(job_tx);
     drop(par2_tx);
 
@@ -1935,8 +2047,8 @@ impl Drop for OpenConn {
     }
 }
 
-/// Delay between the start of consecutive posters (30 connections ≈ 3 s).
-const POSTER_STAGGER: Duration = Duration::from_millis(100);
+/// Delay between the start of consecutive cold posters (26 connections ≈ 0.65 s).
+const POSTER_STAGGER: Duration = Duration::from_millis(25);
 
 /// Extra wait after the server says the account has too many connections;
 /// gives finishing posters or expiring sessions a moment to free a slot.
@@ -2052,7 +2164,7 @@ async fn post_loop(
                             _ = ctx.stop.cancelled() => return Ok(()),
                         }),
                     };
-                    match NntpConnection::connect(&ctx.accounts[account]).await {
+                    match NntpConnection::connect_for_posting(&ctx.accounts[account]).await {
                         Ok(c) => {
                             conn = Some((c, OpenConn::new(&ctx.progress, token)));
                             reused = false;

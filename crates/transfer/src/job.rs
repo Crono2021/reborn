@@ -90,15 +90,19 @@ async fn transfer_job_inner(
         }
         let source = Arc::clone(&f.source);
         let file_count = f.file_count;
+        let prefetch_cb = if i + 1 == files_len {
+            on_finalize.cloned()
+        } else {
+            None
+        };
         let mut outcome = engine
-            .transfer_file(f, control, Arc::clone(&progress[i]))
+            .transfer_file_with_prefetch(f, control, Arc::clone(&progress[i]), prefetch_cb)
             .await?;
         if let Some(cb) = on_finalize
             && i + 1 == files_len
         {
-            // Last data file posted: only PAR2/finalization remains. Signal
-            // now so a worker can prefetch the next job's link while the
-            // volumes upload.
+            // Fallback for already-completed resumed files that skipped
+            // `read_loop`: ensure prefetch still fires before PAR2/finalize.
             cb();
         }
         if outcome.par2_skipped {

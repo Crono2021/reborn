@@ -1177,15 +1177,18 @@ async fn run_one(
 }
 
 /// Claims (`prefetch: true`) and resolves the next assignment while the
-/// current job uploads its tail. At most two links per window: a dead one is
-/// reported exactly as an inline run would report it and one more is tried.
+/// current job uploads. Tries up to 10 distinct links per window so bursts of
+/// dead (`LINK_DOWN`) links are filtered in parallel without stalling NNTP.
 async fn prefetch_next(
     ctx: &Arc<WorkerContext>,
     client: &Arc<CoordinatorClient>,
     timing: LoopTiming,
     stop: &CancellationToken,
 ) -> Option<Prefetched> {
-    for _ in 0..2 {
+    for _ in 0..10 {
+        if stop.is_cancelled() {
+            return None;
+        }
         let (nzb, hoster) = ctx.source_capabilities();
         let claim_sent = std::time::Instant::now();
         // Unreachable, busy or older coordinator (answers Empty): no
@@ -1269,6 +1272,30 @@ struct Completions {
     /// Semaphore bounds in-flight submissions (and thus memory retained by
     /// their requests).
     slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// File sizes currently being submitted in the background: `is_duplicate`
+    /// only needs to wait for in-flight completions when a new job has a
+    /// matching byte size, avoiding a synchronous stall on every job.
+    in_flight_sizes: Arc<Mutex<std::collections::HashMap<u64, usize>>>,
+}
+
+struct InFlightSizesGuard {
+    map: Arc<Mutex<std::collections::HashMap<u64, usize>>>,
+    sizes: Vec<u64>,
+}
+
+impl Drop for InFlightSizesGuard {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap();
+        for sz in &self.sizes {
+            if let Some(n) = map.get_mut(sz) {
+                if *n <= 1 {
+                    map.remove(sz);
+                } else {
+                    *n -= 1;
+                }
+            }
+        }
+    }
 }
 
 impl Completions {
@@ -1279,7 +1306,13 @@ impl Completions {
         Self {
             pending: tokio::sync::Mutex::new(Vec::new()),
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(Self::MAX_PENDING)),
+            in_flight_sizes: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
+    }
+
+    fn has_size_overlap(&self, inputs: &[reborn_transfer::engine::FileInput]) -> bool {
+        let map = self.in_flight_sizes.lock().unwrap();
+        !map.is_empty() && inputs.iter().any(|f| map.contains_key(&f.size))
     }
 
     /// Submits `req` in the background with the same retry policy as the
@@ -1293,10 +1326,22 @@ impl Completions {
     ) {
         let slots = Arc::clone(&self.slots);
         let permit = slots.acquire_owned().await.expect("semaphore never closed");
+        let sizes: Vec<u64> = completion.request.files.iter().map(|f| f.size).collect();
+        {
+            let mut map = self.in_flight_sizes.lock().unwrap();
+            for &sz in &sizes {
+                *map.entry(sz).or_insert(0) += 1;
+            }
+        }
+        let sizes_guard = InFlightSizesGuard {
+            map: Arc::clone(&self.in_flight_sizes),
+            sizes,
+        };
         let mut pending = self.pending.lock().await;
         pending.retain(|h| !h.is_finished());
         let handle = tokio::spawn(async move {
             let _permit = permit;
+            let _sizes_guard = sizes_guard;
             let Completion {
                 request,
                 nzb_path,
@@ -1374,7 +1419,9 @@ impl crate::runner::DuplicateChecker for CoordinatorDuplicateChecker {
         if inputs.is_empty() || self.control.is_cancelled() {
             return false;
         }
-        self.completions.wait_idle(None).await;
+        if self.completions.has_size_overlap(inputs) {
+            self.completions.wait_idle(None).await;
+        }
         // Phase 1: check exact sizes only (0 source bytes downloaded).
         let phase1 = proto::DuplicateCheckRequest {
             assignment_id: self.assignment_id.clone(),
@@ -1701,5 +1748,42 @@ mod tests {
         let perm_err = WorkerError::Source(SourceError::Gone("deleted".into()));
         let req_perm = fail_request(&ctx, &assignment, &perm_err);
         assert!(!req_perm.retryable);
+    }
+
+    #[test]
+    fn completions_size_overlap_only_matches_in_flight_sizes() {
+        struct EmptySource;
+        #[async_trait::async_trait]
+        impl reborn_providers::ByteSource for EmptySource {
+            async fn open(
+                &self,
+                _offset: u64,
+            ) -> Result<reborn_providers::OpenedStream, reborn_providers::SourceError> {
+                unreachable!()
+            }
+        }
+        let c = Completions::new();
+        {
+            let mut m = c.in_flight_sizes.lock().unwrap();
+            *m.entry(123_456).or_insert(0) += 1;
+        }
+        let guard = InFlightSizesGuard {
+            map: Arc::clone(&c.in_flight_sizes),
+            sizes: vec![123_456],
+        };
+        let mk = |size| reborn_transfer::engine::FileInput {
+            file_id: "f".into(),
+            job_id: "j".into(),
+            file_index: 0,
+            file_count: 1,
+            original_name: "a.mkv".into(),
+            path: vec![],
+            size,
+            source: Arc::new(EmptySource),
+        };
+        assert!(c.has_size_overlap(&[mk(123_456)]));
+        assert!(!c.has_size_overlap(&[mk(999_999)]));
+        drop(guard);
+        assert!(!c.has_size_overlap(&[mk(123_456)]));
     }
 }

@@ -731,6 +731,59 @@ impl CheckpointStore {
             .map_err(Into::into)
     }
 
+    /// Records Message-IDs for a batch of segments in a single SQLite
+    /// transaction. Idempotent: any segment already planned returns its
+    /// existing row, preserving exact resume semantics with far fewer commits.
+    pub fn plan_segments_batch(
+        &self,
+        file_id: &str,
+        segs: &[SegmentRecord],
+    ) -> Result<Vec<SegmentRecord>, StoreError> {
+        if segs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ts = now();
+        let mut out = Vec::with_capacity(segs.len());
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO segments (file_id, idx, message_id, offset, len, crc32, status, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'planned', ?7) ON CONFLICT(file_id, idx) DO NOTHING",
+            )?;
+            let mut sel = tx.prepare_cached(
+                "SELECT idx, message_id, offset, len, crc32, article_bytes, status FROM segments
+                 WHERE file_id = ?1 AND idx = ?2",
+            )?;
+            for seg in segs {
+                let inserted = ins.execute(params![
+                    file_id,
+                    seg.idx as i64,
+                    seg.message_id,
+                    seg.offset as i64,
+                    seg.len as i64,
+                    seg.crc32 as i64,
+                    ts
+                ])?;
+                if inserted == 1 {
+                    out.push(SegmentRecord {
+                        idx: seg.idx,
+                        message_id: seg.message_id.clone(),
+                        offset: seg.offset,
+                        len: seg.len,
+                        crc32: seg.crc32,
+                        article_bytes: None,
+                        confirmed: false,
+                    });
+                } else {
+                    out.push(sel.query_row(params![file_id, seg.idx as i64], seg_from_row)?);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
     pub fn confirm_segment(
         &self,
         file_id: &str,
@@ -1748,5 +1801,25 @@ mod tests {
         let (stats_after, ids_after) = s.prune_with_ids(cutoff).unwrap();
         assert_eq!(stats_after.jobs, 1);
         assert_eq!(ids_after, vec!["j-mismatch".to_string()]);
+    }
+
+    #[test]
+    fn plan_segments_batch_persists_and_returns_existing_on_conflict() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        let r = rec2("f-batch", "j-batch");
+        s.get_or_create_file(&r).unwrap();
+        let pre = s.plan_segment("f-batch", &seg(1, "existing@x")).unwrap();
+        assert_eq!(pre.message_id, "existing@x");
+
+        let batch = vec![
+            seg(0, "m0@x"),
+            seg(1, "should-not-overwrite@x"),
+            seg(2, "m2@x"),
+        ];
+        let planned = s.plan_segments_batch("f-batch", &batch).unwrap();
+        assert_eq!(planned.len(), 3);
+        assert_eq!(planned[0].message_id, "m0@x");
+        assert_eq!(planned[1].message_id, "existing@x");
+        assert_eq!(planned[2].message_id, "m2@x");
     }
 }

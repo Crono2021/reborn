@@ -34,9 +34,14 @@ use reborn_providers::{
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// How long an unlocked download URL stays cached in memory between `resolve`
+/// and `open_file`. Expired URLs are refreshed transparently on 404/410.
+const UNLOCK_CACHE_TTL: Duration = Duration::from_secs(8 * 60);
+const UNLOCK_CACHE_MAX: usize = 64;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.alldebrid.com";
 
@@ -447,18 +452,24 @@ impl AllDebridClient {
             .delayed
             .clone()
             .ok_or_else(|| SourceError::Unexpected("unlock without link or delayed id".into()))?;
+        let url = self.poll_delayed(&delayed).await?;
+        Ok((url, u))
+    }
+
+    /// Polls a previously returned `/v4/link/unlock` delayed id until ready.
+    pub async fn poll_delayed(&self, delayed: &str) -> Result<Secret, SourceError> {
         let deadline = Instant::now() + self.cfg.max_delayed_wait;
         loop {
             tokio::time::sleep(self.cfg.delayed_poll_interval).await;
             let d: DelayedData = self
-                .call(false, "/v4/link/delayed", &[("id", delayed.as_str())])
+                .call(false, "/v4/link/delayed", &[("id", delayed)])
                 .await?;
             match d.status {
                 2 => {
                     let l = d.link.filter(|l| !l.is_empty()).ok_or_else(|| {
                         SourceError::Unexpected("delayed ready without link".into())
                     })?;
-                    return Ok((Secret::new(l), u));
+                    return Ok(Secret::new(l));
                 }
                 3 => {
                     return Err(SourceError::Unavailable(
@@ -558,15 +569,56 @@ pub fn flatten_tree(nodes: &[FileNode]) -> Vec<(Vec<String>, String, Option<u64>
 }
 
 #[derive(Clone)]
+enum CachedUnlock {
+    Ready(Secret),
+    Delayed(String),
+}
+
+#[derive(Clone)]
 pub struct AllDebridProvider {
-    client: std::sync::Arc<AllDebridClient>,
+    client: Arc<AllDebridClient>,
+    /// Short-lived cache of download URLs / delayed ids obtained during
+    /// `resolve`, so `open_file` reuses them without a second `link/unlock`.
+    unlocked_cache: Arc<Mutex<HashMap<String, (CachedUnlock, Instant)>>>,
 }
 
 impl AllDebridProvider {
     pub fn new(cfg: AllDebridConfig) -> Result<Self, SourceError> {
         Ok(Self {
-            client: std::sync::Arc::new(AllDebridClient::new(cfg)?),
+            client: Arc::new(AllDebridClient::new(cfg)?),
+            unlocked_cache: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    fn cache_unlock(&self, hoster_link: &str, u: &Unlocked) {
+        let entry = if let Some(l) = u.link.as_deref().filter(|l| !l.is_empty()) {
+            CachedUnlock::Ready(Secret::new(l))
+        } else if let Some(d) = u.delayed.as_deref().filter(|d| !d.is_empty()) {
+            CachedUnlock::Delayed(d.to_string())
+        } else {
+            return;
+        };
+        let now = Instant::now();
+        let mut cache = self.unlocked_cache.lock().unwrap();
+        cache.retain(|_, (_, at)| now.duration_since(*at) < UNLOCK_CACHE_TTL);
+        if cache.len() >= UNLOCK_CACHE_MAX
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(hoster_link.to_string(), (entry, now));
+    }
+
+    fn take_cached_unlock(&self, hoster_link: &str) -> Option<CachedUnlock> {
+        let now = Instant::now();
+        let mut cache = self.unlocked_cache.lock().unwrap();
+        cache
+            .remove(hoster_link)
+            .filter(|(_, at)| now.duration_since(*at) < UNLOCK_CACHE_TTL)
+            .map(|(u, _)| u)
     }
 
     pub fn client(&self) -> &AllDebridClient {
@@ -623,29 +675,52 @@ impl AllDebridProvider {
         link: &str,
         normalized: String,
     ) -> Result<ResolvedLink, SourceError> {
-        let mut infos = self.client.link_infos(&[link]).await?;
-        let first = infos
-            .pop()
-            .ok_or_else(|| SourceError::Unexpected("empty link infos".into()))?;
-        let mut links = vec![];
-        match &first.error {
-            None => links.push(first),
-            Some(e) if is_infos_only_down(e) => links.push(self.confirm_by_unlock(first).await?),
-            Some(e)
-                if matches!(
-                    e.code.as_str(),
-                    "LINK_HOST_NOT_SUPPORTED" | "LINK_NOT_SUPPORTED"
-                ) =>
-            {
-                // Maybe a redirector / folder link: expand it.
+        // Call `link/unlock` directly for single-file hoster links: it returns
+        // filename, filesize and the download URL in a single round-trip (and
+        // avoids `link/infos` false `LINK_DOWN`, placeholder names and stale
+        // sizes). Folder/redirector links return `Unsupported` and fall back
+        // to `link/redirector` + batched `link/infos`.
+        match self.client.unlock(link).await {
+            Ok(u) => {
+                self.cache_unlock(link, &u);
+                let mut name = u.filename.filter(|n| !is_placeholder_name(n));
+                let mut size = u.filesize;
+                if (name.is_none() || size.is_none())
+                    && let Some(url) = u.link.as_deref().filter(|l| !l.is_empty())
+                {
+                    let (probed_name, probed_size) =
+                        self.meta_from_download_url(Secret::new(url)).await;
+                    if name.is_none() {
+                        name = probed_name;
+                    }
+                    if size.is_none() {
+                        size = probed_size;
+                    }
+                }
+                Ok(ResolvedLink {
+                    provider: "alldebrid".into(),
+                    normalized_link: normalized,
+                    source_id: None,
+                    files: vec![SourceFile {
+                        name: name.unwrap_or_else(|| "file".into()),
+                        path: vec![],
+                        size,
+                        source_file_id: Some(link.to_string()),
+                    }],
+                })
+            }
+            Err(SourceError::Unsupported(orig)) => {
+                // Maybe a redirector / folder link: expand it and batch-fetch
+                // metadata with `link/infos`.
                 let expanded = match self.client.redirector(link).await {
                     Ok(v) => v,
                     Err(err) if err.is_transient() || err.is_account_problem() => return Err(err),
-                    Err(_) => return Err(map_error(e)),
+                    Err(_) => return Err(SourceError::Unsupported(orig)),
                 };
                 if expanded.is_empty() {
-                    return Err(map_error(e));
+                    return Err(SourceError::Unsupported(orig));
                 }
+                let mut links = Vec::with_capacity(expanded.len());
                 let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
                 for i in self.client.link_infos(&refs).await? {
                     match &i.error {
@@ -656,81 +731,92 @@ impl AllDebridProvider {
                         Some(e) => return Err(map_error(e)),
                     }
                 }
-            }
-            Some(e) => return Err(map_error(e)),
-        }
-        let mut files = Vec::with_capacity(links.len());
-        for i in links {
-            let mut name = i.filename.filter(|n| !is_placeholder_name(n));
-            let mut size = i.size;
-            if name.is_none() || size.is_none() {
-                let (probed_name, probed_size) = self.real_meta(&i.link, name.is_none()).await;
-                if name.is_none() {
-                    name = probed_name;
+                let mut files = Vec::with_capacity(links.len());
+                for i in links {
+                    let mut name = i.filename.filter(|n| !is_placeholder_name(n));
+                    let mut size = i.size;
+                    if name.is_none() {
+                        // Only unlock eagerly in folder expansion when the name
+                        // is missing/placeholder; missing sizes fall back lazily
+                        // to `server_size()` right before each file transfers.
+                        let (probed_name, probed_size) = self.real_meta(&i.link).await;
+                        name = probed_name;
+                        if size.is_none() {
+                            size = probed_size;
+                        }
+                    }
+                    files.push(SourceFile {
+                        name: name.unwrap_or_else(|| "file".into()),
+                        path: vec![],
+                        size,
+                        source_file_id: Some(i.link),
+                    });
                 }
-                if size.is_none() {
-                    size = probed_size;
-                }
+                Ok(ResolvedLink {
+                    provider: "alldebrid".into(),
+                    normalized_link: normalized,
+                    source_id: None,
+                    files,
+                })
             }
-            files.push(SourceFile {
-                name: name.unwrap_or_else(|| "file".into()),
-                path: vec![],
-                size,
-                source_file_id: Some(i.link),
-            });
+            Err(e) => Err(e),
         }
-        Ok(ResolvedLink {
-            provider: "alldebrid".into(),
-            normalized_link: normalized,
-            source_id: None,
-            files,
-        })
     }
 
     /// `link/infos` said the link is down: ask `link/unlock`, which is what
-    /// actually downloads and often still works. On success the unlock's name
-    /// and size stand in for the missing infos; otherwise the infos error
-    /// stands.
+    /// actually downloads and often still works. On success the unlock's name,
+    /// size and URL are retained; otherwise the unlock error stands.
     async fn confirm_by_unlock(&self, info: LinkInfo) -> Result<LinkInfo, SourceError> {
         match self.client.unlock(&info.link).await {
-            Ok(u) => Ok(LinkInfo {
-                filename: u.filename,
-                size: u.filesize,
-                error: None,
-                ..info
-            }),
-            // The unlock's own error decides: LINK_DOWN confirms a dead
-            // link; anything else (rate limit, account, network, an expired
-            // id) is reported as itself, never as the infos LINK_DOWN.
+            Ok(u) => {
+                self.cache_unlock(&info.link, &u);
+                Ok(LinkInfo {
+                    filename: u.filename,
+                    size: u.filesize,
+                    error: None,
+                    ..info
+                })
+            }
             Err(e) => Err(e),
         }
     }
 
     /// Real file name and size when `link/infos` gave none or a placeholder:
-    /// the `link/unlock` response first, then the download server's
-    /// `Content-Disposition`, URL path, and `Content-Length`. Only headers are read.
-    async fn real_meta(&self, hoster_link: &str, need_name: bool) -> (Option<String>, Option<u64>) {
+    /// the `link/unlock` response first (caching the download URL), then the
+    /// download server's `Content-Disposition`, URL path, and `Content-Length`.
+    /// Only headers are read.
+    async fn real_meta(&self, hoster_link: &str) -> (Option<String>, Option<u64>) {
         let Ok((url, unlocked)) = self.client.download_url(hoster_link).await else {
             return (None, None);
         };
+        self.cache_unlock(hoster_link, &unlocked);
         let mut name = unlocked.filename.filter(|n| !is_placeholder_name(n));
         let mut size = unlocked.filesize;
-        if (!need_name || name.is_some()) && size.is_some() {
+        if name.is_some() && size.is_some() {
             return (name, size);
         }
+        let (probed_name, probed_size) = self.meta_from_download_url(url).await;
+        if name.is_none() {
+            name = probed_name;
+        }
+        if size.is_none() {
+            size = probed_size;
+        }
+        (name, size)
+    }
+
+    async fn meta_from_download_url(&self, url: Secret) -> (Option<String>, Option<u64>) {
         let src =
             HttpByteSource::with_client(self.client.http.clone(), url, self.client.cfg.policy);
+        let mut name = None;
+        let mut size = None;
         if let Ok(opened) = src.open(0).await {
-            if name.is_none() {
-                let hints = opened.name_hints;
-                name = [hints.content_disposition, hints.url_path]
-                    .into_iter()
-                    .flatten()
-                    .find(|n| !is_placeholder_name(n));
-            }
-            if size.is_none() {
-                size = opened.validators.size;
-            }
+            let hints = opened.name_hints;
+            name = [hints.content_disposition, hints.url_path]
+                .into_iter()
+                .flatten()
+                .find(|n| !is_placeholder_name(n));
+            size = opened.validators.size;
         }
         (name, size)
     }
@@ -770,19 +856,22 @@ impl SourceProvider for AllDebridProvider {
             .source_file_id
             .clone()
             .ok_or_else(|| SourceError::Unexpected("file has no link".into()))?;
+        let cached = self.take_cached_unlock(&hoster_link);
         Ok(Box::new(AllDebridSource {
-            client: std::sync::Arc::clone(&self.client),
+            client: Arc::clone(&self.client),
             hoster_link,
+            cached: tokio::sync::Mutex::new(cached),
             current: tokio::sync::Mutex::new(None),
         }))
     }
 }
 
-/// Byte source that unlocks the hoster link lazily and re-unlocks once when
-/// the download URL has expired.
+/// Byte source that reuses an unlock cached by `resolve` when available,
+/// unlocks lazily otherwise, and re-unlocks once when a download URL expires.
 pub struct AllDebridSource {
-    client: std::sync::Arc<AllDebridClient>,
+    client: Arc<AllDebridClient>,
     hoster_link: String,
+    cached: tokio::sync::Mutex<Option<CachedUnlock>>,
     current: tokio::sync::Mutex<Option<HttpByteSource>>,
 }
 
@@ -794,6 +883,26 @@ impl AllDebridSource {
             url,
             self.client.cfg.policy,
         ))
+    }
+
+    async fn open_cached_or_fresh(&self) -> Result<HttpByteSource, SourceError> {
+        let cached = self.cached.lock().await.take();
+        match cached {
+            Some(CachedUnlock::Ready(url)) => Ok(HttpByteSource::with_client(
+                self.client.http.clone(),
+                url,
+                self.client.cfg.policy,
+            )),
+            Some(CachedUnlock::Delayed(id)) => {
+                let url = self.client.poll_delayed(&id).await?;
+                Ok(HttpByteSource::with_client(
+                    self.client.http.clone(),
+                    url,
+                    self.client.cfg.policy,
+                ))
+            }
+            None => self.fresh().await,
+        }
     }
 }
 
@@ -812,7 +921,7 @@ impl AllDebridSource {
     async fn open_inner(&self, offset: u64, end: Option<u64>) -> Result<OpenedStream, SourceError> {
         let mut cur = self.current.lock().await;
         if cur.is_none() {
-            *cur = Some(self.fresh().await?);
+            *cur = Some(self.open_cached_or_fresh().await?);
         }
         let res = match end {
             Some(e) => cur.as_ref().unwrap().open_range(offset, e).await,

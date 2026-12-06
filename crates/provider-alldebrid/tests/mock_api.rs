@@ -384,7 +384,8 @@ async fn placeholder_name_is_replaced_by_the_real_one() {
         let r = p.resolve(link).await.unwrap();
         assert_eq!(r.files[0].name, want, "{link}");
     }
-    // a normal name costs no extra unlock
+    // A normal single-file hoster link unlocks once during resolve and reuses
+    // that URL when streaming (1 API call total, never a second unlock).
     m.add_link(
         "https://h.example/e",
         MockLink {
@@ -395,11 +396,34 @@ async fn placeholder_name_is_replaced_by_the_real_one() {
             error: None,
         },
     );
-    assert_eq!(
-        p.resolve("https://h.example/e").await.unwrap().files[0].name,
-        "Normal.mkv"
+    let before = m.state.requests.load(Ordering::SeqCst);
+    let r = p.resolve("https://h.example/e").await.unwrap();
+    assert_eq!(r.files[0].name, "Normal.mkv");
+    assert_eq!(read_all(&p, &r, 0).await, synthetic::bytes(5, 0, 1000));
+    assert_eq!(m.unlock_count("https://h.example/e"), 1);
+    assert_eq!(m.state.requests.load(Ordering::SeqCst) - before, 1);
+}
+
+#[tokio::test]
+async fn link_down_costs_a_single_api_request() {
+    let m = AllDebridMock::start().await;
+    m.add_link(
+        "https://h.example/dead",
+        MockLink {
+            filename: "dead.mkv".into(),
+            size: 1,
+            download_urls: vec![],
+            delayed_polls: 0,
+            error: Some("LINK_DOWN".into()),
+        },
     );
-    assert_eq!(m.unlock_count("https://h.example/e"), 0);
+    let p = provider(&m, MOCK_API_KEY);
+    let before = m.state.requests.load(Ordering::SeqCst);
+    assert!(matches!(
+        p.resolve("https://h.example/dead").await,
+        Err(SourceError::Unavailable(_))
+    ));
+    assert_eq!(m.state.requests.load(Ordering::SeqCst) - before, 1);
 }
 
 /// Minimal local HTTP/1.1 stub for testing endpoint-specific responses without
@@ -491,8 +515,12 @@ async fn confirm_by_unlock_and_redirector_preserve_transient_and_account_errors(
         "{e:?}"
     );
 
-    // 3. infos reports LINK_HOST_NOT_SUPPORTED, redirector gets 429 -> must return RateLimited.
+    // 3. unlock/infos reports LINK_HOST_NOT_SUPPORTED, redirector gets 429 -> must return RateLimited.
     let base_redir = start_stub(|path| match path {
+        "/v4/link/unlock" => (
+            200,
+            json!({"status":"error","error":{"code":"LINK_HOST_NOT_SUPPORTED","message":"no"}}).to_string(),
+        ),
         "/v4/link/infos" => (
             200,
             json!({"status":"success","data":{"infos":[{"link":"https://folder.example/x","error":{"code":"LINK_HOST_NOT_SUPPORTED","message":"no"}}]}}).to_string(),
