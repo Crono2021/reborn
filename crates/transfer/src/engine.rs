@@ -35,7 +35,7 @@ use reborn_media::MediaProbeInfo;
 use reborn_media::probe::StreamProbe;
 use reborn_nntp::{Article, NntpConfig, NntpConnection, NntpError};
 use reborn_nzb::{NzbFile, Segment};
-use reborn_obfuscate::{MkvSanitizer, ObfuscationConfig};
+use reborn_obfuscate::{MediaSanitizer, ObfuscationConfig};
 use reborn_par2::{Par2Config, Par2Plan, Par2Volume, StreamingPar2};
 use reborn_providers::{ByteSource, NameHints, OpenedStream, SourceError, Validators};
 use std::collections::{BTreeMap, HashMap};
@@ -637,7 +637,7 @@ impl Engine {
             .cfg
             .obfuscation
             .should_sanitize_media()
-            .then(|| MkvSanitizer::new(identity.obfuscation_seed.media_uid(&record.file_id)));
+            .then(|| MediaSanitizer::new(identity.obfuscation_seed.media_uid(&record.file_id)));
         let (tx, mut rx) = mpsc::channel::<Bytes>(2);
         let stop_par2 = stop.clone();
         let handle = tokio::task::spawn_blocking(move || {
@@ -1322,8 +1322,10 @@ async fn open_source(
     }
 }
 
-fn is_matroska_file(name: &str, media_info: Option<&MediaProbeInfo>) -> bool {
-    if media_info.is_some_and(|m| matches!(m.container_ext.as_str(), "mkv" | "webm")) {
+fn is_sanitizable_media_file(name: &str, media_info: Option<&MediaProbeInfo>) -> bool {
+    if media_info
+        .is_some_and(|m| matches!(m.container_ext.as_str(), "mkv" | "webm" | "mp4" | "mov"))
+    {
         return true;
     }
     name.rsplit_once('.').is_some_and(|(_, ext)| {
@@ -1332,6 +1334,10 @@ fn is_matroska_file(name: &str, media_info: Option<&MediaProbeInfo>) -> bool {
             || ext.eq_ignore_ascii_case("mka")
             || ext.eq_ignore_ascii_case("mks")
             || ext.eq_ignore_ascii_case("mk3d")
+            || ext.eq_ignore_ascii_case("mp4")
+            || ext.eq_ignore_ascii_case("m4v")
+            || ext.eq_ignore_ascii_case("m4a")
+            || ext.eq_ignore_ascii_case("mov")
     })
 }
 
@@ -1363,13 +1369,14 @@ async fn read_loop(
         .as_deref()
         .and_then(|j| serde_json::from_str(j).ok());
 
-    // MkvSanitizer is a stateful EBML parser: resuming mid-file would leave
-    // trailing Tags unsanitized and fail CRC checks if Info/Tags straddled the
-    // resume boundary. Re-read Matroska containers from byte 0 so confirmed
+    // MediaSanitizer is a stateful container parser (MKV/WebM and MP4/MOV):
+    // resuming mid-file would leave trailing Tags or trailing moov metadata
+    // unsanitized and fail CRC checks if metadata straddled the resume
+    // boundary. Re-read sanitizable containers from byte 0 so confirmed
     // segments are verified and skipped without re-uploading.
     let must_read_from_start = k > 0
         && ctx.cfg.obfuscation.should_sanitize_media()
-        && is_matroska_file(&ctx.original_name, persisted_media_info.as_ref());
+        && is_sanitizable_media_file(&ctx.original_name, persisted_media_info.as_ref());
 
     // Restore hash state at boundary k, if any.
     let restored = if must_read_from_start {
@@ -1433,12 +1440,12 @@ async fn read_loop(
     let mut leftover = Bytes::new();
     let mut reopens = 0u32;
     let mut sanitizer = (ctx.cfg.obfuscation.should_sanitize_media() && opened.start_offset == 0)
-        .then(|| MkvSanitizer::new(ctx.identity.obfuscation_seed.media_uid(&ctx.file_id)));
+        .then(|| MediaSanitizer::new(ctx.identity.obfuscation_seed.media_uid(&ctx.file_id)));
     // Streaming sample fingerprint runs on the original (unobfuscated) input bytes
     // whenever we read from offset 0.
     let mut sample_hasher =
         (!ctx.is_in_memory && opened.start_offset == 0).then(|| SampleHasher::new(ctx.size));
-    // Streaming header probe runs BEFORE MkvSanitizer wipes container Title.
+    // Streaming header probe runs BEFORE MediaSanitizer wipes container Title.
     let mut media_probe = (!ctx.is_in_memory
         && opened.start_offset == 0
         && persisted_media_info.is_none())

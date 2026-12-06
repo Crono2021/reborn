@@ -870,8 +870,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                     stats.elements_voided,
                     stats.uid_replaced
                 );
+            } else if stats.detected_mp4 {
+                println!(
+                    "  MP4 sanitized: boxes_cleared={}  bytes_cleared={}",
+                    stats.mp4_boxes_cleared,
+                    ByteSize(stats.mp4_bytes_cleared)
+                );
             } else {
-                println!("  Non-MKV container: copied untouched (passthrough).");
+                println!("  Non-MKV/MP4 container: copied untouched (passthrough).");
             }
         }
         Cmd::Restore { manifest, dir } => {

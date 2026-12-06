@@ -62,7 +62,7 @@ const MAX_EBML_HEADER_BYTES: u64 = 64 * 1024;
 /// sanitization. Anything larger passes through untouched to keep RAM O(1).
 const MAX_METADATA_BYTES: u64 = 256 * 1024;
 
-/// Summary of what [`MkvSanitizer`] touched while streaming a file.
+/// Summary of what a streaming container sanitizer touched while processing a file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SanitizeStats {
     pub detected_mkv: bool,
@@ -70,6 +70,9 @@ pub struct SanitizeStats {
     pub tags_sanitized: usize,
     pub elements_voided: usize,
     pub uid_replaced: bool,
+    pub detected_mp4: bool,
+    pub mp4_boxes_cleared: usize,
+    pub mp4_bytes_cleared: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
