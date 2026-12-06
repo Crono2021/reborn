@@ -800,15 +800,32 @@ impl AllDebridSource {
 #[async_trait]
 impl ByteSource for AllDebridSource {
     async fn open(&self, offset: u64) -> Result<OpenedStream, SourceError> {
+        self.open_inner(offset, None).await
+    }
+
+    async fn open_range(&self, start: u64, end: u64) -> Result<OpenedStream, SourceError> {
+        self.open_inner(start, Some(end)).await
+    }
+}
+
+impl AllDebridSource {
+    async fn open_inner(&self, offset: u64, end: Option<u64>) -> Result<OpenedStream, SourceError> {
         let mut cur = self.current.lock().await;
         if cur.is_none() {
             *cur = Some(self.fresh().await?);
         }
-        match cur.as_ref().unwrap().open(offset).await {
+        let res = match end {
+            Some(e) => cur.as_ref().unwrap().open_range(offset, e).await,
+            None => cur.as_ref().unwrap().open(offset).await,
+        };
+        match res {
             Err(SourceError::Expired) => {
                 tracing::info!("download URL expired; requesting a new one from AllDebrid");
                 *cur = Some(self.fresh().await?);
-                cur.as_ref().unwrap().open(offset).await
+                match end {
+                    Some(e) => cur.as_ref().unwrap().open_range(offset, e).await,
+                    None => cur.as_ref().unwrap().open(offset).await,
+                }
             }
             other => other,
         }

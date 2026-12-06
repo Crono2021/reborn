@@ -1989,9 +1989,22 @@ async fn post_loop(
                 split.record_starved(waited.elapsed());
             }
             let article = build_article(ctx, &job)?;
+            let SegJob {
+                idx,
+                data,
+                message_id,
+                needs_stat,
+                snapshot,
+                _permit,
+                ..
+            } = job;
+            let raw_len = data.len() as u64;
+            // Release raw segment bytes immediately after yEnc encoding so only
+            // the encoded article remains in RAM while uploading over the wire.
+            drop(data);
             let size = article.size();
             let mut attempt = 0u32;
-            let mut check_first = job.needs_stat;
+            let mut check_first = needs_stat;
             let mut retried_stale = false;
             loop {
                 // Never start a new POST once stopped (cancel / lease lost).
@@ -2058,7 +2071,7 @@ async fn post_loop(
                 }
                 let c = &mut conn.as_mut().expect("connected").0;
                 if check_first {
-                    match c.stat(&job.message_id).await {
+                    match c.stat(&message_id).await {
                         Ok(true) => {
                             reused = false;
                             break;
@@ -2117,7 +2130,7 @@ async fn post_loop(
                     Err(NntpError::AmbiguousPost) => {
                         reused = false;
                         tracing::warn!(
-                            segment = job.idx + 1,
+                            segment = idx + 1,
                             "post outcome unknown; will reconcile with STAT"
                         );
                         conn = None;
@@ -2134,7 +2147,7 @@ async fn post_loop(
                         // before `POST` received `340`: open one fresh
                         // connection before classifying as account/fatal.
                         tracing::debug!(
-                            segment = job.idx + 1,
+                            segment = idx + 1,
                             error = %e,
                             "stale pooled NNTP connection; reconnecting"
                         );
@@ -2145,7 +2158,7 @@ async fn post_loop(
                     Err(e) if e.is_account_problem() => return Err(e.into()),
                     Err(e) if e.is_transient() => {
                         reused = false;
-                        tracing::warn!(segment = job.idx + 1, error = %e, "post failed, retrying");
+                        tracing::warn!(segment = idx + 1, error = %e, "post failed, retrying");
                         conn = None;
                         attempt += 1;
                         ctx.progress.post_retries.fetch_add(1, Ordering::Relaxed);
@@ -2167,13 +2180,14 @@ async fn post_loop(
                 sink.bytes_uploaded.fetch_add(size, Ordering::Relaxed);
             }
             let _ = ev_tx.send(Event::Confirmed {
-                idx: job.idx,
-                len: job.data.len() as u64,
+                idx,
+                len: raw_len,
                 article_bytes: Some(size),
-                snapshot: job.snapshot.clone(),
+                snapshot,
                 posted: true,
             });
-            drop(job); // releases the memory budget
+            drop(article);
+            drop(_permit); // releases the memory budget
         }
     }
     .await;

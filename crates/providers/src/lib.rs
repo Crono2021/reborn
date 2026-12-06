@@ -145,6 +145,13 @@ pub trait ByteSource: Send + Sync {
     /// Opens the content at `offset`. Implementations must report the real
     /// start offset in [`OpenedStream::start_offset`] if they cannot seek.
     async fn open(&self, offset: u64) -> Result<OpenedStream, SourceError>;
+
+    /// Opens a bounded half-open range `[start, end)`. Implementations that
+    /// support bounded range reads avoid requesting or prefetching bytes past
+    /// `end`; others default to [`Self::open`].
+    async fn open_range(&self, start: u64, _end: u64) -> Result<OpenedStream, SourceError> {
+        self.open(start).await
+    }
 }
 
 /// A provider that resolves user links.

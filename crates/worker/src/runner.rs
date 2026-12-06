@@ -144,7 +144,7 @@ pub(crate) async fn compute_source_sample_hash(
         let need = (end - start) as usize;
         let timeout = std::time::Duration::from_secs(15);
         let fut = async {
-            let mut opened = source.open(start).await.ok()?;
+            let mut opened = source.open_range(start, end).await.ok()?;
             if opened.start_offset != start {
                 // Server ignored Range: abort immediately without reading the file.
                 return None;

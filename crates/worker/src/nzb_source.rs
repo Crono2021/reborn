@@ -319,6 +319,103 @@ impl ByteSource for NzbByteSource {
             },
         })
     }
+
+    async fn open_range(&self, start: u64, end: u64) -> Result<OpenedStream, SourceError> {
+        if start > self.size {
+            return Err(SourceError::Unexpected(
+                "NZB offset exceeds file size".into(),
+            ));
+        }
+        let end = end.min(self.size);
+        let validators = Validators {
+            size: Some(self.size),
+            ..Validators::default()
+        };
+        let name_hints = NameHints {
+            content_disposition: Some(self.name.clone()),
+            ..NameHints::default()
+        };
+        if start >= end {
+            return Ok(OpenedStream {
+                stream: stream::empty().boxed(),
+                start_offset: start,
+                validators,
+                range_supported: true,
+                name_hints,
+            });
+        }
+        let mut config = self.config.clone();
+        config.io_timeout_secs = config.io_timeout_secs.min(DOWNLOAD_IO_TIMEOUT_SECS);
+        let pool = Arc::new(ConnPool {
+            config,
+            fallbacks: Arc::clone(&self.fallbacks),
+            idle: Mutex::new(Vec::new()),
+            split: self.fetch.split.clone(),
+        });
+
+        let guess = start
+            .checked_div(self.part_len)
+            .map_or(0, |i| usize::try_from(i).unwrap_or(usize::MAX))
+            .min(self.segments.len() - 1);
+        let first_part = fetch_batch(&pool, vec![self.segments[guess].clone()])
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(SourceError::Changed)?;
+        let (mut seg_idx, mut expected_offset, mut cached) =
+            if first_part.offset == guess as u64 * self.part_len && first_part.offset <= start {
+                (guess, first_part.offset, Some(first_part))
+            } else {
+                (0, 0, (guess == 0).then_some(first_part))
+            };
+
+        let mut out = Vec::with_capacity((end - start) as usize);
+        while expected_offset < end && seg_idx < self.segments.len() {
+            let part = match cached.take() {
+                Some(p) => p,
+                None => fetch_batch(&pool, vec![self.segments[seg_idx].clone()])
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or(SourceError::Changed)?,
+            };
+            let part_end = expected_offset
+                .checked_add(part.data.len() as u64)
+                .ok_or(SourceError::Changed)?;
+            if part.offset != expected_offset
+                || part.file_size != self.size
+                || part.data.is_empty()
+                || part_end > self.size
+            {
+                pool.quit_all().await;
+                return Err(SourceError::Changed);
+            }
+            if part_end > start {
+                let take_start = start.saturating_sub(expected_offset) as usize;
+                let take_end = (end.min(part_end) - expected_offset) as usize;
+                out.extend_from_slice(&part.data[take_start..take_end]);
+            }
+            expected_offset = part_end;
+            seg_idx += 1;
+        }
+        pool.quit_all().await;
+        if out.len() != (end - start) as usize {
+            return Err(SourceError::Changed);
+        }
+        let mut bytes = Bytes::from(out);
+        let mut chunks = Vec::new();
+        while !bytes.is_empty() {
+            let n = bytes.len().min(CHUNK);
+            chunks.push(Ok(bytes.split_to(n)));
+        }
+        Ok(OpenedStream {
+            stream: stream::iter(chunks).boxed(),
+            start_offset: start,
+            validators,
+            range_supported: true,
+            name_hints,
+        })
+    }
 }
 
 struct State {
@@ -1024,5 +1121,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ranged.concat(), data[mid..]);
+    }
+
+    #[tokio::test]
+    async fn open_range_fetches_only_covering_segments() {
+        use std::sync::atomic::Ordering;
+
+        let server = MockNntp::start(MockNntpConfig::default()).await;
+        let config = NntpConfig::new("127.0.0.1", server.addr.port(), false)
+            .with_credentials("user", Secret::new("pass"));
+        // 20 segments of 10 KiB each = 200 KiB total.
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i * 19 % 251) as u8).collect();
+        let file = seed(&config, &data, 10_000, "bounded").await;
+        let (source, size, _) = NzbByteSource::inspect(config, file).await.unwrap();
+        assert_eq!(size, data.len() as u64);
+        let source = source.with_fetch(NzbFetch {
+            connections: 4,
+            pipeline: 2,
+            split: None,
+        });
+
+        let before = server.state.bodies_served.load(Ordering::SeqCst);
+        // Three bounded windows (head, mid, tail) each straddling 2 segments -> 6 BODY calls max.
+        for (start, end) in [(0usize, 12_000usize), (95_000, 105_000), (188_000, 200_000)] {
+            let opened = source.open_range(start as u64, end as u64).await.unwrap();
+            assert_eq!(opened.start_offset, start as u64);
+            let actual: Vec<Bytes> = opened.stream.try_collect().await.unwrap();
+            assert_eq!(actual.concat(), data[start..end], "range {start}..{end}");
+        }
+        let bodies = server.state.bodies_served.load(Ordering::SeqCst) - before;
+        assert_eq!(
+            bodies, 6,
+            "bounded reads must fetch only the 6 covering segments, not prefetch the 20-segment NZB"
+        );
     }
 }
