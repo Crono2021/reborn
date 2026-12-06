@@ -944,6 +944,11 @@ mod tests {
     use super::*;
     use axum::{Router, routing::get};
 
+    // The staged "binary" is a shell script that the pre-swap self-check runs
+    // with `--version`; Windows cannot launch it (os error 216). Signature
+    // handling is covered on every platform by
+    // `signature_from_another_key_is_rejected_before_download`.
+    #[cfg(unix)]
     #[tokio::test]
     async fn full_signed_manifest_download_verify_and_stage() {
         let kp = crypto::generate_keypair().unwrap();
@@ -1037,6 +1042,91 @@ mod tests {
         })
         .unwrap();
         assert!(bad_updater.download_and_stage().await.is_err());
+
+        srv.abort();
+    }
+
+    /// Runs on every platform: the signature is checked before anything is
+    /// downloaded or launched, so no executable payload is needed.
+    #[tokio::test]
+    async fn signature_from_another_key_is_rejected_before_download() {
+        let signer = crypto::generate_keypair().unwrap();
+        let trusted = crypto::generate_keypair().unwrap();
+        let payload = b"not-launched".to_vec();
+        let sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(&payload));
+        let target_key = "linux-x86_64-cli";
+        let sig = crypto::sign_artifact(&signer.private_key_pkcs8_hex, target_key, "0.2.0", &sha)
+            .unwrap();
+        // The genuine signer's key accepts it; a different trusted key does not.
+        assert!(
+            crypto::verify_artifact(&signer.public_key_hex, target_key, "0.2.0", &sha, &sig)
+                .is_ok()
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            target_key.to_string(),
+            TargetArtifact {
+                url: format!("http://{addr}/bin"),
+                sha256: sha,
+                signature: Some(sig),
+            },
+        );
+        let manifest_json = serde_json::to_vec(&ReleaseManifest {
+            version: "0.2.0".into(),
+            pub_date: None,
+            notes: None,
+            release_url: None,
+            targets,
+            archives: BTreeMap::new(),
+        })
+        .unwrap();
+        let downloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::clone(&downloads);
+        let app = Router::new()
+            .route(
+                "/latest.json",
+                get(move || async move { manifest_json.clone() }),
+            )
+            .route(
+                "/bin",
+                get(move || {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body = payload.clone();
+                    async move { body }
+                }),
+            );
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_bin = dir.path().join("reborn");
+        std::fs::write(&target_bin, b"old-binary").unwrap();
+        let updater = Updater::new(UpdaterConfig {
+            component: Component::Cli,
+            current_version: "0.1.14".into(),
+            manifest_url: format!("http://{addr}/latest.json"),
+            public_key_hex: Some(trusted.public_key_hex),
+            auto_update: true,
+            policy: NetPolicy::LOCAL_TESTING,
+            check_interval: Duration::from_secs(60),
+            install_override: Some(InstallInfo {
+                target_key: target_key.into(),
+                strategy: InstallStrategy::ReplaceBinary {
+                    target_path: target_bin.clone(),
+                },
+                stage_dir: dir.path().to_path_buf(),
+            }),
+        })
+        .unwrap();
+
+        let st = updater.check_now().await.unwrap();
+        assert_eq!(st.state, UpdateState::Available);
+        let err = updater.download_and_stage().await.unwrap_err();
+        assert!(matches!(err, UpdateError::Verification(_)), "{err}");
+        assert_eq!(downloads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&target_bin).unwrap(), b"old-binary");
 
         srv.abort();
     }
