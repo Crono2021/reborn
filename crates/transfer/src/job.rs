@@ -34,10 +34,16 @@ pub async fn transfer_job(
     transfer_job_with_observer(engine, job_id, files, control, progress, None).await
 }
 
-/// Callback fired once the last data file has been posted and only PAR2 /
-/// finalization work remains. Workers use it to prefetch the next job's
-/// link while the tail of this one uploads.
+/// A synchronous callback at a job's prefetch or tail boundary.
 pub type OnFinalize = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+pub struct JobHooks {
+    /// Signals that the next link can be prepared while data is still posting.
+    pub on_prefetch: Option<OnFinalize>,
+    /// Fires once after the last file has been read and queued for posting.
+    pub on_tail: Option<OnFinalize>,
+}
 
 /// [`transfer_job`] with a finalize-phase observer.
 pub async fn transfer_job_with_observer(
@@ -48,7 +54,30 @@ pub async fn transfer_job_with_observer(
     progress: &[Arc<Progress>],
     on_finalize: Option<&OnFinalize>,
 ) -> Result<JobOutcome, TransferError> {
-    let result = transfer_job_inner(engine, job_id, files, control, progress, on_finalize).await;
+    transfer_job_with_hooks(
+        engine,
+        job_id,
+        files,
+        control,
+        progress,
+        JobHooks {
+            on_prefetch: on_finalize.cloned(),
+            on_tail: None,
+        },
+    )
+    .await
+}
+
+/// [`transfer_job`] with separate signals for prefetch and the posting tail.
+pub async fn transfer_job_with_hooks(
+    engine: &Engine,
+    job_id: &str,
+    files: Vec<FileInput>,
+    control: &TransferControl,
+    progress: &[Arc<Progress>],
+    hooks: JobHooks,
+) -> Result<JobOutcome, TransferError> {
+    let result = transfer_job_inner(engine, job_id, files, control, progress, hooks).await;
     if !engine.has_shared_pool() {
         engine.pool.close_all().await;
     }
@@ -61,7 +90,7 @@ async fn transfer_job_inner(
     files: Vec<FileInput>,
     control: &TransferControl,
     progress: &[Arc<Progress>],
-    on_finalize: Option<&OnFinalize>,
+    hooks: JobHooks,
 ) -> Result<JobOutcome, TransferError> {
     let files_len = files.len();
     if files.is_empty() {
@@ -84,25 +113,35 @@ async fn transfer_job_inner(
             warnings.push(w.to_string());
         }
     };
+    let on_tail = hooks.on_tail.map(|cb| {
+        let once = std::sync::Once::new();
+        Arc::new(move || once.call_once(|| cb())) as OnFinalize
+    });
     for (i, f) in files.into_iter().enumerate() {
         if control.is_cancelled() {
             return Err(TransferError::Cancelled);
         }
         let source = Arc::clone(&f.source);
         let file_count = f.file_count;
-        let prefetch_cb = if i + 1 == files_len {
-            on_finalize.cloned()
+        let (prefetch_cb, tail_cb) = if i + 1 == files_len {
+            (hooks.on_prefetch.clone(), on_tail.clone())
         } else {
-            None
+            (None, None)
         };
         let mut outcome = engine
-            .transfer_file_with_prefetch(f, control, Arc::clone(&progress[i]), prefetch_cb)
+            .transfer_file_with_hooks(
+                f,
+                control,
+                Arc::clone(&progress[i]),
+                prefetch_cb.clone(),
+                tail_cb.clone(),
+            )
             .await?;
-        if let Some(cb) = on_finalize
-            && i + 1 == files_len
-        {
-            // Fallback for already-completed resumed files that skipped
-            // `read_loop`: ensure prefetch still fires before PAR2/finalize.
+        // Already-completed files skip the reader.
+        if let Some(cb) = prefetch_cb {
+            cb();
+        }
+        if let Some(cb) = tail_cb {
             cb();
         }
         if outcome.par2_skipped {

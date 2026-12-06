@@ -21,7 +21,10 @@ pub use checkpoint::{
 };
 pub use control::{Progress, ProgressSnapshot, TransferControl};
 pub use engine::{Engine, EngineConfig, FileInput, FileOutcome, TransferError};
-pub use job::{JobOutcome, OnFinalize, transfer_job, transfer_job_with_observer};
+pub use job::{
+    JobHooks, JobOutcome, OnFinalize, transfer_job, transfer_job_with_hooks,
+    transfer_job_with_observer,
+};
 pub use limiter::{Limits, RateLimiter};
 pub use pool::NntpPool;
 pub use reborn_obfuscate::{ObfuscationConfig, ObfuscationProfile};

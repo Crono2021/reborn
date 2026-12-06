@@ -50,6 +50,9 @@ struct PooledEntry {
 pub struct NntpPool {
     idle_ttl: Duration,
     entries: Mutex<HashMap<PoolKey, VecDeque<PooledEntry>>>,
+    /// Keep a concurrent checkout from opening a replacement while evicted
+    /// idle sockets are still closing outside the entries lock.
+    maintenance: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for NntpPool {
@@ -83,6 +86,7 @@ impl NntpPool {
         Self {
             idle_ttl,
             entries: Mutex::new(HashMap::new()),
+            maintenance: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -91,6 +95,7 @@ impl NntpPool {
     /// `QUIT` before returning, so the server frees their slots before the
     /// caller opens a replacement connection.
     pub async fn take(&self, cfg: &NntpConfig) -> Option<NntpConnection> {
+        let _maintenance = self.maintenance.lock().await;
         let key = PoolKey::from_config(cfg);
         let now = Instant::now();
         let mut expired = Vec::new();
@@ -121,6 +126,7 @@ impl NntpPool {
     /// itself if the pool is already full or `max_idle == 0`) are closed
     /// cleanly with `QUIT` outside the lock.
     pub async fn put(&self, cfg: &NntpConfig, conn: NntpConnection, max_idle: usize) {
+        let _maintenance = self.maintenance.lock().await;
         if max_idle == 0 || self.idle_ttl.is_zero() {
             quit_all(vec![conn]).await;
             return;
@@ -171,6 +177,7 @@ impl NntpPool {
     /// Trims expired or excess idle connections for `cfg` down to `max_idle`
     /// and closes any evicted connections cleanly (`QUIT`).
     pub async fn trim(&self, cfg: &NntpConfig, max_idle: usize) {
+        let _maintenance = self.maintenance.lock().await;
         let key = PoolKey::from_config(cfg);
         let now = Instant::now();
         let evicted: Vec<NntpConnection> = {
@@ -198,6 +205,7 @@ impl NntpPool {
     /// Closes all idle connections for a single account (e.g. before a shared
     /// NZB download/upload split takes over the account's connection budget).
     pub async fn close_account(&self, cfg: &NntpConfig) {
+        let _maintenance = self.maintenance.lock().await;
         let key = PoolKey::from_config(cfg);
         let conns: Vec<NntpConnection> = {
             let mut map = self.entries.lock().unwrap();
@@ -210,6 +218,7 @@ impl NntpPool {
 
     /// Closes every idle connection in the pool cleanly (`QUIT`).
     pub async fn close_all(&self) {
+        let _maintenance = self.maintenance.lock().await;
         let conns: Vec<NntpConnection> = {
             let mut map = self.entries.lock().unwrap();
             map.drain()

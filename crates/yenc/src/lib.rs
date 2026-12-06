@@ -143,6 +143,199 @@ pub fn encode_part_with_crc(
 }
 
 fn encode_data(data: &[u8], line_len: usize, out: &mut Vec<u8>) {
+    // Leave room for the first and last columns and exclude the final input byte.
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 18 && line_len >= 18 {
+        if data.len() >= 34 && line_len >= 34 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime detection guarantees AVX2 support.
+            unsafe { encode_data_avx2(data, line_len, out) };
+        } else {
+            encode_data_sse2(data, line_len, out);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if data.len() >= 18 && line_len >= 18 {
+        encode_data_neon(data, line_len, out);
+        return;
+    }
+    encode_data_scalar(data, line_len, out);
+}
+
+const INTERIOR: u8 = 1;
+const LINE_START: u8 = 2;
+const LINE_END: u8 = 4;
+
+const ESCAPE_CONTEXTS: [u8; 256] = {
+    let mut contexts = [0; 256];
+    contexts[0x00] = INTERIOR | LINE_START | LINE_END;
+    contexts[0x0A] = INTERIOR | LINE_START | LINE_END;
+    contexts[0x0D] = INTERIOR | LINE_START | LINE_END;
+    contexts[b'=' as usize] = INTERIOR | LINE_START | LINE_END;
+    contexts[b'\t' as usize] = LINE_START | LINE_END;
+    contexts[b' ' as usize] = LINE_START | LINE_END;
+    contexts[b'.' as usize] = LINE_START;
+    contexts
+};
+
+/// Writes one shifted byte and returns the number of bytes to retain.
+///
+/// # Safety
+/// The caller must provide space for two writes even if the byte is unescaped.
+#[inline(always)]
+unsafe fn write_encoded_byte(dst: *mut u8, shifted: u8, context: u8) -> usize {
+    let escape = ESCAPE_CONTEXTS[shifted as usize] & context != 0;
+    // SAFETY: The caller guarantees that both destination bytes are writable.
+    unsafe {
+        dst.write(if escape { b'=' } else { shifted });
+        dst.add(1).write(shifted.wrapping_add(64));
+    }
+    1 + usize::from(escape)
+}
+
+/// WIDTH = 0 selects scalar encoding and never calls `write_chunk`.
+///
+/// # Safety
+/// Given WIDTH readable source and writable destination bytes, `write_chunk`
+/// must shift and initialize those destination bytes and return the length of
+/// the prefix before the first critical byte (WIDTH if the whole chunk is clean).
+/// Subsequent writes overwrite the stored bytes from the first escape onward.
+#[inline(always)]
+unsafe fn encode_data_with<const WIDTH: usize>(
+    mut data: &[u8],
+    line_len: usize,
+    out: &mut Vec<u8>,
+    write_chunk: impl Fn(*const u8, *mut u8) -> usize,
+) {
+    let line_len = line_len.max(1);
+    while let Some((&first, _)) = data.split_first() {
+        // A line can run one byte over its limit when its last byte is escaped.
+        // The extra two bytes hold CRLF. Check per line because the public
+        // reservation can be exceeded by dense escapes.
+        let line_capacity = line_len
+            .saturating_add(1)
+            .min(data.len() * 2)
+            .saturating_add(2);
+        let start = out.len();
+        out.reserve(line_capacity);
+        let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        let mut i = 1;
+
+        // SAFETY: The line has room for two bytes per input byte up to its
+        // limit (including a possible one-byte overrun), plus CRLF. Scalar
+        // writes start below the limit, and chunk writes fit both the unread
+        // input and the interior of the line. Nothing reallocates within the
+        // block, and set_len exposes only the bytes we retained and initialized.
+        unsafe {
+            let mut col = write_encoded_byte(dst, first.wrapping_add(42), LINE_START);
+            let last = data.len() - 1;
+            while col + 1 < line_len && i < last {
+                let mut scalar_end = last;
+                if WIDTH != 0 && col + WIDTH < line_len && WIDTH <= last - i {
+                    scalar_end = i + WIDTH / 2;
+                    let clean = write_chunk(data.as_ptr().add(i), dst.add(col));
+                    col += clean;
+                    i += clean;
+                    if clean == WIDTH {
+                        continue;
+                    }
+                    dst.add(col).write(b'=');
+                    dst.add(col + 1).write(data[i].wrapping_add(42 + 64));
+                    col += 2;
+                    i += 1;
+                    // Finish part of a chunk in scalar code after an early hit
+                    // to avoid repeatedly scanning the same bytes in dense data.
+                    if clean >= WIDTH / 4 {
+                        continue;
+                    }
+                }
+                while col + 1 < line_len && i < scalar_end {
+                    col += write_encoded_byte(dst.add(col), data[i].wrapping_add(42), INTERIOR);
+                    i += 1;
+                }
+            }
+            if col < line_len && i < data.len() {
+                col += write_encoded_byte(dst.add(col), data[i].wrapping_add(42), LINE_END);
+                i += 1;
+            }
+            dst.add(col).write(b'\r');
+            dst.add(col + 1).write(b'\n');
+            out.set_len(start + col + 2);
+        }
+        data = &data[i..];
+    }
+}
+
+fn encode_data_scalar(data: &[u8], line_len: usize, out: &mut Vec<u8>) {
+    // SAFETY: The zero-width encoder does not call the chunk writer.
+    unsafe { encode_data_with::<0>(data, line_len, out, |_, _| unreachable!()) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn encode_data_avx2(data: &[u8], line_len: usize, out: &mut Vec<u8>) {
+    use std::arch::x86_64::*;
+
+    // SAFETY: The caller detected AVX2. Each call receives 32 valid bytes per
+    // buffer, stores all 32 shifted bytes, and returns their clean prefix length.
+    unsafe {
+        encode_data_with::<32>(data, line_len, out, |src, dst| {
+            let shifted = _mm256_add_epi8(_mm256_loadu_si256(src.cast()), _mm256_set1_epi8(42));
+            let nul = _mm256_cmpeq_epi8(shifted, _mm256_setzero_si256());
+            let lf = _mm256_cmpeq_epi8(shifted, _mm256_set1_epi8(0x0A));
+            let cr = _mm256_cmpeq_epi8(shifted, _mm256_set1_epi8(0x0D));
+            let equals = _mm256_cmpeq_epi8(shifted, _mm256_set1_epi8(b'=' as i8));
+            let critical = _mm256_or_si256(_mm256_or_si256(nul, lf), _mm256_or_si256(cr, equals));
+            _mm256_storeu_si256(dst.cast(), shifted);
+            (_mm256_movemask_epi8(critical) as u32).trailing_zeros() as usize
+        });
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn encode_data_sse2(data: &[u8], line_len: usize, out: &mut Vec<u8>) {
+    use std::arch::x86_64::*;
+
+    // SAFETY: SSE2 is baseline on x86_64. Each call receives 16 valid bytes per
+    // buffer, stores all 16 shifted bytes, and returns their clean prefix length.
+    unsafe {
+        encode_data_with::<16>(data, line_len, out, |src, dst| {
+            let shifted = _mm_add_epi8(_mm_loadu_si128(src.cast()), _mm_set1_epi8(42));
+            let nul = _mm_cmpeq_epi8(shifted, _mm_setzero_si128());
+            let lf = _mm_cmpeq_epi8(shifted, _mm_set1_epi8(0x0A));
+            let cr = _mm_cmpeq_epi8(shifted, _mm_set1_epi8(0x0D));
+            let equals = _mm_cmpeq_epi8(shifted, _mm_set1_epi8(b'=' as i8));
+            let critical = _mm_or_si128(_mm_or_si128(nul, lf), _mm_or_si128(cr, equals));
+            _mm_storeu_si128(dst.cast(), shifted);
+            (_mm_movemask_epi8(critical) as u16).trailing_zeros() as usize
+        });
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn encode_data_neon(data: &[u8], line_len: usize, out: &mut Vec<u8>) {
+    use std::arch::aarch64::*;
+
+    const LANES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    // SAFETY: NEON is baseline on aarch64. Each call receives 16 valid bytes per
+    // buffer, stores all 16 shifted bytes, and returns their clean prefix length.
+    unsafe {
+        encode_data_with::<16>(data, line_len, out, |src, dst| {
+            let shifted = vaddq_u8(vld1q_u8(src), vdupq_n_u8(42));
+            let nul = vceqzq_u8(shifted);
+            let lf = vceqq_u8(shifted, vdupq_n_u8(0x0A));
+            let cr = vceqq_u8(shifted, vdupq_n_u8(0x0D));
+            let equals = vceqq_u8(shifted, vdupq_n_u8(b'='));
+            let critical = vorrq_u8(vorrq_u8(nul, lf), vorrq_u8(cr, equals));
+            vst1q_u8(dst, shifted);
+            // Replace noncritical lane indices with 255 and find the first hit.
+            usize::from(vminvq_u8(vornq_u8(vld1q_u8(LANES.as_ptr()), critical))).min(16)
+        });
+    }
+}
+
+#[cfg(test)]
+fn encode_data_reference(data: &[u8], line_len: usize, out: &mut Vec<u8>) {
     let mut col = 0usize;
     let last = data.len().saturating_sub(1);
     for (i, &b) in data.iter().enumerate() {
@@ -342,6 +535,118 @@ fn decode_part_inner(body: &[u8], check_metadata: bool) -> Result<DecodedPart, Y
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LINE_LENGTHS: [usize; 8] = [1, 2, 3, 16, 32, 64, 128, 256];
+
+    fn random_data(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9u32;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect()
+    }
+
+    fn assert_data_matches_reference(data: &[u8], line_len: usize) {
+        let mut expected = b"prefix".to_vec();
+        encode_data_reference(data, line_len, &mut expected);
+
+        let check = |name, encode: fn(&[u8], usize, &mut Vec<u8>)| {
+            let mut actual = b"prefix".to_vec();
+            encode(data, line_len, &mut actual);
+            assert!(
+                actual == expected,
+                "{name} output differs for {} input bytes at line length {line_len}",
+                data.len(),
+            );
+        };
+        check("dispatch", encode_data);
+        check("scalar", encode_data_scalar);
+        #[cfg(target_arch = "x86_64")]
+        {
+            check("SSE2", encode_data_sse2);
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: Runtime detection guarantees AVX2 support.
+                check("AVX2", |data, line_len, out| unsafe {
+                    encode_data_avx2(data, line_len, out);
+                });
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        check("NEON", encode_data_neon);
+    }
+
+    #[test]
+    fn data_matches_reference_at_input_and_line_boundaries() {
+        let data = random_data(716_800);
+        for line_len in LINE_LENGTHS
+            .into_iter()
+            .chain([0, 17, 18, 33, 34, usize::MAX])
+        {
+            for len in [
+                0, 1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 126, 127, 128, 129, 255, 256, 1024,
+                4097, 716_800,
+            ] {
+                assert_data_matches_reference(&data[..len], line_len);
+            }
+        }
+    }
+
+    #[test]
+    fn data_matches_reference_for_all_values_at_every_column() {
+        for line_len in LINE_LENGTHS {
+            for col in 0..line_len {
+                let mut data = vec![0; col];
+                data.extend((0..=255u8).cycle().take(3 * 256));
+                assert_data_matches_reference(&data, line_len);
+
+                // The unescaped prefix places each test value at exactly col.
+                let mut data = vec![0; 2 * line_len];
+                for byte in 0..=255u8 {
+                    data[col] = byte;
+                    assert_data_matches_reference(&data, line_len);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn data_matches_reference_for_dense_escapes() {
+        let shifted = [0x00u8, 0x0A, 0x0D, b'=', b' ', b'\t', b'.'];
+        let critical = shifted.map(|byte| byte.wrapping_sub(42));
+        for line_len in LINE_LENGTHS {
+            for &byte in &critical {
+                assert_data_matches_reference(&vec![byte; 4097], line_len);
+            }
+            for col in 0..line_len {
+                let mut data = vec![0; col];
+                data.extend(critical.into_iter().cycle().take(3 * line_len));
+                assert_data_matches_reference(&data, line_len);
+                for &last in &critical {
+                    let mut data = vec![0; col];
+                    data.push(last);
+                    assert_data_matches_reference(&data, line_len);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_part_matches_reference_and_roundtrips() {
+        let data = random_data(716_800);
+        let mut article = Vec::new();
+        encode_part(&data, &hdr("random.bin", data.len()), &mut article).unwrap();
+        assert_eq!(decode_part(&article).unwrap().data, data);
+
+        let body = article.splitn(3, |&byte| byte == b'\n').nth(2).unwrap();
+        let end = body.windows(8).rposition(|w| w == b"\r\n=yend ").unwrap() + 2;
+        let mut expected = Vec::new();
+        encode_data_reference(&data, DEFAULT_LINE_LEN, &mut expected);
+        assert_eq!(body[..end], expected);
+    }
 
     fn hdr(name: &str, data_len: usize) -> PartHeader<'_> {
         PartHeader {
