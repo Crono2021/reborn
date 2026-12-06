@@ -322,7 +322,7 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 | 6. Búsqueda | catálogo interno + Newznab **Simulado**; validación real **Bloqueado** (sin indexador, no bloquea el MVP) |
 | 7. Escritorio (Tauri) | **Implementado**: asistente, inicio, transferencias, NZB, colaborar, ajustes, bandeja, es/en; UI verificada en navegador con IPC simulado; `.app` de macOS compilado y arrancado |
 | 8. Panel admin | **Implementado** y verificado en navegador contra el coordinador real local (login, importación, tokens, móvil) |
-| 9. Seguridad/distribución | gitleaks (hook + CI), cargo-deny OK, workflows de CI **Implementado**; imágenes Docker coordinador/worker **construidas** y coordinador **probado con compose** (healthy, no root, sólo lectura, panel embebido, ~4 MB RAM); DMG local falló por permisos de automatización de Finder (CI lo genera) |
+| 9. Seguridad/distribución | gitleaks (hook + CI), cargo-deny OK, workflows de CI **Implementado**; imágenes Docker coordinador/worker **construidas** y coordinador **probado con compose** (healthy, no root, sólo lectura, panel embebido, ~4 MB RAM); imagen del worker **publicada** en Docker Hub como `reborndocker/reborn-worker` (amd64/arm64, workflow `docker.yml`; primera publicación `edge` el 2026-12-07: `--version` y `--help` en ambas arquitecturas, usuario `nonroot`, sin alta termina con «not joined to a coordinator»; sin probar con coordinador real); DMG local falló por permisos de automatización de Finder (CI lo genera) |
 | Compatibilidad NZB | **Probado con clientes reales** (SABnzbd 5.1.3, NZBGet 26.3) contra NNTP simulado: SHA-256 idéntico en todos los casos; limitación documentada de NZBGet con varios archivos del mismo tipo y nombres aleatorios (docs/compatibility.md) |
 | 10. Validación final | **Bloqueado**: requiere credenciales reales y autorización de publicación |
 
@@ -560,13 +560,9 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 
 ## Pendiente (sin bloqueo)
 
-- Imágenes Docker multiarch (amd64/arm64) en Docker Hub: workflow
-  `.github/workflows/docker.yml` para el worker (aquí) y el coordinador
-  (sl13-dev/reborn-coordinator), en ramas `ci/docker-multiarch` y PRs en
-  borrador. **Pendiente**: crear el namespace y un token en Docker Hub,
-  configurar `vars.DOCKERHUB_NAMESPACE` y `secrets.DOCKERHUB_USERNAME`/
-  `DOCKERHUB_TOKEN`, lanzar una ejecución manual con `push` y probar ambas
-  arquitecturas. No se ha ejecutado nunca.
+- Imagen Docker multiarch del **coordinador** en Docker Hub: workflow en
+  sl13-dev/reborn-coordinator#3 (borrador). Aparcada: por ahora sólo se publica
+  la del worker.
 - Verificación completa de coincidencias descargando en streaming desde la UI
   del coordinador (hoy: la confirmación exige un SHA-256 verificado manualmente).
 - Actualizaciones automáticas firmadas (estructura de Tauri preparada,

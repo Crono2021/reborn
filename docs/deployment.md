@@ -13,6 +13,12 @@ la imagen son argumentos de `reborn`; no añadas otro `reborn`. `REBORN_HOME`
 ya apunta a `/data`, donde el volumen conserva `worker.json` y cualquier
 `coordinator.token` generado durante el alta.
 
+La imagen está publicada en Docker Hub para amd64 y arm64 como
+`reborndocker/reborn-worker` (etiquetas `X.Y.Z`, `X.Y` y `latest` en cada
+versión; `edge` y `sha-<commit>` en publicaciones manuales). Para usarla en vez
+de compilarla, haz `docker pull reborndocker/reborn-worker:latest` y sustituye
+`reborn-worker` por ese nombre en los comandos de abajo.
+
 ```sh
 docker build -f deploy/Dockerfile --target worker -t reborn-worker .
 docker volume create reborn-worker
