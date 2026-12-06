@@ -77,6 +77,49 @@ docker compose logs -f
 Sal de los logs con Ctrl-C; el worker sigue funcionando y vuelve a arrancar
 solo si se reinicia el equipo.
 
+## Interfaz web (opcional)
+
+Si prefieres ver y controlar el worker desde el navegador (transferencias,
+pausar, límites, horarios…), puedes arrancarlo en modo web. Hace el mismo
+trabajo que el worker y además sirve la interfaz, así que lo **sustituye**:
+no hace falta arrancar los dos.
+
+Haz antes los pasos 1 a 4. Luego, en la misma carpeta:
+
+```sh
+curl -fsSLo compose.web.yaml https://raw.githubusercontent.com/sl13-dev/reborn/main/deploy/compose.worker-web.yaml
+printf 'Contraseña para la web: '; IFS= read -rs v && printf '%s' "$v" > secrets/web-password; unset v; echo
+chmod 644 secrets/web-password
+echo 'COMPOSE_FILE=compose.yaml:compose.web.yaml' >> .env
+docker compose up -d
+```
+
+La línea de `.env` hace que todos los comandos `docker compose` de esta
+carpeta usen también `compose.web.yaml`, así que el resto de la guía sirve
+igual. Abre **http://localhost:8484** y entra con esa contraseña.
+
+**Desde otro equipo** (por ejemplo, si el worker está en un NAS o un
+servidor): la web sólo escucha en ese equipo, por seguridad. Desde tu
+portátil, abre un túnel SSH y deja esa terminal abierta mientras la usas:
+
+```sh
+ssh -L 8484:localhost:8484 usuario@ip-del-servidor
+```
+
+y abre **http://localhost:8484** en el portátil. Si el puerto 8484 ya está
+ocupado, añade `REBORN_WEB_PORT=8585` (u otro) al `.env`, vuelve a hacer
+`docker compose up -d` y usa ese número en la URL y en el túnel. Para
+publicarla en internet con HTTPS hace falta un proxy inverso; consulta
+[Despliegue](deployment.md#interfaz-web-opcional-del-worker).
+
+El asistente de la web no puede guardar claves dentro de Docker: muestra la
+variable de la que lee cada una (por ejemplo `REBORN_USENET_DESTINO_PASSWORD_FILE`)
+y las toma de los archivos de `secrets/`. Si cambias uno, pulsa «Volver a
+comprobar». El alta en el coordinador se sigue haciendo con el paso 4.
+
+Para volver al modo sin web, borra la línea `COMPOSE_FILE` de `.env` y haz
+`docker compose up -d`.
+
 ## Mantenimiento
 
 | Para | Comando |
@@ -106,6 +149,7 @@ Por defecto se usa la etiqueta `edge`. Para fijar una versión, crea junto a
 | `Usenet: ✗ not configured` | Repite el paso 3; `setup usenet` debe terminar sin error |
 | `permission denied` al leer `/run/secrets/…` | Ejecuta `chmod 644 secrets/*` |
 | `network error` en `setup usenet` | Revisa el servidor y el puerto (563 con TLS por defecto) |
+| `invalid Host or Origin` en la web | Entra por `http://localhost:PUERTO` (con el túnel SSH si es otro equipo), no por la IP ni por otro nombre |
 
 Para la interfaz web opcional del worker y otras formas de desplegarlo, consulta
 [Despliegue](deployment.md#worker-sin-escritorio-nasservidor).
