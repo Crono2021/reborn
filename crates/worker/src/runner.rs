@@ -24,7 +24,7 @@ const NZBINDEX_DOWNLOAD: &str = "https://nzbindex.com/download/";
 
 /// True for links resolved through an NZB index (fetched from Usenet) rather
 /// than through AllDebrid.
-fn is_nzb_index_link(link: &str) -> bool {
+pub(crate) fn is_nzb_index_link(link: &str) -> bool {
     reborn_provider_alldebrid::normalize_link(link)
         .as_deref()
         .is_some_and(|url| url.starts_with(NZBINDEX_DOWNLOAD))

@@ -420,6 +420,7 @@ ALTER TABLE workers ADD COLUMN source_account TEXT;
 CREATE TABLE job_unavailable_reports (
     job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
     account TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
     reported_at INTEGER NOT NULL,
     PRIMARY KEY (job_id, account)
 );
@@ -2343,7 +2344,14 @@ impl Store {
                     },
                 )
                 .optional()?;
-            if let Some((assignment_id, job_id, attempt, link, replica_generation, assigned_at)) = a
+            if let Some((
+                assignment_id,
+                job_id,
+                attempt,
+                link,
+                replica_generation,
+                _first_assigned,
+            )) = a
             {
                 let lease_token = format!("lse_{}", random_token());
                 let expires = now + self.settings.lease_secs;
@@ -2371,7 +2379,10 @@ impl Store {
                         lease_token,
                         attempt: attempt as u32,
                         link,
-                        assigned_at,
+                        // The worker derives the lease length from
+                        // `lease_expires_at - assigned_at`: report when this
+                        // lease was granted, not when the job first started.
+                        assigned_at: now,
                         lease_expires_at: expires,
                         heartbeat_interval_secs: self.settings.heartbeat_secs,
                         replica_generation: replica_generation as u32,
@@ -3065,6 +3076,25 @@ impl Store {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let job = Self::check_lease(&tx, worker_id, &req.assignment_id, &req.lease_token, now)?;
+        if req.release {
+            // A prepared job handed back before it started (worker stopping,
+            // pausing or updating): requeue it and give back the attempt the
+            // claim spent, so shutdowns never exhaust a job's budget.
+            tx.execute(
+                "UPDATE assignments SET state = 'released', ended_at = ?2 WHERE id = ?1",
+                params![req.assignment_id, now],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET attempts = MAX(attempts - 1, 0),
+                    state = CASE WHEN attempts - 1 <= 0 THEN 'pending' ELSE 'retrying' END,
+                    worker_id = NULL, updated_at = ?2
+                 WHERE id = ?1 AND state IN ('assigned','running')",
+                params![job, now],
+            )?;
+            Self::event(&tx, now, Some(&job), Some(worker_id), "released", None);
+            tx.commit()?;
+            return Ok(());
+        }
         let err = reborn_core::redact(&req.error)
             .chars()
             .take(500)
@@ -3095,17 +3125,21 @@ impl Store {
                 worker_id,
             );
             tx.execute(
-                "INSERT INTO job_unavailable_reports (job_id, account, reported_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT (job_id, account) DO UPDATE SET reported_at = excluded.reported_at",
-                params![job, account, now],
+                "INSERT INTO job_unavailable_reports (job_id, account, worker_id, reported_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (job_id, account) DO UPDATE
+                 SET worker_id = excluded.worker_id, reported_at = excluded.reported_at",
+                params![job, account, worker_id, now],
             )?;
-            let accounts: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM job_unavailable_reports WHERE job_id = ?1",
+            let (accounts, workers): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT worker_id)
+                 FROM job_unavailable_reports WHERE job_id = ?1",
                 [&job],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            confirmed_down = accounts >= UNAVAILABLE_CONFIRMATIONS;
+            // The fingerprint is the worker's word: a single enrolled worker
+            // (e.g. after rotating its key) never gives a link up alone.
+            confirmed_down = accounts >= UNAVAILABLE_CONFIRMATIONS && workers >= 2;
             if accounts >= 2 {
                 // `base` is already clamped to MAX_RETRY_AFTER_SECS, which
                 // exceeds the last-check delay.

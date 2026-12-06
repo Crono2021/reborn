@@ -696,9 +696,13 @@ impl AllDebridProvider {
                 error: None,
                 ..info
             }),
-            Err(_) => Err(infos_err
+            // The unlock confirms the link is down: the infos error stands.
+            Err(SourceError::Unavailable(_)) => Err(infos_err
                 .as_ref()
                 .map_or_else(|| SourceError::Unavailable("link down".into()), map_error)),
+            // Anything else (rate limit, account, network) says nothing about
+            // the link: report that instead of a dead link.
+            Err(e) => Err(e),
         }
     }
 

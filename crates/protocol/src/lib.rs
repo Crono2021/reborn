@@ -498,6 +498,11 @@ pub struct FailRequest {
     /// down is re-checked by a different account before it is given up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_account: Option<String>,
+    /// The assignment was never started (a prepared job handed back on
+    /// shutdown/pause): requeue it without spending an attempt. Older
+    /// coordinators ignore the flag and treat it as a retryable failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub release: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

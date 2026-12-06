@@ -14,7 +14,7 @@ use crate::secrets::names;
 use reborn_core::{ByteRate, Secret};
 use reborn_protocol as proto;
 use reborn_providers::SourceError;
-use reborn_transfer::TransferControl;
+use reborn_transfer::{TransferControl, TransferError};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -663,24 +663,30 @@ pub async fn run_loop_with_updates(
     // background while the previous job finishes uploading.
     let mut prefetched: Option<Prefetched> = None;
     let completions = Arc::new(Completions::new());
-    run_inner(
+    let exit = run_inner(
         ctx,
         client,
         stop,
         timing,
         current,
         updates,
-        completions,
+        Arc::clone(&completions),
         &mut last_claim_woken,
         &mut prefetched,
     )
-    .await
+    .await;
+    // Error exits (revoked credentials, account problems) still deliver the
+    // results already produced.
+    completions.wait_idle(Some(Duration::from_secs(60))).await;
+    exit
 }
 
 /// State for one job claimed with `prefetch: true` and resolved in the
 /// background while the previous job finishes uploading.
 struct Prefetched {
     assignment: proto::Assignment,
+    /// Last confirmed lease deadline, carried over to the run.
+    lease: LeaseClock,
     /// `None` for NZB-index links (resolved through Usenet at run time).
     resolved: Option<reborn_providers::ResolvedLink>,
     resolved_at: std::time::Instant,
@@ -695,16 +701,25 @@ struct Prefetched {
 /// Hands a prepared-but-unstarted assignment back to the queue (the worker
 /// is stopping, parking or paused) so it does not sit leased until expiry.
 async fn release_prefetched(client: &CoordinatorClient, prefetched: &mut Option<Prefetched>) {
-    let Some(p) = prefetched.take() else { return };
-    tracing::info!(job = %p.assignment.job_id, "releasing prefetched assignment");
+    if let Some(p) = prefetched.take() {
+        // Stop renewing before handing it back.
+        drop(p.heartbeats);
+        release_assignment(client, &p.assignment).await;
+    }
+}
+
+/// Requeues an assignment that never started, without spending an attempt.
+async fn release_assignment(client: &CoordinatorClient, a: &proto::Assignment) {
+    tracing::info!(job = %a.job_id, "releasing prepared assignment");
     let _ = client
         .fail(&proto::FailRequest {
-            assignment_id: p.assignment.assignment_id,
-            lease_token: p.assignment.lease_token,
+            assignment_id: a.assignment_id.clone(),
+            lease_token: a.lease_token.clone(),
             error: "released before start: worker not available".into(),
             retryable: true,
             retry_after_secs: None,
             source_account: None,
+            release: true,
         })
         .await;
 }
@@ -717,14 +732,18 @@ fn fail_request(ctx: &WorkerContext, a: &proto::Assignment, e: &WorkerError) -> 
     // asking again now just burns the worker's time. Expired AllDebrid
     // generation/delayed ids share the class but only need a fresh resolve,
     // so they keep the immediate retry.
-    let retry_after_secs = match e {
+    // Only hoster links: an NZB index answering "unavailable" (e.g. 403) is
+    // not a dead hoster link. The link may also die mid-transfer, when a
+    // download URL is unlocked again.
+    let unavailable = match e {
         WorkerError::Source(SourceError::Unavailable(m))
-            if !m.starts_with("DELAYED_INVALID_ID") && !m.starts_with("STREAM_INVALID_GEN_ID") =>
-        {
-            Some(UNAVAILABLE_RETRY_SECS)
-        }
+        | WorkerError::Transfer(TransferError::Source(SourceError::Unavailable(m))) => Some(m),
         _ => None,
     };
+    let retry_after_secs = unavailable
+        .filter(|m| !m.starts_with("DELAYED_INVALID_ID") && !m.starts_with("STREAM_INVALID_GEN_ID"))
+        .filter(|_| !crate::runner::is_nzb_index_link(&a.link))
+        .map(|_| UNAVAILABLE_RETRY_SECS);
     proto::FailRequest {
         assignment_id: a.assignment_id.clone(),
         lease_token: a.lease_token.clone(),
@@ -732,6 +751,7 @@ fn fail_request(ctx: &WorkerContext, a: &proto::Assignment, e: &WorkerError) -> 
         retryable,
         retry_after_secs,
         source_account: retry_after_secs.and_then(|_| ctx.source_account()),
+        release: false,
     }
 }
 
@@ -756,7 +776,7 @@ async fn run_inner(
         if stop.is_cancelled() {
             release_prefetched(&client, prefetched).await;
             ctx.nntp_pool.close_all().await;
-            completions.wait_idle().await;
+            completions.wait_idle(Some(Duration::from_secs(60))).await;
             let _ = client
                 .status(proto::WorkerStatus::Paused, Some("worker stopped".into()))
                 .await;
@@ -768,8 +788,10 @@ async fn run_inner(
             .is_some_and(|flag| flag.load(Ordering::Acquire))
         {
             // A verified update is staged: park safely without claiming
-            // another job so the updater restarts immediately.
+            // another job so the updater restarts immediately (results
+            // already produced are delivered first).
             release_prefetched(&client, prefetched).await;
+            completions.wait_idle(None).await;
             ctx.nntp_pool.close_all().await;
             let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(Duration::from_secs(1), &stop).await;
@@ -790,6 +812,7 @@ async fn run_inner(
         if let Some(p) = prefetched.take() {
             let Prefetched {
                 assignment,
+                lease,
                 resolved,
                 resolved_at,
                 accepts_par2,
@@ -812,6 +835,7 @@ async fn run_inner(
                 &ctx,
                 &client,
                 assignment,
+                lease,
                 resolved,
                 control,
                 stop_reason,
@@ -828,7 +852,7 @@ async fn run_inner(
         // would look like a restart to the coordinator (an active
         // assignment), so wait for pending submissions first. The pipelined
         // path (prefetch) never gets here between jobs.
-        completions.wait_idle().await;
+        completions.wait_idle(None).await;
         let (nzb, hoster) = ctx.source_capabilities();
         let claim = match client.claim(nzb, hoster, false, ctx.source_account()).await {
             Ok(c) => {
@@ -891,10 +915,12 @@ async fn run_inner(
             continue;
         };
         tracing::info!(job = %a.job_id, attempt = a.attempt, "assignment received");
+        let lease = lease_clock(&a);
         *prefetched = run_one(
             &ctx,
             &client,
             a,
+            lease,
             None,
             TransferControl::new(),
             Arc::new(std::sync::Mutex::new(None::<proto::StopReason>)),
@@ -916,6 +942,7 @@ async fn run_one(
     ctx: &Arc<WorkerContext>,
     client: &Arc<CoordinatorClient>,
     a: proto::Assignment,
+    lease: LeaseClock,
     pre_resolved: Option<reborn_providers::ResolvedLink>,
     control: TransferControl,
     stop_reason: Arc<std::sync::Mutex<Option<proto::StopReason>>>,
@@ -937,6 +964,7 @@ async fn run_one(
     let hb = spawn_heartbeats(
         Arc::clone(client),
         a.clone(),
+        lease,
         Arc::clone(&observer),
         control.clone(),
         Arc::clone(&stop_reason),
@@ -958,6 +986,7 @@ async fn run_one(
             lease_token: a.lease_token.clone(),
             control: control.clone(),
             stop_reason: Arc::clone(&stop_reason),
+            completions: Arc::clone(completions),
         });
     // While the current job uploads, prepare the next one (bounded to one
     // extra assignment; only its link is resolved — no Usenet sockets).
@@ -1073,6 +1102,7 @@ async fn run_one(
                     Arc::clone(client),
                     req,
                     r.nzb_path.clone(),
+                    (ctx.store.clone(), r.job_id.clone()),
                     timing,
                     stop.clone(),
                 )
@@ -1141,9 +1171,11 @@ async fn prefetch_next(
         tracing::info!(job = %a.job_id, attempt = a.attempt, "prefetching next assignment");
         let control = TransferControl::new();
         let stop_reason = Arc::new(std::sync::Mutex::new(None::<proto::StopReason>));
+        let lease = lease_clock(&a);
         let heartbeats = AbortOnDrop(spawn_heartbeats(
             Arc::clone(client),
             a.clone(),
+            Arc::clone(&lease),
             Arc::new(RunObserver::default()),
             control.clone(),
             Arc::clone(&stop_reason),
@@ -1154,14 +1186,18 @@ async fn prefetch_next(
         // AllDebrid unlock only; NZB-index links have nothing to prepare.
         let resolved = tokio::select! {
             r = ctx.resolve_for_prefetch(&a.link, 5) => r,
-            // Stopping: keep nothing; the lease expires (or the restarted
-            // worker is handed its older, in-progress job first).
-            _ = stop.cancelled() => return None,
+            // Stopping: hand the job back without spending an attempt.
+            _ = stop.cancelled() => {
+                drop(heartbeats);
+                release_assignment(client, &a).await;
+                return None;
+            }
         };
         match resolved {
             Ok(resolved) => {
                 return Some(Prefetched {
                     assignment: a,
+                    lease,
                     resolved,
                     resolved_at: std::time::Instant::now(),
                     accepts_par2: claim.accepts_par2_companions,
@@ -1174,16 +1210,7 @@ async fn prefetch_next(
                 // Our AllDebrid account is the problem, not the link: give the
                 // job back untouched and let the inline run surface the error.
                 drop(heartbeats);
-                let _ = client
-                    .fail(&proto::FailRequest {
-                        assignment_id: a.assignment_id.clone(),
-                        lease_token: a.lease_token.clone(),
-                        error: reborn_core::redact(&e.to_string()),
-                        retryable: true,
-                        retry_after_secs: None,
-                        source_account: None,
-                    })
-                    .await;
+                release_assignment(client, &a).await;
                 return None;
             }
             Err(e) => {
@@ -1226,6 +1253,7 @@ impl Completions {
         client: Arc<CoordinatorClient>,
         req: proto::CompleteRequest,
         nzb_path: std::path::PathBuf,
+        delivered: (reborn_transfer::CheckpointStore, String),
         timing: LoopTiming,
         stop: CancellationToken,
     ) {
@@ -1241,6 +1269,13 @@ impl Completions {
                 match client.complete(&req).await {
                     Ok(()) => {
                         sent = true;
+                        // Accepted: the local checkpoint may now be pruned
+                        // at the short retention.
+                        let (store, job) = delivered;
+                        let now = reborn_core::now_unix();
+                        if let Err(e) = store.run(move |s| s.mark_job_delivered(&job, now)).await {
+                            tracing::debug!(error = %e, "could not mark the job delivered");
+                        }
                         break;
                     }
                     Err(CoordError::Unauthorized) => break,
@@ -1259,13 +1294,26 @@ impl Completions {
         pending.push(handle);
     }
 
-    /// Awaits all pending submissions (with an overall timeout). Used on
-    /// graceful shutdown so no result is lost, and before a plain claim.
-    async fn wait_idle(&self) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        let handles: Vec<_> = self.pending.lock().await.drain(..).collect();
-        for h in handles {
-            let _ = tokio::time::timeout_at(deadline, h).await;
+    /// Awaits every pending submission, up to `limit` overall (shutdown).
+    /// Without a limit (before a plain claim or a duplicate check) it waits
+    /// for each to finish its retries: a claim must not race a result still
+    /// in flight, or the coordinator would see an active assignment.
+    async fn wait_idle(&self, limit: Option<Duration>) {
+        let mut pending = self.pending.lock().await;
+        match limit {
+            None => {
+                for h in pending.iter_mut() {
+                    let _ = h.await;
+                }
+                pending.clear();
+            }
+            Some(limit) => {
+                let deadline = tokio::time::Instant::now() + limit;
+                for h in pending.iter_mut() {
+                    let _ = tokio::time::timeout_at(deadline, h).await;
+                }
+                pending.retain(|h| !h.is_finished());
+            }
         }
     }
 }
@@ -1277,6 +1325,9 @@ struct CoordinatorDuplicateChecker {
     lease_token: String,
     control: TransferControl,
     stop_reason: Arc<std::sync::Mutex<Option<proto::StopReason>>>,
+    /// Results of previous jobs still being submitted: the catalog must
+    /// know them before this job asks whether its files are duplicates.
+    completions: Arc<Completions>,
 }
 
 #[async_trait::async_trait]
@@ -1285,6 +1336,7 @@ impl crate::runner::DuplicateChecker for CoordinatorDuplicateChecker {
         if inputs.is_empty() || self.control.is_cancelled() {
             return false;
         }
+        self.completions.wait_idle(None).await;
         // Phase 1: check exact sizes only (0 source bytes downloaded).
         let phase1 = proto::DuplicateCheckRequest {
             assignment_id: self.assignment_id.clone(),
@@ -1399,10 +1451,27 @@ fn spawn_overview_poller(
     })
 }
 
+/// The last confirmed lease deadline on the local monotonic clock.
+type LeaseClock = Arc<std::sync::Mutex<std::time::Instant>>;
+
+/// Lease length as granted by the coordinator.
+fn lease_len(a: &proto::Assignment) -> Duration {
+    Duration::from_secs((a.lease_expires_at - a.assigned_at).max(1) as u64)
+}
+
+/// A fresh lease clock for an assignment just received (its lease was
+/// granted no later than now).
+fn lease_clock(a: &proto::Assignment) -> LeaseClock {
+    Arc::new(std::sync::Mutex::new(
+        std::time::Instant::now() + lease_len(a),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_heartbeats(
     client: Arc<CoordinatorClient>,
     a: proto::Assignment,
+    lease: LeaseClock,
     observer: Arc<RunObserver>,
     control: TransferControl,
     reason: Arc<std::sync::Mutex<Option<proto::StopReason>>>,
@@ -1416,9 +1485,11 @@ fn spawn_heartbeats(
         // Lease length as granted by the coordinator; the deadline is tracked
         // on the local monotonic clock (no comparison between machine clocks)
         // and measured from when each successful renewal was *sent*.
-        let lease_len = Duration::from_secs((a.lease_expires_at - a.assigned_at).max(1) as u64);
+        let lease_len = lease_len(&a);
         let margin = (lease_len / 10).max(Duration::from_secs(1));
-        let mut deadline = std::time::Instant::now() + lease_len;
+        // Shared with whoever held this lease before (a prefetch hands its
+        // last confirmed deadline over to the run), never restarted.
+        let deadline = || *lease.lock().unwrap();
         let lose = |why: &str| {
             tracing::warn!(reason = why, "lease cannot be confirmed; stopping posts");
             *reason.lock().unwrap() = Some(proto::StopReason::LeaseLost);
@@ -1434,7 +1505,7 @@ fn spawn_heartbeats(
             } else {
                 interval
             };
-            let until_unsafe = deadline
+            let until_unsafe = deadline()
                 .saturating_duration_since(std::time::Instant::now())
                 .saturating_sub(margin);
             tokio::select! {
@@ -1443,7 +1514,7 @@ fn spawn_heartbeats(
             }
             first_beat = false;
             let sent = std::time::Instant::now();
-            let remaining = deadline
+            let remaining = deadline()
                 .saturating_duration_since(sent)
                 .saturating_sub(margin);
             if remaining.is_zero() {
@@ -1494,7 +1565,7 @@ fn spawn_heartbeats(
                 // Renewals grant the same lease length from the server's
                 // "now", which is after `sent`: a conservative local deadline.
                 Ok(r) => {
-                    deadline = sent + lease_len;
+                    *lease.lock().unwrap() = sent + lease_len;
                     status.coordinator_ok();
                     status.set_lease(Some(r.lease_expires_at));
                 }
@@ -1505,7 +1576,7 @@ fn spawn_heartbeats(
                 }
                 Err(e) => {
                     status.coordinator_failed();
-                    if std::time::Instant::now() + interval + margin >= deadline {
+                    if std::time::Instant::now() + interval + margin >= deadline() {
                         lose(&e.to_string());
                         return;
                     }

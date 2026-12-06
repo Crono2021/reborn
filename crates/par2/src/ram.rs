@@ -26,14 +26,16 @@ pub fn set_total_ram_source(source: fn() -> Option<u64>) -> bool {
     TOTAL_RAM_SOURCE.set(source).is_ok()
 }
 
-/// Detects the total physical RAM of the host.
-/// Linux: `/proc/meminfo` `MemTotal` (kibibytes). Other platforms (or a
-/// missing/unreadable source): `None`, and the caller falls back to the
-/// 128 MiB lower clamp.
+/// Detects the RAM this process may use.
+/// Linux: `/proc/meminfo` `MemTotal`, lowered to the tightest cgroup memory
+/// limit of the process (containers, systemd `MemoryMax=`). Other platforms
+/// (or a missing/unreadable source): `None`, and the caller falls back to
+/// the 128 MiB lower clamp.
 pub fn detect_total_ram() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        read_linux_memtotal()
+        let host = read_linux_memtotal()?;
+        Some(read_linux_cgroup_limit().map_or(host, |limit| limit.min(host)))
     }
     // No sysinfo-style dependency is available in this workspace; keep the
     // conservative 128 MiB default on non-Linux hosts.
@@ -56,6 +58,52 @@ fn read_linux_memtotal() -> Option<u64> {
     Some(kib.saturating_mul(1024))
 }
 
+/// Tightest memory limit over the process's cgroup and its ancestors
+/// (cgroup v2 `memory.max`, or v1 `memory.limit_in_bytes`). `None` when
+/// unlimited or unknown.
+#[cfg(target_os = "linux")]
+fn read_linux_cgroup_limit() -> Option<u64> {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let mut best: Option<u64> = None;
+    let mut keep = |v: Option<u64>| {
+        if let Some(v) = v {
+            best = Some(best.map_or(v, |b| b.min(v)));
+        }
+    };
+    for line in cgroups.lines() {
+        // "hierarchy-id:controllers:path"
+        let mut parts = line.splitn(3, ':');
+        let (Some(_), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (root, file) = if controllers.is_empty() {
+            ("/sys/fs/cgroup".to_string(), "memory.max")
+        } else if controllers.split(',').any(|c| c == "memory") {
+            ("/sys/fs/cgroup/memory".to_string(), "memory.limit_in_bytes")
+        } else {
+            continue;
+        };
+        let mut dir = std::path::PathBuf::from(format!("{root}{path}"));
+        loop {
+            keep(parse_cgroup_limit(
+                &std::fs::read_to_string(dir.join(file)).unwrap_or_default(),
+            ));
+            if dir.as_os_str().len() <= root.len() || !dir.pop() {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// A cgroup memory limit file: `max` (v2) or a huge value (v1) means none.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_cgroup_limit(raw: &str) -> Option<u64> {
+    let v = raw.trim().parse::<u64>().ok()?;
+    (v > 0 && v < (1u64 << 60)).then_some(v)
+}
+
 /// Effective automatic PAR2 RAM budget for this host:
 /// `clamp(total RAM / 16, 128 MiB, 1 GiB)`, or 128 MiB when the total RAM
 /// cannot be detected.
@@ -64,4 +112,30 @@ pub fn default_ram_bytes() -> u64 {
     total
         .map(|t| (t / AUTO_RAM_DIVISOR).clamp(AUTO_RAM_MIN_BYTES, AUTO_RAM_MAX_BYTES))
         .unwrap_or(AUTO_RAM_MIN_BYTES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cgroup_limit_parsing() {
+        assert_eq!(parse_cgroup_limit("536870912\n"), Some(512 << 20));
+        assert_eq!(parse_cgroup_limit("max\n"), None, "v2 unlimited");
+        assert_eq!(
+            parse_cgroup_limit("9223372036854771712"),
+            None,
+            "v1 unlimited"
+        );
+        assert_eq!(parse_cgroup_limit(""), None);
+        assert_eq!(parse_cgroup_limit("0"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detected_ram_never_exceeds_the_host() {
+        if let (Some(host), Some(seen)) = (read_linux_memtotal(), detect_total_ram()) {
+            assert!(seen <= host);
+        }
+    }
 }

@@ -108,7 +108,23 @@ ALTER TABLE files ADD COLUMN sample_hash TEXT;
     r#"
 CREATE INDEX files_status_updated ON files(status, updated_at);
 "#,
+    // Jobs whose result the coordinator accepted: only these are pruned at
+    // the short (completed) retention. A job whose files are all complete
+    // may still be unfinished (stopped between files) or undelivered.
+    r#"
+CREATE TABLE jobs_delivered (
+    job_id TEXT PRIMARY KEY,
+    delivered_at INTEGER NOT NULL
+);
+"#,
 ];
+
+/// Jobs eligible for pruning (`?1`: completed cutoff, `?2`: in-progress
+/// cutoff). Shared by the candidate scan and the per-transaction re-check.
+const PRUNABLE_HAVING: &str = "HAVING (max(f.updated_at) < ?1
+        AND sum(f.status = 'complete') = count(*)
+        AND EXISTS (SELECT 1 FROM jobs_delivered d WHERE d.job_id = f.job_id))
+     OR max(f.updated_at) < ?2";
 
 /// Retention: a job with only `complete` files is pruned once untouched this
 /// long. Completed files may be re-run to rebuild the NZB without re-posting,
@@ -419,12 +435,9 @@ impl CheckpointStore {
             // long on the SQLite write lock.
             let prunable: Vec<String> = {
                 let conn = self.conn.lock().unwrap();
-                let mut st = conn.prepare_cached(
-                    "SELECT f.job_id FROM files f GROUP BY f.job_id
-                     HAVING (max(f.updated_at) < ?1 AND sum(f.status = 'complete') = count(*))
-                         OR max(f.updated_at) < ?2
-                     LIMIT ?3",
-                )?;
+                let mut st = conn.prepare_cached(&format!(
+                    "SELECT f.job_id FROM files f GROUP BY f.job_id {PRUNABLE_HAVING} LIMIT ?3"
+                ))?;
                 st.query_map(
                     params![
                         cutoff_completed,
@@ -439,7 +452,7 @@ impl CheckpointStore {
                 break;
             }
             for job_id in prunable {
-                if self.prune_job(&job_id, &mut stats)? {
+                if self.prune_job(&job_id, cutoff_completed, cutoff_in_progress, &mut stats)? {
                     stats.jobs += 1;
                 }
             }
@@ -457,12 +470,44 @@ impl CheckpointStore {
         Ok(stats)
     }
 
+    /// Records that the coordinator accepted this job's result, making its
+    /// checkpoint eligible for the short retention.
+    pub fn mark_job_delivered(&self, job_id: &str, now_secs: i64) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO jobs_delivered (job_id, delivered_at) VALUES (?1, ?2)
+             ON CONFLICT (job_id) DO UPDATE SET delivered_at = excluded.delivered_at",
+            params![job_id, now_secs],
+        )?;
+        Ok(())
+    }
+
     /// Deletes all rows of one prunable job in transactions of at most
-    /// [`PRUNE_BATCH_ROWS`] rows. Returns `true` if the job is fully gone.
-    fn prune_job(&self, job_id: &str, stats: &mut PruneStats) -> Result<bool, StoreError> {
+    /// [`PRUNE_BATCH_ROWS`] rows. Each transaction re-checks that the job is
+    /// still prunable (a resume may have touched it since the scan). Returns
+    /// `true` if the job is fully gone.
+    fn prune_job(
+        &self,
+        job_id: &str,
+        cutoff_completed: i64,
+        cutoff_in_progress: i64,
+        stats: &mut PruneStats,
+    ) -> Result<bool, StoreError> {
         loop {
             let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let still_prunable = tx
+                .query_row(
+                    &format!(
+                        "SELECT 1 FROM files f WHERE f.job_id = ?3 GROUP BY f.job_id {PRUNABLE_HAVING}"
+                    ),
+                    params![cutoff_completed, cutoff_in_progress, job_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !still_prunable {
+                return Ok(false);
+            }
             let mut budget = PRUNE_BATCH_ROWS;
             // Slice the (usually dominating) segment rows first.
             let segs = tx.execute(
@@ -532,10 +577,9 @@ impl CheckpointStore {
             };
             if files_left == 0 {
                 // The job is fully gone: its identity row can go too.
-                self.conn
-                    .lock()
-                    .unwrap()
-                    .execute("DELETE FROM job_identity WHERE job_id = ?1", [job_id])?;
+                let conn = self.conn.lock().unwrap();
+                conn.execute("DELETE FROM job_identity WHERE job_id = ?1", [job_id])?;
+                conn.execute("DELETE FROM jobs_delivered WHERE job_id = ?1", [job_id])?;
                 return Ok(true);
             }
         }
@@ -1363,6 +1407,7 @@ mod tests {
     fn prune_completed_job_after_retention() {
         let s = CheckpointStore::open_in_memory().unwrap();
         complete_file_simple(&s, "f1");
+        s.mark_job_delivered("j1", 0).unwrap();
         let t = last_update(&s);
         // Younger than the completed cutoff: kept.
         let early = t + PRUNE_COMPLETED_AFTER_SECS as i64;
@@ -1412,10 +1457,48 @@ mod tests {
     }
 
     #[test]
+    fn undelivered_complete_job_keeps_its_checkpoint_until_72h() {
+        // All recorded files complete, but the coordinator never accepted the
+        // job (stopped between files, or the result is still pending): a
+        // resume must find its Message-IDs.
+        let s = CheckpointStore::open_in_memory().unwrap();
+        complete_file_simple(&s, "f1");
+        let t = last_update(&s);
+        assert_eq!(
+            s.prune(t + PRUNE_COMPLETED_AFTER_SECS as i64 + 1)
+                .unwrap()
+                .jobs,
+            0
+        );
+        assert!(s.file("f1").unwrap().is_some());
+        let stats = s
+            .prune(t + PRUNE_IN_PROGRESS_AFTER_SECS as i64 + 1)
+            .unwrap();
+        assert_eq!(stats.jobs, 1);
+        assert_eq!(count(&s, "SELECT count(*) FROM jobs_delivered"), 0);
+    }
+
+    #[test]
+    fn delivered_marker_goes_with_the_job() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        complete_file_simple(&s, "f1");
+        s.mark_job_delivered("j1", 0).unwrap();
+        let t = last_update(&s);
+        assert_eq!(
+            s.prune(t + PRUNE_COMPLETED_AFTER_SECS as i64 + 1)
+                .unwrap()
+                .jobs,
+            1
+        );
+        assert_eq!(count(&s, "SELECT count(*) FROM jobs_delivered"), 0);
+    }
+
+    #[test]
     fn prune_removes_related_rows_and_keeps_other_jobs() {
         let s = CheckpointStore::open_in_memory().unwrap();
         // Job A: complete parent with a PAR2 set and an orphaned segment row.
         complete_file_simple(&s, "fa");
+        s.mark_job_delivered("j1", 0).unwrap();
         s.record_par2_set(
             "fa",
             0,
@@ -1489,6 +1572,9 @@ mod tests {
                 s.complete_file(&fid, "abc").unwrap();
             }
         }
+        for j in 0..12 {
+            s.mark_job_delivered(&format!("j{j}"), 0).unwrap();
+        }
         let now = last_update(&s) + PRUNE_COMPLETED_AFTER_SECS as i64 + 1;
         let stats = s.prune(now).unwrap();
         assert_eq!(stats.jobs, 12);
@@ -1518,6 +1604,7 @@ mod tests {
             s.complete_file(&fid, "abc").unwrap();
         }
         let t = last_update(&s);
+        s.mark_job_delivered("jbig", 0).unwrap();
         let before = p.metadata().unwrap().len();
         let stats = s.prune(t + PRUNE_COMPLETED_AFTER_SECS as i64 + 1).unwrap();
         assert_eq!(stats.jobs, 1);
@@ -1598,8 +1685,9 @@ mod tests {
         assert_eq!(v, "hello");
         // Prune works on the converted DB.
         complete_file_simple(&s, "f1");
+        s.mark_job_delivered("j1", 0).unwrap();
         let stats = s
-            .prune(reborn_core::now_unix() + PRUNE_COMPLETED_AFTER_SECS as i64 + 1)
+            .prune(last_update(&s) + PRUNE_COMPLETED_AFTER_SECS as i64 + 1)
             .unwrap();
         assert_eq!(stats.jobs, 1);
     }

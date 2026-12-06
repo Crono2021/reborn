@@ -237,6 +237,11 @@ fn claim_resumes_the_workers_active_assignment() {
     );
     assert_ne!(resumed.lease_token, a1.lease_token, "lease token rotated");
     assert!(resumed.lease_expires_at > a1.lease_expires_at);
+    // the worker sizes its lease from these two: one lease, not the job's age
+    assert_eq!(
+        resumed.lease_expires_at - resumed.assigned_at,
+        settings().lease_secs
+    );
 
     // Fencing: the old token is rejected everywhere.
     assert!(matches!(
@@ -270,6 +275,7 @@ fn claim_resumes_the_workers_active_assignment() {
                 retryable: true,
                 retry_after_secs: None,
                 source_account: None,
+                release: false,
             },
             T0 + 11
         ),
@@ -335,6 +341,7 @@ fn attempts_are_bounded_and_failures_recorded() {
                 retryable: true,
                 retry_after_secs: None,
                 source_account: None,
+                release: false,
             },
             T0 + i,
         )
@@ -1043,6 +1050,7 @@ fn fail_down(s: &Store, w: &str, a: reborn_protocol::Assignment, account: Option
             retryable: true,
             retry_after_secs: Some(6 * 60 * 60),
             source_account: account.map(str::to_owned),
+            release: false,
         },
         now,
     )
@@ -1092,6 +1100,7 @@ fn unavailable_link_retry_is_delayed_and_bounded() {
             retryable: false,
             retry_after_secs: None,
             source_account: None,
+            release: false,
         },
         T0 + 3,
     )
@@ -1216,6 +1225,7 @@ fn retry_after_is_clamped_and_absent_field_keeps_old_behaviour() {
             retryable: true,
             retry_after_secs: Some(365 * 24 * 60 * 60),
             source_account: None,
+            release: false,
         },
         T0 + 1,
     )
@@ -1245,6 +1255,7 @@ fn retry_after_is_clamped_and_absent_field_keeps_old_behaviour() {
             retryable: true,
             retry_after_secs: None,
             source_account: None,
+            release: false,
         },
         T0 + 2 + MAX_RETRY_AFTER_SECS as i64,
     )
@@ -1273,6 +1284,7 @@ fn retry_after_is_clamped_and_absent_field_keeps_old_behaviour() {
             retryable: false,
             retry_after_secs: Some(6 * 60 * 60),
             source_account: None,
+            release: false,
         },
         T0 + 5 + MAX_RETRY_AFTER_SECS as i64,
     )
@@ -1330,6 +1342,7 @@ fn migration_adds_not_before_to_an_existing_database() {
             retryable: true,
             retry_after_secs: Some(60),
             source_account: None,
+            release: false,
         },
         5,
     )
@@ -1410,4 +1423,116 @@ impl AssignmentOf for ClaimOutcome {
             _ => None,
         }
     }
+}
+
+#[test]
+fn release_requeues_without_spending_an_attempt() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/a", 0, T0).unwrap();
+    let (w, _) = worker(&s, "w");
+    // spend attempts down to the last one (max_attempts = 3)
+    for t in 0..2 {
+        let a = s.claim(&w, T0 + t).unwrap().unwrap().assignment;
+        s.fail(
+            &w,
+            &FailRequest {
+                assignment_id: a.assignment_id,
+                lease_token: a.lease_token,
+                error: "transient".into(),
+                retryable: true,
+                retry_after_secs: None,
+                source_account: None,
+                release: false,
+            },
+            T0 + t,
+        )
+        .unwrap();
+    }
+    let last = s.claim(&w, T0 + 5).unwrap().unwrap().assignment;
+    assert_eq!(last.attempt, 3);
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: last.assignment_id.clone(),
+            lease_token: last.lease_token.clone(),
+            error: "released".into(),
+            retryable: true,
+            retry_after_secs: None,
+            source_account: None,
+            release: true,
+        },
+        T0 + 6,
+    )
+    .unwrap();
+    let j = s.job(&last.job_id).unwrap();
+    assert_eq!(j.state, "retrying", "a release never fails the job");
+    assert_eq!(j.attempts, 2, "the attempt is given back");
+    let again = s.claim(&w, T0 + 7).unwrap().unwrap().assignment;
+    assert_eq!(again.job_id, last.job_id);
+    assert_eq!(again.attempt, 3);
+
+    // a job released on its first attempt is pending again
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/b", 0, T0).unwrap();
+    let (w, _) = worker(&s, "w");
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: a.assignment_id,
+            lease_token: a.lease_token,
+            error: "released".into(),
+            retryable: true,
+            retry_after_secs: None,
+            source_account: None,
+            release: true,
+        },
+        T0 + 1,
+    )
+    .unwrap();
+    let j = s.job(&a.job_id).unwrap();
+    assert_eq!((j.state.as_str(), j.attempts), ("pending", 0));
+}
+
+#[test]
+fn one_worker_rotating_fingerprints_never_gives_a_link_up() {
+    let s = Store::open_in_memory(QueueSettings {
+        max_attempts: 10,
+        ..settings()
+    })
+    .unwrap();
+    s.import_links("https://hoster.example/dead", 0, T0)
+        .unwrap();
+    let (w, _) = worker(&s, "w");
+    let mut t = T0;
+    for acc in [ACC1, ACC2, ACC3] {
+        s.set_worker_source_account(&w, Some(acc)).unwrap();
+        let a = s.claim(&w, t).unwrap().unwrap().assignment;
+        fail_down(&s, &w, a, Some(acc), t);
+        t += MAX_RETRY_AFTER_SECS as i64 + 1;
+    }
+    let j = s.job(&a_job(&s)).unwrap();
+    assert_eq!(j.state, "retrying", "three accounts but one worker: {j:?}");
+}
+
+#[test]
+fn retry_rounds_skip_links_confirmed_unavailable() {
+    let s = Store::open_in_memory(QueueSettings {
+        max_attempts: 3,
+        ..settings()
+    })
+    .unwrap();
+    s.import_links("https://hoster.example/dead", 0, T0)
+        .unwrap();
+    let mut t = T0;
+    for (name, acc) in [("w1", ACC1), ("w2", ACC2), ("w3", ACC3)] {
+        let (w, _) = worker(&s, name);
+        s.set_worker_source_account(&w, Some(acc)).unwrap();
+        let a = s.claim(&w, t).unwrap().unwrap().assignment;
+        fail_down(&s, &w, a, Some(acc), t);
+        t += MAX_RETRY_AFTER_SECS as i64 + 1;
+    }
+    let j = s.job(&a_job(&s)).unwrap();
+    assert_eq!(j.state, "failed");
+    assert_eq!(s.start_retry_round(t + 1_000_000).unwrap(), 0);
 }
