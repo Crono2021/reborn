@@ -560,6 +560,13 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 
 ## Pendiente (sin bloqueo)
 
+- Imágenes Docker multiarch (amd64/arm64) en Docker Hub: workflow
+  `.github/workflows/docker.yml` para el worker (aquí) y el coordinador
+  (sl13-dev/reborn-coordinator), en ramas `ci/docker-multiarch` y PRs en
+  borrador. **Pendiente**: crear el namespace y un token en Docker Hub,
+  configurar `vars.DOCKERHUB_NAMESPACE` y `secrets.DOCKERHUB_USERNAME`/
+  `DOCKERHUB_TOKEN`, lanzar una ejecución manual con `push` y probar ambas
+  arquitecturas. No se ha ejecutado nunca.
 - Verificación completa de coincidencias descargando en streaming desde la UI
   del coordinador (hoy: la confirmación exige un SHA-256 verificado manualmente).
 - Actualizaciones automáticas firmadas (estructura de Tauri preparada,
