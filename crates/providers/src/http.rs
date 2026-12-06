@@ -48,45 +48,30 @@ impl HttpByteSource {
             policy,
         }
     }
-}
 
-fn header_str(h: &reqwest::header::HeaderMap, k: reqwest::header::HeaderName) -> Option<String> {
-    h.get(k).and_then(|v| v.to_str().ok()).map(str::to_string)
-}
-
-/// Parses `bytes START-END/TOTAL`.
-fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
-    let rest = v.trim().strip_prefix("bytes ")?;
-    let (range, total) = rest.split_once('/')?;
-    let (a, b) = range.split_once('-')?;
-    let total = if total == "*" {
-        None
-    } else {
-        Some(total.parse().ok()?)
-    };
-    Some((a.parse().ok()?, b.parse().ok()?, total))
-}
-
-pub fn retry_after_secs(h: &reqwest::header::HeaderMap) -> Option<u64> {
-    // Only the delta-seconds form; HTTP-date is rare from APIs and ignored.
-    header_str(h, RETRY_AFTER)
-        .and_then(|v| v.trim().parse().ok())
-        .map(|s: u64| s.min(3600))
-}
-
-fn net_err(e: reqwest::Error) -> SourceError {
-    // reqwest errors may include the URL: always redact.
-    SourceError::Network(reborn_core::redact(&e.without_url().to_string()))
-}
-
-#[async_trait]
-impl ByteSource for HttpByteSource {
-    async fn open(&self, offset: u64) -> Result<OpenedStream, SourceError> {
+    async fn open_inner(
+        &self,
+        offset: u64,
+        end_exclusive: Option<u64>,
+    ) -> Result<OpenedStream, SourceError> {
+        if let Some(end) = end_exclusive
+            && end <= offset
+        {
+            return Ok(OpenedStream {
+                stream: futures::stream::empty().boxed(),
+                start_offset: offset,
+                validators: Validators::default(),
+                range_supported: true,
+                name_hints: NameHints::default(),
+            });
+        }
         let url = url::Url::parse(self.url.expose())
             .map_err(|_| SourceError::Unexpected("invalid URL".into()))?;
         check_url(&url, self.policy).map_err(|e| SourceError::Blocked(e.to_string()))?;
         let mut req = self.client.get(url);
-        if offset > 0 {
+        if let Some(end) = end_exclusive {
+            req = req.header(RANGE, format!("bytes={offset}-{}", end - 1));
+        } else if offset > 0 {
             req = req.header(RANGE, format!("bytes={offset}-"));
         }
         let resp = req.send().await.map_err(net_err)?;
@@ -157,6 +142,46 @@ impl ByteSource for HttpByteSource {
             range_supported,
             name_hints,
         })
+    }
+}
+
+fn header_str(h: &reqwest::header::HeaderMap, k: reqwest::header::HeaderName) -> Option<String> {
+    h.get(k).and_then(|v| v.to_str().ok()).map(str::to_string)
+}
+
+/// Parses `bytes START-END/TOTAL`.
+fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = v.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (a, b) = range.split_once('-')?;
+    let total = if total == "*" {
+        None
+    } else {
+        Some(total.parse().ok()?)
+    };
+    Some((a.parse().ok()?, b.parse().ok()?, total))
+}
+
+pub fn retry_after_secs(h: &reqwest::header::HeaderMap) -> Option<u64> {
+    // Only the delta-seconds form; HTTP-date is rare from APIs and ignored.
+    header_str(h, RETRY_AFTER)
+        .and_then(|v| v.trim().parse().ok())
+        .map(|s: u64| s.min(3600))
+}
+
+fn net_err(e: reqwest::Error) -> SourceError {
+    // reqwest errors may include the URL: always redact.
+    SourceError::Network(reborn_core::redact(&e.without_url().to_string()))
+}
+
+#[async_trait]
+impl ByteSource for HttpByteSource {
+    async fn open(&self, offset: u64) -> Result<OpenedStream, SourceError> {
+        self.open_inner(offset, None).await
+    }
+
+    async fn open_range(&self, start: u64, end: u64) -> Result<OpenedStream, SourceError> {
+        self.open_inner(start, Some(end)).await
     }
 }
 
@@ -394,5 +419,33 @@ mod tests {
         );
         assert_eq!(parse_content_range("bytes 0-0/*"), Some((0, 0, None)));
         assert_eq!(parse_content_range("items 1-2/3"), None);
+    }
+
+    #[tokio::test]
+    async fn open_range_fetches_exact_bounded_slice() {
+        use std::sync::atomic::Ordering;
+
+        let o = HttpOrigin::start().await;
+        let url = o.add("bounded.bin", FileSpec::new(300_000, 7));
+        let src = local(url);
+
+        // Head slice from 0 still sends an explicit bounded Range header.
+        let head = src.open_range(0, 65_536).await.unwrap();
+        assert_eq!(head.start_offset, 0);
+        assert_eq!(head.validators.size, Some(300_000));
+        assert_eq!(read_all(head).await, synthetic::bytes(7, 0, 65_536));
+        assert_eq!(o.state.range_requests.load(Ordering::Relaxed), 1);
+
+        // Middle slice sends exact [start, end - 1] range.
+        let mid = src.open_range(100_000, 165_536).await.unwrap();
+        assert_eq!(mid.start_offset, 100_000);
+        assert_eq!(read_all(mid).await, synthetic::bytes(7, 100_000, 65_536));
+        assert_eq!(o.state.range_requests.load(Ordering::Relaxed), 2);
+
+        // Empty range issues no HTTP request at all.
+        let empty = src.open_range(10_000, 10_000).await.unwrap();
+        assert_eq!(empty.start_offset, 10_000);
+        assert!(read_all(empty).await.is_empty());
+        assert_eq!(o.state.requests.load(Ordering::Relaxed), 2);
     }
 }
