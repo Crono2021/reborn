@@ -145,6 +145,11 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<UpdateAction>,
     },
+    /// Show or configure allowed hours, days, daily quotas, breaks and total upload cap.
+    Schedule {
+        #[command(subcommand)]
+        what: Option<ScheduleCmd>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -163,6 +168,83 @@ enum UpdateAction {
         #[arg(long)]
         member: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OptionalByteSize(Option<ByteSize>);
+
+impl std::str::FromStr for OptionalByteSize {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("none")
+            || t.eq_ignore_ascii_case("off")
+            || t.eq_ignore_ascii_case("unlimited")
+            || t == "0"
+        {
+            return Ok(Self(None));
+        }
+        let sz: ByteSize = t.parse().map_err(|e| format!("{e}"))?;
+        Ok(Self((sz.0 > 0).then_some(sz)))
+    }
+}
+
+#[derive(Subcommand)]
+enum ScheduleCmd {
+    /// Show current schedule rules, usage counters and availability.
+    Show,
+    /// Update schedule, quotas, total upload cap or breaks.
+    Set {
+        /// Allowed local time range (`HH:MM-HH:MM`, repeatable; may cross midnight).
+        #[arg(long, conflicts_with = "clear_windows")]
+        window: Vec<reborn_worker::schedule::TimeWindow>,
+        /// Allow all hours of the day.
+        #[arg(long)]
+        clear_windows: bool,
+        /// Allowed weekdays (comma-separated: mon,tue,wed,thu,fri,sat,sun).
+        #[arg(long, value_delimiter = ',', conflicts_with = "clear_days")]
+        days: Option<Vec<reborn_worker::schedule::Day>>,
+        /// Allow every day of the week.
+        #[arg(long)]
+        clear_days: bool,
+        /// IANA time zone (e.g. `Europe/Madrid`).
+        #[arg(long, conflicts_with = "clear_timezone")]
+        timezone: Option<String>,
+        /// Use the system time zone.
+        #[arg(long)]
+        clear_timezone: bool,
+        /// Daily upload limit (e.g. `"200 GB"`, or `none` to clear).
+        #[arg(long)]
+        daily_upload: Option<OptionalByteSize>,
+        /// Daily download limit (e.g. `"500 GB"`, or `none` to clear).
+        #[arg(long)]
+        daily_download: Option<OptionalByteSize>,
+        /// Stop after uploading this much since the last reset (e.g. `"2 TB"`, or `none` to clear).
+        #[arg(long)]
+        stop_after_upload: Option<OptionalByteSize>,
+        /// Maximum active minutes per day (`0` to clear).
+        #[arg(long)]
+        max_active_minutes: Option<u32>,
+        /// Break after every job, in minutes (`0` to clear).
+        #[arg(long)]
+        break_after_job: Option<u32>,
+        /// Break after transferring this much (download + upload; e.g. `"50 GB"`, or `none` to clear).
+        #[arg(long)]
+        break_after_bytes: Option<OptionalByteSize>,
+        /// Break after this many minutes of continuous activity (`0` to clear).
+        #[arg(long)]
+        break_after_active: Option<u32>,
+        /// Duration of volume/activity breaks, in minutes (`0` to clear).
+        #[arg(long)]
+        break_minutes: Option<u32>,
+    },
+    /// Reset the total upload counter (`uploaded_since_reset`) back to zero.
+    ResetCap,
+    /// End an active rest break immediately.
+    SkipBreak,
+    /// Remove all schedule, quota, cap and break rules.
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -674,6 +756,161 @@ async fn run(cli: Cli) -> Result<(), String> {
                 "download: {}  upload: {}  buffers: {}",
                 config.limits.download, config.limits.upload, config.limits.buffer_budget
             );
+        }
+        Cmd::Schedule { what } => {
+            use reborn_worker::schedule::{SchedulePolicy, Scheduler};
+            let print_schedule = |cfg: &WorkerConfig, paths: &Paths| {
+                let mut sched = Scheduler::load(cfg.schedule.clone(), &paths.counters_file());
+                let avail = sched.availability_now();
+                let p = &cfg.schedule;
+                let windows = if p.allowed_windows.is_empty() {
+                    "any".to_string()
+                } else {
+                    p.allowed_windows
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let days = if p.allowed_days.is_empty() {
+                    "every day".to_string()
+                } else {
+                    p.allowed_days
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let fmt_sz =
+                    |o: Option<ByteSize>| o.map_or_else(|| "none".to_string(), |b| b.to_string());
+                let fmt_min =
+                    |o: Option<u32>| o.map_or_else(|| "none".to_string(), |m| format!("{m} min"));
+                println!("Windows:           {windows}");
+                println!("Days:              {days}");
+                println!(
+                    "Timezone:          {}",
+                    p.timezone.as_deref().unwrap_or("system")
+                );
+                println!("Daily upload:      {}", fmt_sz(p.daily_upload_limit));
+                println!("Daily download:    {}", fmt_sz(p.daily_download_limit));
+                println!("Stop after upload: {}", fmt_sz(p.stop_after_upload));
+                println!(
+                    "Max active / day:  {}",
+                    fmt_min(p.max_active_minutes_per_day)
+                );
+                println!("Break after job:   {}", fmt_min(p.break_after_job_minutes));
+                println!("Break after bytes: {}", fmt_sz(p.break_after_bytes));
+                println!(
+                    "Break after time:  {}",
+                    fmt_min(p.break_after_active_minutes)
+                );
+                println!("Break length:      {}", fmt_min(p.break_minutes));
+                println!(
+                    "Usage today:       ↑ {}  ↓ {}  active {} min",
+                    ByteSize(sched.counters.uploaded_today),
+                    ByteSize(sched.counters.downloaded_today),
+                    sched.counters.active_secs_today / 60
+                );
+                println!(
+                    "Uploaded (cap):    {}",
+                    ByteSize(sched.counters.uploaded_since_reset)
+                );
+                println!(
+                    "Availability:      {}",
+                    serde_json::to_string(&avail).unwrap()
+                );
+            };
+            match what.unwrap_or(ScheduleCmd::Show) {
+                ScheduleCmd::Show => {
+                    print_schedule(&config, &paths);
+                }
+                ScheduleCmd::Set {
+                    window,
+                    clear_windows,
+                    days,
+                    clear_days,
+                    timezone,
+                    clear_timezone,
+                    daily_upload,
+                    daily_download,
+                    stop_after_upload,
+                    max_active_minutes,
+                    break_after_job,
+                    break_after_bytes,
+                    break_after_active,
+                    break_minutes,
+                } => {
+                    let s = &mut config.schedule;
+                    if clear_windows {
+                        s.allowed_windows.clear();
+                    } else if !window.is_empty() {
+                        s.allowed_windows = window;
+                    }
+                    if clear_days {
+                        s.allowed_days.clear();
+                    } else if let Some(d) = days {
+                        let mut uniq = Vec::with_capacity(d.len());
+                        for day in d {
+                            if !uniq.contains(&day) {
+                                uniq.push(day);
+                            }
+                        }
+                        s.allowed_days = uniq;
+                    }
+                    if clear_timezone {
+                        s.timezone = None;
+                    } else if let Some(tz) = timezone {
+                        s.timezone = Some(tz);
+                    }
+                    if let Some(v) = daily_upload {
+                        s.daily_upload_limit = v.0;
+                    }
+                    if let Some(v) = daily_download {
+                        s.daily_download_limit = v.0;
+                    }
+                    if let Some(v) = stop_after_upload {
+                        s.stop_after_upload = v.0;
+                    }
+                    if let Some(m) = max_active_minutes {
+                        s.max_active_minutes_per_day = (m > 0).then_some(m);
+                    }
+                    if let Some(m) = break_after_job {
+                        s.break_after_job_minutes = (m > 0).then_some(m);
+                    }
+                    if let Some(v) = break_after_bytes {
+                        s.break_after_bytes = v.0;
+                    }
+                    if let Some(m) = break_after_active {
+                        s.break_after_active_minutes = (m > 0).then_some(m);
+                    }
+                    if let Some(m) = break_minutes {
+                        s.break_minutes = (m > 0).then_some(m);
+                    }
+                    config.schedule.validate()?;
+                    config.save(&paths.config_file).map_err(|e| e.to_string())?;
+                    print_schedule(&config, &paths);
+                }
+                ScheduleCmd::ResetCap => {
+                    let counters = paths.counters_file();
+                    let mut sched = Scheduler::load(config.schedule.clone(), &counters);
+                    let prev = sched.counters.uploaded_since_reset;
+                    sched.reset_upload_cap();
+                    sched.save(&counters).map_err(|e| e.to_string())?;
+                    println!("✓ Total upload counter reset (was {}).", ByteSize(prev));
+                }
+                ScheduleCmd::SkipBreak => {
+                    let counters = paths.counters_file();
+                    let mut sched = Scheduler::load(config.schedule.clone(), &counters);
+                    sched.skip_break();
+                    sched.save(&counters).map_err(|e| e.to_string())?;
+                    println!("✓ Active break cleared.");
+                }
+                ScheduleCmd::Clear => {
+                    config.schedule = SchedulePolicy::default();
+                    config.save(&paths.config_file).map_err(|e| e.to_string())?;
+                    println!("✓ Schedule, quota and break rules cleared.");
+                }
+            }
         }
         Cmd::Transfer {
             links,

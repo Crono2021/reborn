@@ -251,12 +251,31 @@ reborn limits --download "20 MB/s" --upload "100 Mbps" --buffer "64 MiB"
 `MB/s` son bytes (1 MB = 1 000 000 B); `Mbps` son bits (100 Mbps = 12,5 MB/s).
 `unlimited` = sin límite.
 
-Horario, días, máximo de subida al día y tope total se configuran desde la
-interfaz (`reborn web` → Ajustes → «Horario y límites»). Los descansos y el resto
-de campos no tienen comando ni interfaz: se editan en el bloque `schedule` de
-`worker.json` (ruta en `reborn status`). Los tamaños van
-en bytes. Ejemplo: sólo de 01:00 a 08:00 entre semana, máximo 200 GB de subida
-al día y 15 min de descanso cada 50 GB:
+Horario, días, cuotas diarias, tope total y descansos se pueden configurar tanto desde la interfaz (`reborn web` → Ajustes → «Horario y límites») como directamente desde la CLI con `reborn schedule`:
+
+```sh
+# Ver reglas actuales, contadores y disponibilidad
+reborn schedule
+
+# Sólo de 01:00 a 08:00 entre semana, máx. 200 GB/día y 15 min de descanso cada 50 GB
+reborn schedule set \
+  --window 01:00-08:00 \
+  --days mon,tue,wed,thu,fri \
+  --timezone Europe/Madrid \
+  --daily-upload "200 GB" \
+  --break-after-bytes "50 GB" \
+  --break-minutes 15
+
+# Fijar un tope total de subida y reiniciar el contador al alcanzarlo
+reborn schedule set --stop-after-upload "2 TB"
+reborn schedule reset-cap
+
+# Saltar un descanso en curso o limpiar todas las reglas
+reborn schedule skip-break
+reborn schedule clear
+```
+
+Para quitar un límite concreto sin borrar el resto pasa `none` (o `0` en los campos de minutos), o usa `--clear-windows`, `--clear-days` y `--clear-timezone`. También siguen pudiendo editarse directamente en el bloque `schedule` de `worker.json` (ruta en `reborn status`). Los tamaños en JSON van en bytes:
 
 ```json
 "schedule": {

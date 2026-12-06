@@ -42,6 +42,39 @@ impl From<jiff::civil::Weekday> for Day {
     }
 }
 
+impl std::fmt::Display for Day {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Day::Mon => "mon",
+            Day::Tue => "tue",
+            Day::Wed => "wed",
+            Day::Thu => "thu",
+            Day::Fri => "fri",
+            Day::Sat => "sat",
+            Day::Sun => "sun",
+        })
+    }
+}
+
+impl std::str::FromStr for Day {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mon" | "monday" => Ok(Day::Mon),
+            "tue" | "tuesday" => Ok(Day::Tue),
+            "wed" | "wednesday" => Ok(Day::Wed),
+            "thu" | "thursday" => Ok(Day::Thu),
+            "fri" | "friday" => Ok(Day::Fri),
+            "sat" | "saturday" => Ok(Day::Sat),
+            "sun" | "sunday" => Ok(Day::Sun),
+            other => Err(format!(
+                "invalid day '{other}': expected mon, tue, wed, thu, fri, sat or sun"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeWindow {
     /// Local start time (inclusive), e.g. "01:00:00".
@@ -57,6 +90,47 @@ impl TimeWindow {
         } else {
             t >= self.start || t < self.end
         }
+    }
+}
+
+impl std::fmt::Display for TimeWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.start.second() == 0 && self.end.second() == 0 {
+            write!(
+                f,
+                "{:02}:{:02}-{:02}:{:02}",
+                self.start.hour(),
+                self.start.minute(),
+                self.end.hour(),
+                self.end.minute()
+            )
+        } else {
+            write!(f, "{}-{}", self.start, self.end)
+        }
+    }
+}
+
+impl std::str::FromStr for TimeWindow {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (a, b) = s
+            .split_once('-')
+            .ok_or_else(|| format!("invalid window '{s}': expected HH:MM-HH:MM"))?;
+        let start: Time = a
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid start time in '{s}': expected HH:MM or HH:MM:SS"))?;
+        let end: Time = b
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid end time in '{s}': expected HH:MM or HH:MM:SS"))?;
+        if start == end {
+            return Err(format!(
+                "invalid window '{s}': start and end times must differ"
+            ));
+        }
+        Ok(TimeWindow { start, end })
     }
 }
 
@@ -223,6 +297,11 @@ impl Scheduler {
             .and_then(|d| d.start_of_day())
             .map(|z| z.timestamp())
             .unwrap_or_else(|_| plus_minutes(now, 24 * 60))
+    }
+
+    /// Current availability at wall-clock `Timestamp::now()`.
+    pub fn availability_now(&mut self) -> Availability {
+        self.availability(Timestamp::now())
     }
 
     /// Whether the worker may work right now (and if not, why / until when).
@@ -548,5 +627,25 @@ mod tests {
         let j = serde_json::to_string(&p).unwrap();
         assert!(j.contains("\"01:00:00\"") && j.contains("\"mon\""), "{j}");
         assert_eq!(serde_json::from_str::<SchedulePolicy>(&j).unwrap(), p);
+    }
+
+    #[test]
+    fn day_and_window_parse_and_display() {
+        assert_eq!("Mon".parse::<Day>().unwrap(), Day::Mon);
+        assert_eq!("sunday".parse::<Day>().unwrap(), Day::Sun);
+        assert!("funday".parse::<Day>().is_err());
+        assert_eq!(Day::Fri.to_string(), "fri");
+
+        let w: TimeWindow = "23:00-07:00".parse().unwrap();
+        assert_eq!(w.start, Time::constant(23, 0, 0, 0));
+        assert_eq!(w.end, Time::constant(7, 0, 0, 0));
+        assert_eq!(w.to_string(), "23:00-07:00");
+
+        let w2: TimeWindow = "01:30:15-08:00:00".parse().unwrap();
+        assert_eq!(w2.start, Time::constant(1, 30, 15, 0));
+        assert_eq!(w2.to_string(), "01:30:15-08:00:00");
+
+        assert!("01:00-01:00".parse::<TimeWindow>().is_err());
+        assert!("invalid".parse::<TimeWindow>().is_err());
     }
 }
