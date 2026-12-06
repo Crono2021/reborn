@@ -2989,7 +2989,9 @@ impl Store {
                     WHEN NOT ?2 OR attempts >= max_attempts OR (?5 AND attempts >= ?6) THEN 'failed'
                     ELSE 'retrying' END,
                 last_error = ?3, worker_id = NULL, updated_at = ?4,
-                not_before = CASE WHEN ?5 THEN ?7 ELSE 0 END
+                not_before = CASE
+                    WHEN ?5 AND ?2 AND attempts < max_attempts AND attempts < ?6 THEN ?7
+                    ELSE 0 END
              WHERE id = ?1",
             params![
                 job,

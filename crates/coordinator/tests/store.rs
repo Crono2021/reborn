@@ -268,6 +268,7 @@ fn claim_resumes_the_workers_active_assignment() {
                 lease_token: a1.lease_token,
                 error: "stale".into(),
                 retryable: true,
+                retry_after_secs: None,
             },
             T0 + 11
         ),
@@ -1058,15 +1059,24 @@ fn unavailable_link_retry_is_delayed_and_bounded() {
     let j = s.job(&a.job_id).unwrap();
     assert_eq!(j.state, "retrying");
     assert_eq!(j.not_before, T0 + 1 + 6 * 60 * 60);
-    // not claimable before not_before
-    assert!(s.claim(&w, T0 + 2).unwrap().is_none());
-    // claimable afterwards (the live job goes first, the dead one after)
-    let b = s
-        .claim(&w, T0 + 1 + 6 * 60 * 60 + 1)
-        .unwrap()
-        .unwrap()
-        .assignment;
+    // the live job is served while the dead one waits
+    let b = s.claim(&w, T0 + 2).unwrap().unwrap().assignment;
     assert!(b.link.ends_with("/live"));
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: b.assignment_id,
+            lease_token: b.lease_token,
+            error: "done with it".into(),
+            retryable: false,
+            retry_after_secs: None,
+        },
+        T0 + 3,
+    )
+    .unwrap();
+    // not claimable before not_before
+    assert!(s.claim(&w, T0 + 4).unwrap().is_none());
+    // claimable afterwards
     let c = s
         .claim(&w, T0 + 1 + 6 * 60 * 60 + 2)
         .unwrap()

@@ -788,9 +788,8 @@ async fn link_down_is_reported_with_delay_and_worker_moves_on() {
     })
     .await
     .unwrap();
-    // AllDebrid was asked about the dead link once per claim (unlock confirms);
-    // the worker moved on and the live job completed while the dead one waits.
-    assert_eq!(ad.unlock_count("https://hoster.example/dead"), 1);
+    // The dead link was claimed once (no immediate retry); the worker moved
+    // on and the live job completed while the dead one waits.
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let jobs = c.store.list_jobs(None, None, 10, 0).unwrap();
@@ -806,7 +805,15 @@ async fn link_down_is_reported_with_delay_and_worker_moves_on() {
     .await
     .unwrap();
     // and the dead job was not retried while the worker kept polling
-    assert_eq!(ad.unlock_count("https://hoster.example/dead"), 1);
+    let dead = c
+        .store
+        .list_jobs(None, None, 10, 0)
+        .unwrap()
+        .into_iter()
+        .find(|j| j.link.ends_with("/dead"))
+        .unwrap();
+    assert_eq!(dead.attempts, 1, "no immediate retry: {dead:?}");
+    assert_eq!(dead.state, "retrying");
     stop.cancel();
     run.await.unwrap().unwrap();
 }
@@ -908,7 +915,7 @@ async fn restart_mid_file_resumes_job_without_reposting_confirmed_articles() {
     let url = origin.add("movie", FileSpec::new(file_size, 31337));
     let link = "https://hoster.example/restart-movie";
     ad.add_link(
-        &link,
+        link,
         MockLink {
             filename: "movie.bin".into(),
             size: file_size,
@@ -953,6 +960,7 @@ async fn restart_mid_file_resumes_job_without_reposting_confirmed_articles() {
         .unwrap()
         .bytes_confirmed;
     assert!(confirmed_before > 0, "segments confirmed before the stop");
+    stop.cancel();
     run.await.unwrap().unwrap();
     let stopped = nntp.state.posts_received.load(Ordering::Relaxed);
     assert!(stopped > 0, "articles were posted before the stop");
@@ -1012,4 +1020,3 @@ async fn restart_mid_file_resumes_job_without_reposting_confirmed_articles() {
     assert_eq!(j.state, "completed");
     assert_eq!(j.attempts, 1, "resume never bumped attempts");
 }
-

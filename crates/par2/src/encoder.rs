@@ -76,8 +76,24 @@ pub struct Par2Config {
     /// `clamp(total / 16, 128 MiB, 1 GiB)`; `None` is not serialized, so
     /// saving a loaded config never writes the resolved auto value back as
     /// if it were explicit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ///
+    /// Older versions always wrote the old fixed default (128 MiB) into the
+    /// config file, so that exact value is read back as auto; a user who wants
+    /// a fixed ceiling sets any other value.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_max_ram"
+    )]
     pub max_ram_bytes: Option<u64>,
+}
+
+fn deserialize_max_ram<'de, D>(d: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<u64>::deserialize(d)?;
+    Ok(v.filter(|&ram| ram != DEFAULT_MAX_RAM_BYTES))
 }
 
 impl Default for Par2Config {
@@ -112,10 +128,11 @@ impl Par2Config {
         if self.redundancy_percent > 100 {
             return Err("PAR2 redundancy must be between 0 and 100%".into());
         }
-        if let Some(ram) = self.max_ram_bytes {
-            if self.redundancy_percent > 0 && ram < MIN_MAX_RAM_BYTES {
-                return Err("PAR2 max RAM must be at least 4 KiB when enabled".into());
-            }
+        if let Some(ram) = self.max_ram_bytes
+            && self.redundancy_percent > 0
+            && ram < MIN_MAX_RAM_BYTES
+        {
+            return Err("PAR2 max RAM must be at least 4 KiB when enabled".into());
         }
         Ok(())
     }
@@ -1059,10 +1076,15 @@ mod tests {
 
     #[test]
     fn max_ram_bytes_serialization_round_trip() {
-        // Old config files carry an explicit value: loads as explicit.
-        let old: Par2Config =
+        // Old versions wrote the old fixed default: it loads as auto.
+        let legacy: Par2Config =
             serde_json::from_str(r#"{"redundancy_percent":5,"max_ram_bytes":134217728}"#).unwrap();
-        assert_eq!(old.max_ram_bytes, Some(128 * 1024 * 1024));
+        assert!(legacy.is_ram_auto());
+
+        // Any other value is an explicit choice.
+        let old: Par2Config =
+            serde_json::from_str(r#"{"redundancy_percent":5,"max_ram_bytes":268435456}"#).unwrap();
+        assert_eq!(old.max_ram_bytes, Some(256 * 1024 * 1024));
 
         // Newer config files may omit it entirely: loads as auto.
         let compact: Par2Config = serde_json::from_str(r#"{"redundancy_percent":5}"#).unwrap();
@@ -1077,8 +1099,8 @@ mod tests {
         assert!(back.is_ram_auto());
 
         // Explicit value round-trips untouched.
-        let json = serde_json::to_value(&old).unwrap();
-        assert_eq!(json["max_ram_bytes"], 134_217_728u64);
+        let json = serde_json::to_value(old).unwrap();
+        assert_eq!(json["max_ram_bytes"], 268_435_456u64);
         assert_eq!(serde_json::from_value::<Par2Config>(json).unwrap(), old);
     }
 }

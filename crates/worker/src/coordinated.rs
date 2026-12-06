@@ -867,8 +867,13 @@ pub async fn run_loop_with_updates(
                 let retryable = !e.is_account_problem() && !e.is_permanent();
                 // A confirmed dead hoster link is retried hours later, not
                 // immediately: asking again now just burns the worker's time.
+                // Expired AllDebrid generation/delayed ids share the class but
+                // only need a fresh resolve, so they keep the immediate retry.
                 let retry_after_secs = match &e {
-                    WorkerError::Source(SourceError::Unavailable(_)) => {
+                    WorkerError::Source(SourceError::Unavailable(m))
+                        if !m.starts_with("DELAYED_INVALID_ID")
+                            && !m.starts_with("STREAM_INVALID_GEN_ID") =>
+                    {
                         Some(UNAVAILABLE_RETRY_SECS)
                     }
                     _ => None,

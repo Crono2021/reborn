@@ -101,6 +101,7 @@ ALTER TABLE files ADD COLUMN media_info TEXT;
     // Fast 3-window content fingerprint (head/mid/tail 64 KiB + size).
     r#"
 ALTER TABLE files ADD COLUMN sample_hash TEXT;
+"#,
     // D40: retention — finished jobs are pruned (files, segments, par2_sets,
     // orphan_segments, job_identity) and disk is reclaimed with incremental
     // auto_vacuum.
@@ -277,9 +278,7 @@ impl CheckpointStore {
     }
 
     fn init(mut conn: Connection) -> Result<Self, StoreError> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
         // New DBs: enable incremental auto-vacuum BEFORE creating tables (the
         // mode is only recordable in an empty database). Existing DBs in
         // another mode are converted once; VACUUM rebuilds the file and may
@@ -291,11 +290,17 @@ impl CheckpointStore {
             .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
             .map(|v| v == 2)?;
         if !incremental || schema_rows == 0 {
+            // Must run before the WAL switch below: enabling WAL writes the
+            // header page, after which SQLite silently ignores the mode on a
+            // new database.
             conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
             if schema_rows > 0 {
                 conn.execute("VACUUM", [])?;
             }
         }
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         let migrations = Migrations::new(MIGRATIONS.iter().map(|m| M::up(m)).collect());
         migrations.to_latest(&mut conn)?;
         Ok(Self {
@@ -445,6 +450,9 @@ impl CheckpointStore {
         if stats.jobs > 0 || stats.files > 0 {
             let conn = self.conn.lock().unwrap();
             conn.execute_batch("PRAGMA incremental_vacuum;")?;
+            // In WAL mode the freed pages only leave the main file (and the
+            // WAL stops growing) once they are checkpointed back.
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         }
         Ok(stats)
     }
@@ -1516,6 +1524,41 @@ mod tests {
         // And the DB is still usable.
         complete_file_simple(&s, "fnew");
         assert!(s.file("fnew").unwrap().is_some());
+    }
+
+    #[test]
+    fn existing_wal_db_without_autovacuum_is_converted() {
+        // Production checkpoint DBs were created in WAL mode with no
+        // auto_vacuum at all.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cp.db");
+        {
+            let conn = Connection::open(&p).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO t VALUES (1, 'hello');",
+            )
+            .unwrap();
+            let mode: i64 = conn
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, 0);
+        }
+        let s = CheckpointStore::open(&p).unwrap();
+        let conn = s.conn.lock().unwrap();
+        let mode: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 2, "converted to INCREMENTAL");
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal, "wal");
+        let v: String = conn
+            .query_row("SELECT v FROM t WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, "hello");
     }
 
     #[test]
