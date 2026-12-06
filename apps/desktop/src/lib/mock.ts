@@ -124,6 +124,19 @@ function renamerMock() {
   const options = { tv_organize: false, tv_root: null as string | null };
   const keys = { tmdb: true, tvdb: false, tvdb_pin: false };
   let undo: Item[] = [];
+  const history: Record<string, unknown>[] = [
+    {
+      timestamp: Math.floor(Date.now() / 1000) - 3600,
+      action: "rename",
+      kind: "movie",
+      from: "/Users/demo/Descargas/Interstellar.2014.2160p.mkv",
+      to: "/Users/demo/Descargas/Interstellar (2014) 2160p HDR10 DTS.mkv",
+      tmdb_id: "157336",
+      tvdb_id: null,
+      match_source: "filename",
+      warnings: [],
+    },
+  ];
   const state = () => structuredClone({ items, options, can_undo: undo.length > 0, keys, mediainfo_library: null, mediainfo_version: null });
   return (cmd: string, a: Record<string, unknown>) => {
     switch (cmd) {
@@ -141,17 +154,51 @@ function renamerMock() {
       case "mr_set_key": (keys as Record<string, boolean>)[a.kind as string] = !!(a.value as string).trim(); return state();
       case "mr_rename": {
         const ids = a.ids as number[];
-        undo = structuredClone(items.filter((i) => ids.includes(i.id)));
-        for (const i of items) if (ids.includes(i.id) && i.status === "ready") Object.assign(i, { status: "renamed", original: (i.proposed ?? "").split("/").pop() });
+        const now = Math.floor(Date.now() / 1000);
+        undo = structuredClone(items.filter((i) => ids.includes(i.id) && i.status === "ready"));
+        for (const i of items) {
+          if (ids.includes(i.id) && i.status === "ready") {
+            const toName = (i.proposed ?? "").split("/").pop() ?? i.original;
+            history.unshift({
+              timestamp: now,
+              action: "rename",
+              kind: i.kind,
+              from: `${i.folder}/${i.original}`,
+              to: `${i.folder}/${toName}`,
+              tmdb_id: (i.chosen as { tmdb_id?: string } | null)?.tmdb_id || null,
+              tvdb_id: (i.chosen as { tvdb_id?: string } | null)?.tvdb_id || null,
+              match_source: "filename",
+              warnings: [],
+            });
+            Object.assign(i, { status: "renamed", original: toName });
+          }
+        }
         return { report: { renamed: undo.length, skipped: 0, failed: [] }, state: state() };
       }
       case "mr_undo": {
         const n = undo.length;
+        const now = Math.floor(Date.now() / 1000);
+        for (const u of undo) {
+          const cur = items.find((i) => i.id === u.id);
+          if (cur) {
+            history.unshift({
+              timestamp: now,
+              action: "undo",
+              kind: u.kind,
+              from: `${u.folder}/${cur.original}`,
+              to: `${u.folder}/${u.original}`,
+              tmdb_id: (u.chosen as { tmdb_id?: string } | null)?.tmdb_id || null,
+              tvdb_id: (u.chosen as { tvdb_id?: string } | null)?.tvdb_id || null,
+              match_source: null,
+              warnings: [],
+            });
+          }
+        }
         items = items.map((i) => undo.find((u) => i.id === u.id) ?? i);
         undo = [];
         return { report: { renamed: n, skipped: 0, failed: [] }, state: state() };
       }
-      case "mr_history": return [];
+      case "mr_history": return structuredClone(history.slice(0, Number(a?.limit ?? 100)));
       default: return state();
     }
   };

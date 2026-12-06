@@ -35,13 +35,13 @@ pub fn analyze(path: &Path) -> MediaDetails {
 
     let xml_path = path.with_file_name(format!("{basename}-mediainfo.xml"));
     if let Some(snapshot) = xml::read(&xml_path, &file_name) {
-        return gather(&snapshot, &basename, is_disc, MiSource::Xml);
+        return gather(&snapshot, basename, is_disc, MiSource::Xml);
     }
     if let Some(snapshot) = ffi::snapshot(path) {
-        return gather(&snapshot, &basename, is_disc, MiSource::Library);
+        return gather(&snapshot, basename, is_disc, MiSource::Library);
     }
     if let Some(snapshot) = native::snapshot(path) {
-        return gather(&snapshot, &basename, is_disc, MiSource::Native);
+        return gather(&snapshot, basename, is_disc, MiSource::Native);
     }
     MediaDetails {
         source: MiSource::None,

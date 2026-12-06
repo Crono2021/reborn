@@ -1,10 +1,10 @@
 // «Renombrador multimedia»: pick files or folders, identify them (TMDB /
 // TheTVDB), review the proposed names and rename. Local renaming only.
-import { AlertTriangle, ArrowRight, CheckCircle2, Clapperboard, FilePlus2, FolderPlus, KeyRound, RotateCcw, Search, Settings2, Sparkles, Trash2, Tv, Wand2 } from "lucide-react";
+import { AlertTriangle, ArrowRight, CheckCircle2, Clapperboard, FilePlus2, FolderPlus, History, KeyRound, RotateCcw, RotateCw, Search, Settings2, Sparkles, Trash2, Tv, Wand2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Field, Input, Notice, PasswordInput, Section, Sheet, Switch } from "../components/ui";
-import { formatBytes, pickPaths, renamer, type Candidate, type MediaKind, type RenameItem, type RenamerState, type RenameStatus, type ScanMode } from "../lib/ipc";
+import { formatBytes, pickPaths, renamer, type Candidate, type MediaKind, type RenameHistoryEntry, type RenameItem, type RenamerState, type RenameStatus, type ScanMode } from "../lib/ipc";
 
 const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(" ");
 
@@ -67,6 +67,7 @@ export default function MediaRenamer() {
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<{ tone: "good" | "bad" | "info"; text: string } | null>(null);
   const [openId, setOpenId] = useState<number | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [settings, setSettings] = useState(false);
   const [confirm, setConfirm] = useState<number[] | null>(null);
 
@@ -152,9 +153,14 @@ export default function MediaRenamer() {
           <h1 className="text-lg font-semibold tracking-tight">{t("renamer.title")}</h1>
           <p className="text-[13px] text-muted">{t("renamer.subtitle")}</p>
         </div>
-        <Button variant="ghost" icon={<Settings2 size={16} />} onClick={() => setSettings(true)}>
-          {t("renamer.settings")}
-        </Button>
+        <div className="flex items-center gap-1">
+          <Button variant="ghost" icon={<History size={16} />} onClick={() => setHistoryOpen(true)}>
+            {t("renamer.history.button")}
+          </Button>
+          <Button variant="ghost" icon={<Settings2 size={16} />} onClick={() => setSettings(true)}>
+            {t("renamer.settings")}
+          </Button>
+        </div>
       </header>
 
       {noKeys && (
@@ -314,6 +320,7 @@ export default function MediaRenamer() {
           setConfirm([id]);
         }}
       />
+      <HistoryPanel open={historyOpen} onClose={() => setHistoryOpen(false)} />
       <SettingsPanel open={settings} state={st} onClose={() => setSettings(false)} onState={setSt} />
     </div>
   );
@@ -590,6 +597,102 @@ function SettingsPanel({ open, state, onClose, onState }: { open: boolean; state
         )}
       </Section>
       <p className="text-[11px] break-all text-muted">{state.mediainfo_library ? t("renamer.mediainfo.found", { path: state.mediainfo_library, version: (state.mediainfo_version ?? "").replace("MediaInfoLib - ", "") }) : t("renamer.mediainfo.missing")}</p>
+    </Sheet>
+  );
+}
+
+function pathBasename(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? path;
+}
+
+function HistoryPanel({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { t, i18n } = useTranslation();
+  const [entries, setEntries] = useState<RenameHistoryEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      setEntries(await renamer.history(100));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open) void load();
+  }, [open, load]);
+
+  return (
+    <Sheet
+      open={open}
+      onClose={onClose}
+      title={t("renamer.history.title")}
+      footer={
+        <div className="flex justify-end">
+          <Button variant="secondary" icon={<RotateCw size={15} />} loading={loading} onClick={() => void load()}>
+            {t("renamer.history.refresh")}
+          </Button>
+        </div>
+      }
+    >
+      {error && <Notice tone="bad">{error}</Notice>}
+      {!loading && !error && entries.length === 0 ? (
+        <div className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-line px-5 py-12 text-center">
+          <History size={24} className="text-muted" />
+          <p className="text-sm font-medium">{t("renamer.history.empty")}</p>
+          <p className="max-w-sm text-xs text-muted">{t("renamer.history.emptyHint")}</p>
+        </div>
+      ) : (
+        <ul className="space-y-2.5">
+          {entries.map((entry, idx) => {
+            const isUndo = entry.action === "undo";
+            const idLabel = entry.tvdb_id ? `TheTVDB ${entry.tvdb_id}` : entry.tmdb_id ? `TMDB ${entry.tmdb_id}` : null;
+            const when = entry.timestamp
+              ? new Date(entry.timestamp * 1000).toLocaleString(i18n.language, { dateStyle: "short", timeStyle: "short" })
+              : "";
+            return (
+              <li key={`${entry.timestamp}-${entry.from}-${idx}`} className="space-y-1.5 rounded-xl border border-line bg-field/40 p-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={cx(
+                      "inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ring-1",
+                      isUndo
+                        ? "bg-amber-50 text-amber-800 ring-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:ring-amber-900/60"
+                        : "bg-violet-50 text-violet-700 ring-violet-200 dark:bg-violet-950/40 dark:text-violet-300 dark:ring-violet-900/60",
+                    )}
+                  >
+                    {t(isUndo ? "renamer.history.action.undo" : "renamer.history.action.rename")}
+                  </span>
+                  {entry.kind === "tv" ? <Tv size={13} className="text-muted" /> : <Clapperboard size={13} className="text-muted" />}
+                  {idLabel && <span className="text-[11px] text-muted">{idLabel}</span>}
+                  {when && <span className="ml-auto text-[11px] tabular-nums text-muted">{when}</span>}
+                </div>
+                <div className="space-y-0.5">
+                  <div className="break-all text-muted" title={entry.from}>
+                    {pathBasename(entry.from)}
+                  </div>
+                  <div className="flex items-start gap-1 break-all font-medium" title={entry.to}>
+                    <ArrowRight size={12} className="mt-0.5 shrink-0 text-violet-500" />
+                    <span>{pathBasename(entry.to)}</span>
+                  </div>
+                </div>
+                {entry.warnings?.length > 0 && (
+                  <div className="flex items-start gap-1 text-[11px] text-amber-700 dark:text-amber-300">
+                    <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                    <span>{entry.warnings.join(" · ")}</span>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </Sheet>
   );
 }

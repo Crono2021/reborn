@@ -376,6 +376,7 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     pub fn history(&self, limit: usize) -> Vec<HistoryEntry> {
         match &self.history_path {
             Some(p) => history::read_recent(p, limit),
@@ -1331,10 +1332,9 @@ impl Session {
                 })
                 .collect()
         };
-        let mut searched: HashMap<
-            (MediaKind, String, i32),
-            (Result<Vec<Candidate>, ProviderError>, Option<&'static str>),
-        > = HashMap::new();
+        type GroupKey = (MediaKind, String, i32);
+        type SearchOutcome = (Result<Vec<Candidate>, ProviderError>, Option<&'static str>);
+        let mut searched: HashMap<GroupKey, SearchOutcome> = HashMap::new();
         for item in &todo {
             if searched.contains_key(&item.key) {
                 continue;
@@ -1342,9 +1342,7 @@ impl Session {
             let mut used_source: Option<&'static str> = None;
             let mut r = match item.kind {
                 MediaKind::Movie => {
-                    if !item.tmdb_id.is_empty() {
-                        used_source = Some("id_tag");
-                    } else if !item.imdb.is_empty() {
+                    if !item.tmdb_id.is_empty() || !item.imdb.is_empty() {
                         used_source = Some("id_tag");
                     }
                     client
