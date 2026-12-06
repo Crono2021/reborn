@@ -154,8 +154,10 @@ pub struct WorkerConfig {
     /// streaming in-place MKV metadata sanitization.
     #[serde(default)]
     pub obfuscation: ObfuscationConfig,
-    /// Streaming PAR 2.0 recovery volume policy (D37): 5% redundancy and
-    /// 128 MiB max RAM by default, 0 disk.
+    /// Streaming PAR 2.0 recovery volume policy (D37): 5% redundancy by
+    /// default, max RAM auto-sized to the machine when not set (128 MiB..1
+    /// GiB), 0 disk. `max_ram_bytes` is only written to the config file when
+    /// the user configured it explicitly.
     #[serde(default)]
     pub par2: Par2Config,
     /// Automatically download and apply signed updates when idle (default: true).
@@ -545,6 +547,33 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn par2_max_ram_auto_is_not_persisted_and_explicit_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Paths::under(dir.path());
+
+        // Default (auto) config: nothing about max RAM is written to disk, so
+        // the machine-sized value is never frozen into the user's file.
+        let mut c = WorkerConfig::default();
+        c.usenet_profiles.push(profile());
+        c.active_usenet_profile = Some("main".into());
+        c.save(&p.config_file).unwrap();
+        let text = std::fs::read_to_string(&p.config_file).unwrap();
+        assert!(text.contains("\"par2\""), "{text}");
+        assert!(!text.contains("max_ram_bytes"), "{text}");
+        let loaded = WorkerConfig::load(&p.config_file).unwrap();
+        assert!(loaded.par2.max_ram_bytes.is_none());
+
+        // Explicit value: loaded as explicit and survives a save round trip.
+        c.par2.max_ram_bytes = Some(64 * 1024 * 1024);
+        c.save(&p.config_file).unwrap();
+        let text = std::fs::read_to_string(&p.config_file).unwrap();
+        assert!(text.contains("\"max_ram_bytes\": 67108864"), "{text}");
+        let loaded = WorkerConfig::load(&p.config_file).unwrap();
+        assert_eq!(loaded.par2.max_ram_bytes, Some(64 * 1024 * 1024));
+        assert_eq!(loaded, c);
     }
 
     #[test]

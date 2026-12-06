@@ -794,6 +794,15 @@ impl Engine {
             allow_par2,
             upload_sink,
         } = mode;
+        // Acquiring the job's identity refreshes retention before loading
+        // any checkpoint rows that the transfer will use.
+        let identity = {
+            let job = input.job_id.clone();
+            let fresh = PosterIdentity::random();
+            self.store
+                .run(move |s| s.job_identity(&job, &fresh))
+                .await?
+        };
         let total = total_segments(input.size, self.cfg.segment_size);
         let candidate = FileRecord {
             file_id: input.file_id.clone(),
@@ -844,15 +853,6 @@ impl Engine {
             .store
             .run(move |s| s.get_or_create_file(&candidate))
             .await?;
-        // Random poster identity, one per job, persisted like the random
-        // name so retries and resumes keep it (D32).
-        let identity = {
-            let job = input.job_id.clone();
-            let fresh = PosterIdentity::random();
-            self.store
-                .run(move |s| s.job_identity(&job, &fresh))
-                .await?
-        };
         progress.total_bytes.store(rec.size, Ordering::Relaxed);
         progress.total_segments.store(total, Ordering::Relaxed);
 
@@ -1193,7 +1193,7 @@ impl Engine {
                         state: Par2SetState::InProgress,
                         capped: par2_capped,
                         redundancy_percent: ctx.cfg.par2.redundancy_percent,
-                        max_ram_bytes: ctx.cfg.par2.max_ram_bytes,
+                        max_ram_bytes: ctx.cfg.par2.effective_max_ram_bytes(),
                     },
                 ))
             } else if par2_skipped {
@@ -1204,7 +1204,7 @@ impl Engine {
                         state: Par2SetState::Skipped,
                         capped: par2_capped,
                         redundancy_percent: ctx.cfg.par2.redundancy_percent,
-                        max_ram_bytes: ctx.cfg.par2.max_ram_bytes,
+                        max_ram_bytes: ctx.cfg.par2.effective_max_ram_bytes(),
                     },
                 ))
             } else if par2_capped {
@@ -1215,7 +1215,7 @@ impl Engine {
                         state: Par2SetState::CappedOmitted,
                         capped: true,
                         redundancy_percent: ctx.cfg.par2.redundancy_percent,
-                        max_ram_bytes: ctx.cfg.par2.max_ram_bytes,
+                        max_ram_bytes: ctx.cfg.par2.effective_max_ram_bytes(),
                     },
                 ))
             } else {
@@ -1463,7 +1463,7 @@ async fn read_loop(
                 if omitted_by_ram {
                     tracing::warn!(
                         file = %ctx.file_id,
-                        max_ram_bytes = ctx.cfg.par2.max_ram_bytes,
+                        max_ram_bytes = ctx.cfg.par2.effective_max_ram_bytes(),
                         segment_size = ctx.cfg.segment_size,
                         "PAR2 omitted: max_ram_bytes cannot fit one segment-aligned recovery slice"
                     );

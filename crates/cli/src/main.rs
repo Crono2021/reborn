@@ -712,7 +712,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 config.par2.redundancy_percent = pct;
             }
             if let Some(ram) = par2_max_ram {
-                config.par2.max_ram_bytes = ram.0;
+                config.par2.max_ram_bytes = Some(ram.0);
             }
             config.par2.validate()?;
             let ctx = Arc::new(WorkerContext::open(paths, config, secrets).map_err(e2s)?);

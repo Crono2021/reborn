@@ -1,9 +1,9 @@
 //! Multi-threaded, cache-tiled streaming PAR 2.0 encoder.
 //!
-//! * **Zero disk**: all recovery data lives in RAM, bounded by
-//!   [`Par2Config::max_ram_bytes`] (128 MiB default). The finished volumes
-//!   reuse the very same buffers ([`Par2Volume::chunks`]), so serialization
-//!   adds no second copy.
+//! * **Zero disk**: all recovery data lives in RAM, bounded by the effective
+//!   [`Par2Config::max_ram_bytes`] (128 MiB..1 GiB, sized to the machine when
+//!   not configured). The finished volumes reuse the very same buffers
+//!   ([`Par2Volume::chunks`]), so serialization adds no second copy.
 //! * **Zero slice buffering**: incoming segments are multiplied directly into
 //!   their sub-offset of every recovery slice, even when a slice spans several
 //!   Usenet segments.
@@ -23,6 +23,7 @@ use crate::packet::{
     Par2Volume, ProtectedFile, RecoverySlice, build_volumes, compute_recovery_set_id,
     par2_base_name,
 };
+use crate::ram::default_ram_bytes;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -32,7 +33,8 @@ use std::thread::{self, JoinHandle};
 
 /// Default PAR2 redundancy percentage (5%).
 pub const DEFAULT_REDUNDANCY_PERCENT: u8 = 5;
-/// Default maximum RAM used for PAR2 recovery data per file (128 MiB).
+/// Default maximum RAM used for PAR2 recovery data per file (128 MiB):
+/// the lower clamp of the automatic, machine-sized default.
 pub const DEFAULT_MAX_RAM_BYTES: u64 = 128 * 1024 * 1024;
 /// Smallest accepted RAM ceiling when PAR2 is enabled.
 pub const MIN_MAX_RAM_BYTES: u64 = 4096;
@@ -61,10 +63,6 @@ fn default_redundancy() -> u8 {
     DEFAULT_REDUNDANCY_PERCENT
 }
 
-fn default_max_ram() -> u64 {
-    DEFAULT_MAX_RAM_BYTES
-}
-
 /// Configuration for streaming PAR 2.0 generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Par2Config {
@@ -74,15 +72,35 @@ pub struct Par2Config {
     /// Hard RAM ceiling for PAR2 recovery data per file (bytes). When a large
     /// file's target redundancy would exceed it, the recovery slice count is
     /// capped to fit (see [`Par2Plan::is_capped`]) without touching disk.
-    #[serde(default = "default_max_ram")]
-    pub max_ram_bytes: u64,
+    /// `None` (the default): pick the ceiling from the total system RAM as
+    /// `clamp(total / 16, 128 MiB, 1 GiB)`; `None` is not serialized, so
+    /// saving a loaded config never writes the resolved auto value back as
+    /// if it were explicit.
+    ///
+    /// Older versions always wrote the old fixed default (128 MiB) into the
+    /// config file, so that exact value is read back as auto; a user who wants
+    /// a fixed ceiling sets any other value.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_max_ram"
+    )]
+    pub max_ram_bytes: Option<u64>,
+}
+
+fn deserialize_max_ram<'de, D>(d: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<u64>::deserialize(d)?;
+    Ok(v.filter(|&ram| ram != DEFAULT_MAX_RAM_BYTES))
 }
 
 impl Default for Par2Config {
     fn default() -> Self {
         Self {
             redundancy_percent: DEFAULT_REDUNDANCY_PERCENT,
-            max_ram_bytes: DEFAULT_MAX_RAM_BYTES,
+            max_ram_bytes: None,
         }
     }
 }
@@ -91,22 +109,40 @@ impl Par2Config {
     pub const fn disabled() -> Self {
         Self {
             redundancy_percent: 0,
-            max_ram_bytes: DEFAULT_MAX_RAM_BYTES,
+            max_ram_bytes: None,
         }
     }
 
-    pub const fn is_enabled(&self) -> bool {
-        self.redundancy_percent > 0 && self.max_ram_bytes >= MIN_MAX_RAM_BYTES
+    /// Effective RAM ceiling: the configured value, or the machine-sized
+    /// default for this host (`clamp(total RAM / 16, 128 MiB, 1 GiB)`).
+    pub fn effective_max_ram_bytes(&self) -> u64 {
+        self.max_ram_bytes.unwrap_or_else(default_ram_bytes)
+    }
+
+    /// Whether `max_ram_bytes` is auto (not explicitly configured).
+    pub const fn is_ram_auto(&self) -> bool {
+        self.max_ram_bytes.is_none()
     }
 
     pub fn validate(&self) -> Result<(), String> {
         if self.redundancy_percent > 100 {
             return Err("PAR2 redundancy must be between 0 and 100%".into());
         }
-        if self.redundancy_percent > 0 && self.max_ram_bytes < MIN_MAX_RAM_BYTES {
+        if let Some(ram) = self.max_ram_bytes
+            && self.redundancy_percent > 0
+            && ram < MIN_MAX_RAM_BYTES
+        {
             return Err("PAR2 max RAM must be at least 4 KiB when enabled".into());
         }
         Ok(())
+    }
+}
+
+impl Par2Config {
+    /// `true` when PAR2 is enabled on this machine. Auto (`None`) RAM is
+    /// always at least 128 MiB, hence always enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.redundancy_percent > 0 && self.effective_max_ram_bytes() >= MIN_MAX_RAM_BYTES
     }
 }
 
@@ -145,7 +181,7 @@ impl Par2Plan {
         if !cfg.is_enabled() || file_size == 0 {
             return None;
         }
-        let ram = cfg.max_ram_bytes & !3;
+        let ram = cfg.effective_max_ram_bytes() & !3;
         let pct = u64::from(cfg.redundancy_percent);
         let seg4 = round4(segment_size.max(4));
         let max_in = MAX_INPUT_SLICES as u64;
@@ -219,7 +255,7 @@ impl Par2Plan {
             file_size,
             segment_size,
             Par2Config {
-                max_ram_bytes: u64::MAX,
+                max_ram_bytes: Some(u64::MAX),
                 ..cfg
             },
         )
@@ -805,7 +841,10 @@ mod tests {
 
     #[test]
     fn plan_respects_ram_budget_and_spec_limits() {
-        let cfg = Par2Config::default(); // 5%, 128 MiB
+        let cfg = Par2Config {
+            redundancy_percent: DEFAULT_REDUNDANCY_PERCENT,
+            max_ram_bytes: Some(DEFAULT_MAX_RAM_BYTES), // 5%, 128 MiB
+        };
 
         // One-article files cannot be protected proportionately: no PAR2.
         assert!(Par2Plan::compute(50_000, SEG, cfg).is_none());
@@ -816,21 +855,21 @@ mod tests {
         assert_eq!(p_1g.slice_size, SEG as usize);
         assert_eq!(p_1g.recovery_slices, 75);
         assert!(!p_1g.is_capped());
-        assert!(p_1g.estimated_ram_bytes() <= cfg.max_ram_bytes);
+        assert!(p_1g.estimated_ram_bytes() <= cfg.effective_max_ram_bytes());
 
         // 10 GiB: RAM-bound; slices shrink to keep many recovery slices.
         let p_10g = Par2Plan::compute(10 * GIB, SEG, cfg).unwrap();
         assert_eq!(p_10g.slice_size % SEG as usize, 0);
         assert!(p_10g.is_capped());
         assert!(p_10g.recovery_slices >= RAM_BOUND_TARGET_RECOVERY as usize);
-        assert!(p_10g.estimated_ram_bytes() <= cfg.max_ram_bytes);
+        assert!(p_10g.estimated_ram_bytes() <= cfg.effective_max_ram_bytes());
 
         // 50 GiB: limited by the 32,768-slice spec bound, still >= 60 slices.
         let p_50g = Par2Plan::compute(50 * GIB, SEG, cfg).unwrap();
         assert!(p_50g.input_slices <= MAX_INPUT_SLICES);
         assert_eq!(p_50g.slice_size % SEG as usize, 0);
         assert!(p_50g.recovery_slices >= 60);
-        assert!(p_50g.estimated_ram_bytes() <= cfg.max_ram_bytes);
+        assert!(p_50g.estimated_ram_bytes() <= cfg.effective_max_ram_bytes());
 
         // Overhead never exceeds 4x the requested percentage.
         for size in [2 * SEG, 5 * SEG, 21 * SEG + 3, 300 * SEG] {
@@ -839,7 +878,10 @@ mod tests {
                     p.ram_bytes() * 100 <= size * 5 * MAX_OVERHEAD_FACTOR,
                     "{size}"
                 );
-                assert!(p.estimated_ram_bytes() <= cfg.max_ram_bytes, "{size}");
+                assert!(
+                    p.estimated_ram_bytes() <= cfg.effective_max_ram_bytes(),
+                    "{size}"
+                );
             }
         }
 
@@ -850,7 +892,7 @@ mod tests {
         // explode IFSC metadata and cannot repair a single article.
         let tiny = Par2Config {
             redundancy_percent: 5,
-            max_ram_bytes: 4096,
+            max_ram_bytes: Some(4096),
         };
         assert!(Par2Plan::compute(GIB, SEG, tiny).is_none());
         assert!(Par2Plan::compute(64 * 1024 * 1024, SEG, tiny).is_none());
@@ -878,7 +920,7 @@ mod tests {
         let data = sample(321_987); // odd length, non-multiple of slice_size
         let cfg = Par2Config {
             redundancy_percent: 10,
-            max_ram_bytes: 16 * 1024 * 1024,
+            max_ram_bytes: Some(16 * 1024 * 1024),
         };
         let whole = encode_chunks(&data, 65_536, cfg, data.len());
         for chunk in [1_009, 65_536, 4_095] {
@@ -906,7 +948,7 @@ mod tests {
         let data = sample(2_000_001);
         let cfg = Par2Config {
             redundancy_percent: 100,
-            max_ram_bytes: 900_000,
+            max_ram_bytes: Some(900_000),
         };
         let mut enc =
             StreamingPar2::new("x.bin".into(), 1, data.len() as u64, 100_000, cfg).unwrap();
@@ -949,7 +991,7 @@ mod tests {
     fn extra_or_missing_bytes_fail_cleanly() {
         let cfg = Par2Config {
             redundancy_percent: 50,
-            max_ram_bytes: 1 << 20,
+            max_ram_bytes: Some(1 << 20),
         };
         let data = sample(10_000);
         let mut enc = StreamingPar2::new("a.bin".into(), 1, 10_000, 1_000, cfg).unwrap();
@@ -965,5 +1007,100 @@ mod tests {
         let mut enc = StreamingPar2::new("a.bin".into(), 1, 10_000, 1_000, cfg).unwrap();
         enc.push_bytes(Bytes::copy_from_slice(&data[..5_000]));
         drop(enc);
+    }
+
+    #[test]
+    fn auto_max_ram_clamps_total_system_ram() {
+        use crate::ram::{AUTO_RAM_MAX_BYTES, AUTO_RAM_MIN_BYTES};
+
+        // `set_total_ram_source` takes a plain fn pointer (no captures), and
+        // only the first `set` wins per process, so inject one source and
+        // exercise the clamp math directly for the other sizes.
+        assert!(crate::ram::set_total_ram_source(zero_ram));
+        assert_eq!(crate::ram::default_ram_bytes(), AUTO_RAM_MIN_BYTES);
+
+        fn budget(total: u64) -> u64 {
+            (total / crate::ram::AUTO_RAM_DIVISOR)
+                .clamp(crate::ram::AUTO_RAM_MIN_BYTES, AUTO_RAM_MAX_BYTES)
+        }
+        assert_eq!(budget(0), 128 * 1024 * 1024);
+        assert_eq!(budget(512 * 1024 * 1024), AUTO_RAM_MIN_BYTES);
+        // The production machines: ~15.5 GiB -> 1_039_400_960 (~991 MiB),
+        // 11 GiB -> 704 MiB.
+        assert_eq!(budget(15 * GIB + 500 * 1024 * 1024), 1_039_400_960);
+        assert_eq!(budget(11 * GIB), 704 * 1024 * 1024);
+        // Huge host: upper clamp.
+        assert_eq!(budget(64 * GIB), AUTO_RAM_MAX_BYTES);
+
+        // Explicit config always wins over the machine default.
+        let cfg = Par2Config {
+            redundancy_percent: 5,
+            max_ram_bytes: Some(7 * 1024 * 1024),
+        };
+        assert_eq!(cfg.effective_max_ram_bytes(), 7 * 1024 * 1024);
+        assert!(!cfg.is_ram_auto());
+        assert!(Par2Config::default().is_ram_auto());
+    }
+
+    fn zero_ram() -> Option<u64> {
+        None
+    }
+
+    #[test]
+    fn auto_ram_lets_large_files_reach_requested_redundancy() {
+        // A ~3 GB file at 5% needs ~150 MB of recovery data: capped at the old
+        // fixed 128 MiB default, not capped with the auto budget of any of
+        // the production machines (>= 704 MiB there; 256 MiB is enough).
+        let seg = 768_000u64;
+        let size = 3 * GIB + 141_957_412;
+        let old = Par2Config {
+            redundancy_percent: 5,
+            max_ram_bytes: Some(128 * 1024 * 1024),
+        };
+        assert!(Par2Plan::compute(size, seg, old).unwrap().is_capped());
+
+        // 256 MiB (the auto budget of a 4 GB machine) is enough for the
+        // requested 5%: not capped, and the plan stores the full requested
+        // recovery. Injection-free (explicit Some) to stay deterministic
+        // despite the process-global RAM source.
+        let auto = Par2Config {
+            redundancy_percent: 5,
+            max_ram_bytes: Some(256 * 1024 * 1024),
+        };
+        assert_eq!(auto.effective_max_ram_bytes(), 256 * 1024 * 1024);
+        let plan = Par2Plan::compute(size, seg, auto).unwrap();
+        assert!(!plan.is_capped());
+        assert_eq!(plan.recovery_slices, plan.requested_recovery_slices);
+        assert!(plan.estimated_ram_bytes() <= auto.effective_max_ram_bytes());
+    }
+
+    #[test]
+    fn max_ram_bytes_serialization_round_trip() {
+        // Old versions wrote the old fixed default: it loads as auto.
+        let legacy: Par2Config =
+            serde_json::from_str(r#"{"redundancy_percent":5,"max_ram_bytes":134217728}"#).unwrap();
+        assert!(legacy.is_ram_auto());
+
+        // Any other value is an explicit choice.
+        let old: Par2Config =
+            serde_json::from_str(r#"{"redundancy_percent":5,"max_ram_bytes":268435456}"#).unwrap();
+        assert_eq!(old.max_ram_bytes, Some(256 * 1024 * 1024));
+
+        // Newer config files may omit it entirely: loads as auto.
+        let compact: Par2Config = serde_json::from_str(r#"{"redundancy_percent":5}"#).unwrap();
+        assert!(compact.is_ram_auto());
+        assert_eq!(compact, Par2Config::default());
+
+        // Auto never serializes: saving a loaded config does not persist the
+        // machine-resolved value as if the user had configured it.
+        let json = serde_json::to_value(Par2Config::default()).unwrap();
+        assert_eq!(json, serde_json::json!({"redundancy_percent": 5}));
+        let back: Par2Config = serde_json::from_value(json).unwrap();
+        assert!(back.is_ram_auto());
+
+        // Explicit value round-trips untouched.
+        let json = serde_json::to_value(old).unwrap();
+        assert_eq!(json["max_ram_bytes"], 268_435_456u64);
+        assert_eq!(serde_json::from_value::<Par2Config>(json).unwrap(), old);
     }
 }

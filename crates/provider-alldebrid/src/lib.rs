@@ -688,7 +688,6 @@ impl AllDebridProvider {
     /// and size stand in for the missing infos; otherwise the infos error
     /// stands.
     async fn confirm_by_unlock(&self, info: LinkInfo) -> Result<LinkInfo, SourceError> {
-        let infos_err = info.error.clone();
         match self.client.unlock(&info.link).await {
             Ok(u) => Ok(LinkInfo {
                 filename: u.filename,
@@ -696,9 +695,10 @@ impl AllDebridProvider {
                 error: None,
                 ..info
             }),
-            Err(_) => Err(infos_err
-                .as_ref()
-                .map_or_else(|| SourceError::Unavailable("link down".into()), map_error)),
+            // The unlock's own error decides: LINK_DOWN confirms a dead
+            // link; anything else (rate limit, account, network, an expired
+            // id) is reported as itself, never as the infos LINK_DOWN.
+            Err(e) => Err(e),
         }
     }
 

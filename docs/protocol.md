@@ -21,7 +21,8 @@ worker                                   coordinador
   │ POST /heartbeat {progress, resolved} ─►│ valida lease, renueva, detecta reutilización
   │◄────── {lease_expires_at, stop?}       │
   │ POST /complete {nzb, sha256…} ────────►│ valida NZB, guarda, catálogo (idempotente)
-  │ POST /fail {error, retryable} ────────►│ retrying | failed
+  │ POST /fail {error, retryable, ────────►│ retrying (quizá con demora) | failed
+  │   retry_after_secs?}                  │
 ```
 
 `stop`: `cancelled_by_admin`, `lease_lost`, `already_available`, `queue_paused`.
@@ -115,6 +116,14 @@ archivo para cualquier enlace (antes sólo con `source_id`, es decir, magnets).
 fallos recuperables o leases caducados, `failed` al agotar intentos y
 `cancelled` por el administrador. Estados reservados para fases posteriores:
 `resolving`, `searching`, `awaiting_verification`, `paused`.
+
+`retry_after_secs` (opcional en `/fail`, workers antiguos no lo envían): el
+worker lo pide cuando el enlace está confirmadamente caído (p. ej.
+`LINK_DOWN` confirmado por `link/unlock`). El coordinador guarda `not_before`
+y no reasigna el trabajo hasta que pase (máximo 7 días, valor recortado si un
+worker pide más). Un enlace «no disponible» falla el trabajo a partir del
+segundo intento: un enlace muerto informado dos veces con horas de diferencia
+está muerto. El reintento manual del administrador borra la demora.
 
 ## Garantías
 

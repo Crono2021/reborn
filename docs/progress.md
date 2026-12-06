@@ -90,6 +90,55 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > tienen un tiempo de espera de 20 s. Test de regresión con un servidor que
 > rechaza lo que supere el límite (falla sin el arreglo: pico 7 de 6).
 
+> **Enlaces caídos: recomprobación con otras cuentas (2026-12-06)** — **Simulado**:
+> el worker confirma `LINK_DOWN` con `link/unlock` y lo reporta como
+> `SourceError::Unavailable`; en `/fail` pide `retry_after_secs` de 6 h y
+> envía `source_account`, una huella anónima de su clave de AllDebrid (hash
+> truncado, nunca la clave; también va en `/claim`). Los ids caducados de
+> AllDebrid (`DELAYED_INVALID_ID`, `STREAM_INVALID_GEN_ID`) siguen con
+> reintento inmediato. El coordinador guarda cada aviso por cuenta
+> (`job_unavailable_reports`) y `jobs.not_before` (recortado a 7 días):
+> - 1.ª cuenta que lo ve caído → se recomprueba a las 6 h con **otra** cuenta;
+> - 2.ª cuenta distinta → última comprobación a las 24 h con una tercera;
+> - 3.ª cuenta distinta → `failed` con «link unavailable: reported down by 3
+>   different accounts».
+>
+> La misma cuenta no recibe ese enlace durante 48 h; después puede volver a
+> probarlo (una red con una sola cuenta no se atasca; el límite de intentos
+> lo cierra). Workers sin huella cuentan como una cuenta por worker. El
+> reintento manual/bulk borra la demora y los avisos. Pruebas: almacén (tres
+> cuentas, una sola cuenta, workers antiguos, huella mal formada, recorte,
+> migración) y E2E del worker con el mock de AllDebrid.
+
+> **Reanudar tras reiniciar (2026-12-06)** — **Simulado**: una parada limpia
+> ya no devuelve el trabajo a la cola; al volver, el coordinador re-emite la
+> asignación activa más antigua del worker con un token nuevo (el viejo queda
+> invalidado) y el mismo intento, y el checkpoint local evita republicar
+> artículos confirmados (test E2E con reinicio a mitad de fichero, sin
+> duplicados).
+
+> **Checkpoints acotados y RAM de PAR2 según la máquina (2026-12-06)** —
+> **Simulado**: cada hora se eliminan los checkpoints de trabajos terminados
+> y entregados con más de 6 h de inactividad, y cualquier checkpoint con más
+> de 72 h sin cambios. Cada trabajo se borra en una sola transacción. SQLite
+> recupera disco con `auto_vacuum=INCREMENTAL` (las bases existentes se
+> convierten al abrirlas) y un checkpoint del WAL. El presupuesto automático
+> de PAR2 usa 1/16 de la RAM entre 128 MiB y 1 GiB. Por debajo de 512 MiB el
+> mínimo se reduce a un cuarto de la RAM, con un suelo de 1 MiB. El valor
+> antiguo de 128 MiB guardado en la configuración activa el cálculo automático.
+
+> **Benchmark del pipeline (2026-12-06)** — **Validado con NNTP real** en dos
+> equipos con 26 y 14 conexiones fijas. Cada variante completó dos rondas
+> de 8 GiB de datos sintéticos en un coordinador aislado. El mock de
+> AllDebrid añadió 800 ms de latencia por petición y dos enlaces caídos por
+> ronda. El caudal útil divide los bytes de origen por el tiempo de ambas
+> rondas. La base `5dfcbc6` dio **64,6 MB/s** y el PR #21 `7381317` dio
+> **94,1 MB/s** (+45,6 %). El pipeline `4caa3b7` dio **92,9 MB/s** (−1,2 %
+> frente al PR #21). El pipeline hizo **4 intentos** sobre enlaces caídos frente a
+> **17** en el PR #21, con los mismos 16 trabajos válidos completados. Las
+> dos pasadas sitúan el caudal del pipeline cerca del PR #21. La confirmación
+> de enlaces con cuentas reales de AllDebrid queda pendiente.
+
 > **TMDB, panel renovado y rondas de reintento (2026-12-03)** — **Simulado**:
 > - **TMDB en el coordinador** (`crates/coordinator/src/tmdb.rs`): clave v3 o
 >   token v4 guardados como `Secret` desde Ajustes; título, año, sinopsis corta,
@@ -213,6 +262,33 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 >   lector propio.
 > - **Sin validar con servicios reales** (sin claves de TMDB/TheTVDB).
 
+> **Tubería de trabajos: prefetch y completado en segundo plano (2026-12-06)** — **Simulado**
+> (tests con mocks; medición del hueco entre trabajos de producción: ~5–6 s p50 entre el
+> último artículo del trabajo N y el primero del N+1, 14–15 % del tiempo):
+> - Protocolo: `ClaimRequest.prefetch` (`#[serde(default)]`). Con `prefetch: true`, un worker
+>   con exactamente una asignación activa puede recibir una segunda — nunca tres. Los
+>   coordinadores antiguos ignoran el campo y responden Empty (busy): el worker simplemente
+>   no hace prefetch.
+> - Worker: cuando la fase de datos del trabajo actual termina (`on_finalize` en
+>   `RunObserver`, disparado por `transfer_job_with_observer` antes de publicar los volúmenes
+>   PAR2), una tarea en segundo plano reclama con `prefetch: true`, consulta los metadatos
+>   en AllDebrid y arranca sus heartbeats. Al arrancar el siguiente trabajo se reutilizan
+>   los metadatos. `link/unlock` se hace al abrir el archivo. Si la preparación detecta un
+>   enlace caído, se informa con `fail()` y se intenta otro. Los metadatos caducan
+>  (`MAX_PREFETCH_AGE`, 10 min): si esperó demasiado, se resuelve de nuevo.
+> - Worker: `client.complete()` (con sus reintentos) se envía en segundo plano
+>  (`Completions`, máximo 2 en vuelo) mientras se resuelve el prefetch. El worker conserva
+>  los heartbeats de la asignación terminada durante el envío y sus reintentos. El apagado
+>  limpio espera hasta 60 s por los envíos pendientes. El trabajo N+1 publica cuando acaba
+>  el N y se registra su resultado para la deduplicación.
+> - Pruebas (mocks) del límite de dos asignaciones, de la entrega del primer resultado
+>  mientras AllDebrid retiene la respuesta de metadatos del segundo enlace, de la sustitución
+>  de un enlace preparado que está caído y del apagado con envíos pendientes. Un prefetch en
+>  curso se espera (nunca se aborta,
+>  para no dejar asignaciones huérfanas); los enlaces NZB no se resuelven con AllDebrid; el
+>  trabajo preparado se devuelve a la cola si el worker se para, se pausa o va a actualizarse.
+>  **Pendiente** el efecto de este ajuste de entrega en NNTP real.
+
 ## Resumen por fase
 
 | Fase | Estado |
@@ -221,7 +297,7 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 | 2. PoC del motor | **Simulado**: streaming → yEnc → NNTP → NZB → reconstrucción con SHA-256 idéntico; memoria acotada hasta 100 GB |
 | 3. Proveedores | AllDebrid **Simulado**; NNTP+TLS **Simulado**; llavero del SO **Implementado** (no probado con el llavero real para no tocar el del usuario); checkpoints **Simulado** |
 | 4. Motor completo | concurrencia, backpressure, pausa/reanudación, limitadores en caliente, nombres aleatorios, descansos/cuotas/horarios **Simulado** |
-| 5. Coordinador | cola, leases, heartbeats, reaper, deduplicación, catálogo, NZB, auth **Simulado** (incluida concurrencia de 50 workers) |
+| 5. Coordinador | cola, leases, heartbeats, reaper, reanudación del trabajo en curso tras reinicio del worker (mismo assignment, token rotado, `resumed`), deduplicación, catálogo, NZB, auth **Simulado** (incluida concurrencia de 50 workers) |
 | 6. Búsqueda | catálogo interno + Newznab **Simulado**; validación real **Bloqueado** (sin indexador, no bloquea el MVP) |
 | 7. Escritorio (Tauri) | **Implementado**: asistente, inicio, transferencias, NZB, colaborar, ajustes, bandeja, es/en; UI verificada en navegador con IPC simulado; `.app` de macOS compilado y arrancado |
 | 8. Panel admin | **Implementado** y verificado en navegador contra el coordinador real local (login, importación, tokens, móvil) |
@@ -411,7 +487,10 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 
 - **Generación PAR 2.0 en streaming** (D37): implementada en `crates/par2`
   (0 dependencias externas, 0 disco, SIMD `AVX2`/`SSSE3`/`NEON` + pool por
-  núcleo, activada por defecto al 5 % con techo de 128 MiB/archivo) e integrada
+  núcleo, activada por defecto al 5 % con techo de RAM auto-dimensionado a la
+  máquina — `clamp(RAM total / 16, 128 MiB, 1 GiB)`, `/proc/meminfo` en Linux,
+  128 MiB si no se detecta; un `--par2-max-ram` explícito siempre gana y el
+  valor auto no se persiste —) e integrada
   en motor, checkpoint SQLite (`par2_sets`), worker, CLI (`--par2`,
   `--par2-max-ram`) y coordinador (`accepts_par2_companions`). Validado con
   `par2cmdline` 0.8.1 real (verificación y reparación de archivos MKV con

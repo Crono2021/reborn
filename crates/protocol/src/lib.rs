@@ -101,6 +101,16 @@ pub struct ClaimRequest {
     /// Worker can use a fresh checkpoint for a replica repair.
     #[serde(default)]
     pub supports_replica_generation: bool,
+    /// Worker asks to prepare a second assignment while it finishes the
+    /// current one (at most one extra; never more than two active).
+    /// Older coordinators ignore the field and answer Empty when busy.
+    #[serde(default)]
+    pub prefetch: bool,
+    /// Anonymous fingerprint of the worker's hoster account (see
+    /// [`FailRequest::source_account`]): links this account just reported
+    /// down go to workers with other accounts first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_account: Option<String>,
 }
 
 fn yes() -> bool {
@@ -477,6 +487,22 @@ pub struct FailRequest {
     /// Redacted, human-readable reason.
     pub error: String,
     pub retryable: bool,
+    /// When `retryable` and set: delay before the coordinator hands this job
+    /// out again (e.g. a hoster link confirmed down now may return later).
+    /// Absent on old workers; coordinators ignore it otherwise and clamp it
+    /// to a sane maximum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+    /// Anonymous fingerprint of the hoster account that saw the failure (a
+    /// truncated hash of the AllDebrid key, never the key). A link reported
+    /// down is re-checked by a different account before it is given up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_account: Option<String>,
+    /// The assignment was never started (a prepared job handed back on
+    /// shutdown/pause): requeue it without spending an attempt. Older
+    /// coordinators ignore the flag and treat it as a retryable failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub release: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -532,6 +558,27 @@ mod version_tests {
         assert!(c.enabled);
         assert_eq!(c.catalog.done, 2);
         assert!(c.online.is_empty());
+    }
+
+    #[test]
+    fn claim_request_prefetch_defaults_for_old_workers() {
+        // An old worker never sends `prefetch`: it must deserialize as false.
+        let r: ClaimRequest =
+            serde_json::from_str(r#"{"protocol_version":1,"supports_hoster_source":true}"#)
+                .unwrap();
+        assert!(!r.prefetch);
+        assert!(!r.supports_nzb_source);
+        // A newer coordinator ignores the extra field when replying.
+        let json = serde_json::to_string(&ClaimRequest {
+            protocol_version: 1,
+            supports_nzb_source: false,
+            supports_hoster_source: true,
+            supports_replica_generation: true,
+            prefetch: true,
+            source_account: None,
+        })
+        .unwrap();
+        assert!(json.contains("\"prefetch\":true"));
     }
 
     #[test]

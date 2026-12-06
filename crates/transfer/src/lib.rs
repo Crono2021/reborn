@@ -15,10 +15,13 @@ pub mod restore;
 pub mod split;
 pub mod verify;
 
-pub use checkpoint::{CheckpointStore, PosterIdentity};
+pub use checkpoint::{
+    CheckpointStore, PRUNE_COMPLETED_AFTER_SECS, PRUNE_IN_PROGRESS_AFTER_SECS, PosterIdentity,
+    PruneStats,
+};
 pub use control::{Progress, ProgressSnapshot, TransferControl};
 pub use engine::{Engine, EngineConfig, FileInput, FileOutcome, TransferError};
-pub use job::{JobOutcome, transfer_job};
+pub use job::{JobOutcome, OnFinalize, transfer_job, transfer_job_with_observer};
 pub use limiter::{Limits, RateLimiter};
 pub use pool::NntpPool;
 pub use reborn_obfuscate::{ObfuscationConfig, ObfuscationProfile};

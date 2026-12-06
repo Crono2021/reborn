@@ -980,8 +980,9 @@ async fn default_par2_posts_obfuscated_recovery_volumes_and_repairs_damage() {
     let size = 2_345_678;
     origin.add("Pelicula.4K.2026.mkv", FileSpec::new(size, 99));
 
-    // EngineConfig::default() has PAR2 enabled by default (5%, 128 MiB max RAM)
-    // and strong per-article obfuscation enabled.
+    // EngineConfig::default() has PAR2 enabled by default (5% redundancy,
+    // machine-sized auto max RAM: 128 MiB..1 GiB) and strong per-article
+    // obfuscation enabled.
     let cfg = EngineConfig {
         segment_size: SEG,
         buffer_budget: 8 * 1024 * 1024,
@@ -993,7 +994,7 @@ async fn default_par2_posts_obfuscated_recovery_volumes_and_repairs_damage() {
     };
     assert!(cfg.par2.is_enabled());
     assert_eq!(cfg.par2.redundancy_percent, 5);
-    assert_eq!(cfg.par2.max_ram_bytes, 128 * 1024 * 1024);
+    assert!(cfg.par2.effective_max_ram_bytes() >= 128 * 1024 * 1024);
 
     let e = Engine::new(
         cfg,
@@ -1231,7 +1232,7 @@ async fn par2_interrupted_during_volume_upload_and_before_commit_recovers_cleanl
         backoff_max: Duration::from_millis(20),
         par2: Par2Config {
             redundancy_percent: 10,
-            max_ram_bytes: 16 * 1024 * 1024,
+            max_ram_bytes: Some(16 * 1024 * 1024),
         },
         ..Default::default()
     };
@@ -1368,7 +1369,7 @@ async fn persistent_pool_reuses_connections_across_par2_and_jobs() {
         newsgroups: vec!["alt.binaries.test".into()],
         par2: Par2Config {
             redundancy_percent: 10,
-            max_ram_bytes: 16 * 1024 * 1024,
+            max_ram_bytes: Some(16 * 1024 * 1024),
         },
         ..Default::default()
     };
