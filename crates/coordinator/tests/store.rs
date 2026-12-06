@@ -269,6 +269,7 @@ fn claim_resumes_the_workers_active_assignment() {
                 error: "stale".into(),
                 retryable: true,
                 retry_after_secs: None,
+                source_account: None,
             },
             T0 + 11
         ),
@@ -333,6 +334,7 @@ fn attempts_are_bounded_and_failures_recorded() {
                 error: "boom apikey=SECRET".into(),
                 retryable: true,
                 retry_after_secs: None,
+                source_account: None,
             },
             T0 + i,
         )
@@ -1031,6 +1033,27 @@ fn binary_dedup_multifile_and_unavailable_nzb() {
     assert_eq!(st, DuplicateStatus::Unique);
 }
 
+fn fail_down(s: &Store, w: &str, a: reborn_protocol::Assignment, account: Option<&str>, now: i64) {
+    s.fail(
+        w,
+        &FailRequest {
+            assignment_id: a.assignment_id,
+            lease_token: a.lease_token,
+            error: "LINK_DOWN".into(),
+            retryable: true,
+            retry_after_secs: Some(6 * 60 * 60),
+            source_account: account.map(str::to_owned),
+        },
+        now,
+    )
+    .unwrap();
+}
+
+const ACC1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ACC2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const ACC3: &str = "cccccccccccccccccccccccccccccccc";
+const H: i64 = 60 * 60;
+
 #[test]
 fn unavailable_link_retry_is_delayed_and_bounded() {
     let s = Store::open_in_memory(settings()).unwrap();
@@ -1040,74 +1063,141 @@ fn unavailable_link_retry_is_delayed_and_bounded() {
         T0,
     )
     .unwrap();
-    let (w, _) = worker(&s, "w");
-    // the live job must be claimable while the dead one waits
-    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    let (w1, _) = worker(&s, "w1");
+    let (w1b, _) = worker(&s, "w1b");
+    let (w2, _) = worker(&s, "w2");
+    let (w3, _) = worker(&s, "w3");
+    s.set_worker_source_account(&w1, Some(ACC1)).unwrap();
+    s.set_worker_source_account(&w1b, Some(ACC1)).unwrap();
+    s.set_worker_source_account(&w2, Some(ACC2)).unwrap();
+    s.set_worker_source_account(&w3, Some(ACC3)).unwrap();
+
+    let a = s.claim(&w1, T0).unwrap().unwrap().assignment;
     assert!(a.link.ends_with("/dead"), "pending jobs go first");
-    s.fail(
-        &w,
-        &FailRequest {
-            assignment_id: a.assignment_id,
-            lease_token: a.lease_token,
-            error: "link down".into(),
-            retryable: true,
-            retry_after_secs: Some(6 * 60 * 60),
-        },
-        T0 + 1,
-    )
-    .unwrap();
-    let j = s.job(&a.job_id).unwrap();
+    let dead = a.job_id.clone();
+    fail_down(&s, &w1, a, Some(ACC1), T0 + 1);
+    let j = s.job(&dead).unwrap();
     assert_eq!(j.state, "retrying");
-    assert_eq!(j.not_before, T0 + 1 + 6 * 60 * 60);
+    assert_eq!(j.not_before, T0 + 1 + 6 * H);
+
     // the live job is served while the dead one waits
-    let b = s.claim(&w, T0 + 2).unwrap().unwrap().assignment;
+    let b = s.claim(&w2, T0 + 2).unwrap().unwrap().assignment;
     assert!(b.link.ends_with("/live"));
     s.fail(
-        &w,
+        &w2,
         &FailRequest {
             assignment_id: b.assignment_id,
             lease_token: b.lease_token,
             error: "done with it".into(),
             retryable: false,
             retry_after_secs: None,
+            source_account: None,
         },
         T0 + 3,
     )
     .unwrap();
-    // not claimable before not_before
-    assert!(s.claim(&w, T0 + 4).unwrap().is_none());
-    // claimable afterwards
-    let c = s
-        .claim(&w, T0 + 1 + 6 * 60 * 60 + 2)
+    assert!(
+        s.claim(&w3, T0 + 4).unwrap().is_none(),
+        "not before not_before"
+    );
+
+    // after the delay, the same account (another worker) does not get it…
+    let t = T0 + 1 + 6 * H + 1;
+    assert!(s.claim(&w1b, t).unwrap().is_none(), "same account waits");
+    // …a different account re-checks it, and confirms it down
+    let c = s.claim(&w2, t).unwrap().unwrap().assignment;
+    assert_eq!(c.job_id, dead);
+    fail_down(&s, &w2, c, Some(ACC2), t + 1);
+    let j = s.job(&dead).unwrap();
+    assert_eq!(j.state, "retrying", "two accounts are not enough");
+    assert_eq!(j.not_before, t + 1 + UNAVAILABLE_LAST_CHECK_SECS as i64);
+
+    // a third account takes the last check, much later
+    let t = t + 1 + UNAVAILABLE_LAST_CHECK_SECS as i64 + 1;
+    let d = s.claim(&w3, t).unwrap().unwrap().assignment;
+    assert_eq!(d.job_id, dead);
+    fail_down(&s, &w3, d, Some(ACC3), t + 1);
+    let j = s.job(&dead).unwrap();
+    assert_eq!(j.state, "failed", "three accounts agree: unavailable");
+    assert!(
+        j.last_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with(LINK_UNAVAILABLE_ERROR)),
+        "{j:?}"
+    );
+    assert_eq!(j.not_before, 0);
+
+    // the admin retry clears the delay and the reports
+    s.retry_job(&dead, t + 2).unwrap();
+    let j = s.job(&dead).unwrap();
+    assert_eq!(j.state, "pending");
+    assert_eq!(j.not_before, 0);
+    assert!(s.claim(&w1, t + 3).unwrap().is_some(), "reports cleared");
+}
+
+#[test]
+fn single_account_rechecks_after_the_exclusion_window() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/dead", 0, T0)
+        .unwrap();
+    let (w, _) = worker(&s, "w");
+    s.set_worker_source_account(&w, Some(ACC1)).unwrap();
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    fail_down(&s, &w, a, Some(ACC1), T0);
+    // the only account in the network may not re-check before 48 h…
+    assert!(s.claim(&w, T0 + 6 * H + 1).unwrap().is_none());
+    assert!(
+        s.claim(&w, T0 + UNAVAILABLE_SAME_ACCOUNT_SECS - 1)
+            .unwrap()
+            .is_none()
+    );
+    // …but then it does, so the job never gets stuck
+    let b = s
+        .claim(&w, T0 + UNAVAILABLE_SAME_ACCOUNT_SECS)
         .unwrap()
         .unwrap()
         .assignment;
-    assert!(
-        c.link.ends_with("/dead"),
-        "delayed job claimable after not_before"
-    );
-    // second "unavailable" failure: the job is failed, not retrying
-    s.fail(
+    fail_down(
+        &s,
         &w,
-        &FailRequest {
-            assignment_id: c.assignment_id,
-            lease_token: c.lease_token,
-            error: "link down".into(),
-            retryable: true,
-            retry_after_secs: Some(6 * 60 * 60),
-        },
-        T0 + 1 + 6 * 60 * 60 + 3,
-    )
-    .unwrap();
-    let j = s.job(&c.job_id).unwrap();
-    assert_eq!(j.state, "failed", "a dead link reported twice is dead");
+        b,
+        Some(ACC1),
+        T0 + UNAVAILABLE_SAME_ACCOUNT_SECS + 2,
+    );
+    let j = s.job(&a_job(&s)).unwrap();
+    assert_eq!(j.state, "retrying", "one account counts once");
     assert_eq!(j.attempts, 2);
-    // the admin retry clears the delay and the attempt budget
-    s.retry_job(&c.job_id, T0 + 9).unwrap();
-    let j = s.job(&c.job_id).unwrap();
-    assert_eq!(j.state, "pending");
-    assert_eq!(j.not_before, 0);
-    assert!(s.claim(&w, T0 + 10).unwrap().is_some());
+}
+
+#[test]
+fn workers_without_fingerprint_count_as_their_own_account() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/dead", 0, T0)
+        .unwrap();
+    let (old1, _) = worker(&s, "old1");
+    let (old2, _) = worker(&s, "old2");
+    let a = s.claim(&old1, T0).unwrap().unwrap().assignment;
+    fail_down(&s, &old1, a, None, T0);
+    let t = T0 + 6 * H + 1;
+    assert!(s.claim(&old1, t).unwrap().is_none(), "same worker waits");
+    let b = s.claim(&old2, t).unwrap().unwrap().assignment;
+    fail_down(&s, &old2, b, None, t);
+    let j = s.job(&a_job(&s)).unwrap();
+    assert_eq!(j.state, "retrying");
+    assert_eq!(j.not_before, t + UNAVAILABLE_LAST_CHECK_SECS as i64);
+    // a malformed fingerprint is not trusted as an account either
+    s.set_worker_source_account(&old1, Some("not-hex!"))
+        .unwrap();
+    assert!(
+        s.claim(&old1, t + UNAVAILABLE_LAST_CHECK_SECS as i64 + 1)
+            .unwrap()
+            .is_none(),
+        "falls back to the per-worker account, which already reported"
+    );
+}
+
+fn a_job(s: &Store) -> String {
+    s.list_jobs(None, None, 10, 0).unwrap()[0].id.clone()
 }
 
 #[test]
@@ -1125,6 +1215,7 @@ fn retry_after_is_clamped_and_absent_field_keeps_old_behaviour() {
             error: "link down".into(),
             retryable: true,
             retry_after_secs: Some(365 * 24 * 60 * 60),
+            source_account: None,
         },
         T0 + 1,
     )
@@ -1153,6 +1244,7 @@ fn retry_after_is_clamped_and_absent_field_keeps_old_behaviour() {
             error: "boom".into(),
             retryable: true,
             retry_after_secs: None,
+            source_account: None,
         },
         T0 + 2 + MAX_RETRY_AFTER_SECS as i64,
     )
@@ -1180,6 +1272,7 @@ fn retry_after_is_clamped_and_absent_field_keeps_old_behaviour() {
             error: "gone".into(),
             retryable: false,
             retry_after_secs: Some(6 * 60 * 60),
+            source_account: None,
         },
         T0 + 5 + MAX_RETRY_AFTER_SECS as i64,
     )
@@ -1205,7 +1298,8 @@ fn migration_adds_not_before_to_an_existing_database() {
         let mut conn = rusqlite::Connection::open(&db).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         let prev = reborn_coordinator::store::MIGRATIONS;
-        let prev = &prev[..prev.len() - 1];
+        // before `not_before` and the per-account down reports
+        let prev = &prev[..prev.len() - 2];
         Migrations::new(prev.iter().map(|m| M::up(m)).collect())
             .to_latest(&mut conn)
             .unwrap();
@@ -1235,14 +1329,17 @@ fn migration_adds_not_before_to_an_existing_database() {
             error: "down".into(),
             retryable: true,
             retry_after_secs: Some(60),
+            source_account: None,
         },
         5,
     )
     .unwrap();
     assert_eq!(s.job("j1").unwrap().not_before, 65);
     assert!(s.claim(&w, 6).unwrap().is_none(), "delay applies");
+    // another account re-checks it after the delay
+    let (w2, _) = worker(&s, "w2");
     assert!(
-        s.claim(&w, 66).unwrap().is_some(),
+        s.claim(&w2, 66).unwrap().is_some(),
         "claimable after the delay"
     );
 }

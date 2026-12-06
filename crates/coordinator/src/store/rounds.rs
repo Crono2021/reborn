@@ -88,6 +88,7 @@ mod tests {
                 error: "hoster down".into(),
                 retryable: true,
                 retry_after_secs: None,
+                source_account: None,
             },
             now,
         )

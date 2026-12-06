@@ -106,6 +106,11 @@ pub struct ClaimRequest {
     /// Older coordinators ignore the field and answer Empty when busy.
     #[serde(default)]
     pub prefetch: bool,
+    /// Anonymous fingerprint of the worker's hoster account (see
+    /// [`FailRequest::source_account`]): links this account just reported
+    /// down go to workers with other accounts first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_account: Option<String>,
 }
 
 fn yes() -> bool {
@@ -488,6 +493,11 @@ pub struct FailRequest {
     /// to a sane maximum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_secs: Option<u64>,
+    /// Anonymous fingerprint of the hoster account that saw the failure (a
+    /// truncated hash of the AllDebrid key, never the key). A link reported
+    /// down is re-checked by a different account before it is given up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_account: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -560,6 +570,7 @@ mod version_tests {
             supports_hoster_source: true,
             supports_replica_generation: true,
             prefetch: true,
+            source_account: None,
         })
         .unwrap();
         assert!(json.contains("\"prefetch\":true"));

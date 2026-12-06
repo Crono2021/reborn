@@ -213,6 +213,7 @@ impl CoordinatorClient {
         nzb: bool,
         hoster: bool,
         prefetch: bool,
+        source_account: Option<String>,
     ) -> Result<proto::ClaimResponse, CoordError> {
         self.post(
             "claim",
@@ -222,6 +223,7 @@ impl CoordinatorClient {
                 supports_hoster_source: hoster,
                 supports_replica_generation: true,
                 prefetch,
+                source_account,
             },
             true,
         )
@@ -702,13 +704,14 @@ async fn release_prefetched(client: &CoordinatorClient, prefetched: &mut Option<
             error: "released before start: worker not available".into(),
             retryable: true,
             retry_after_secs: None,
+            source_account: None,
         })
         .await;
 }
 
 /// The coordinator's view of a failed run: whether it may be retried and,
 /// for a hoster link confirmed down, how long to wait first.
-fn fail_request(a: &proto::Assignment, e: &WorkerError) -> proto::FailRequest {
+fn fail_request(ctx: &WorkerContext, a: &proto::Assignment, e: &WorkerError) -> proto::FailRequest {
     let retryable = !e.is_account_problem() && !e.is_permanent();
     // A confirmed dead hoster link is retried hours later, not immediately:
     // asking again now just burns the worker's time. Expired AllDebrid
@@ -728,6 +731,7 @@ fn fail_request(a: &proto::Assignment, e: &WorkerError) -> proto::FailRequest {
         error: reborn_core::redact(&e.to_string()),
         retryable,
         retry_after_secs,
+        source_account: retry_after_secs.and_then(|_| ctx.source_account()),
     }
 }
 
@@ -826,7 +830,7 @@ async fn run_inner(
         // path (prefetch) never gets here between jobs.
         completions.wait_idle().await;
         let (nzb, hoster) = ctx.source_capabilities();
-        let claim = match client.claim(nzb, hoster, false).await {
+        let claim = match client.claim(nzb, hoster, false, ctx.source_account()).await {
             Ok(c) => {
                 ctx.status.coordinator_ok();
                 c
@@ -1084,7 +1088,7 @@ async fn run_one(
             // the download or the link resolution was cancelled).
             let stopped_by_shutdown = reason.is_none() && stop.is_cancelled();
             if reason.is_none() && !stopped_by_shutdown {
-                let _ = client.fail(&fail_request(&a, &e)).await;
+                let _ = client.fail(&fail_request(ctx, &a, &e)).await;
             }
             if e.is_account_problem() {
                 let _ = client
@@ -1129,7 +1133,10 @@ async fn prefetch_next(
         let (nzb, hoster) = ctx.source_capabilities();
         // Unreachable, busy or older coordinator (answers Empty): no
         // prefetch this time.
-        let claim = client.claim(nzb, hoster, true).await.ok()?;
+        let claim = client
+            .claim(nzb, hoster, true, ctx.source_account())
+            .await
+            .ok()?;
         let a = claim.assignment?;
         tracing::info!(job = %a.job_id, attempt = a.attempt, "prefetching next assignment");
         let control = TransferControl::new();
@@ -1174,6 +1181,7 @@ async fn prefetch_next(
                         error: reborn_core::redact(&e.to_string()),
                         retryable: true,
                         retry_after_secs: None,
+                        source_account: None,
                     })
                     .await;
                 return None;
@@ -1181,7 +1189,7 @@ async fn prefetch_next(
             Err(e) => {
                 drop(heartbeats);
                 tracing::warn!(job = %a.job_id, error = %e, "prefetched link failed to resolve");
-                let _ = client.fail(&fail_request(&a, &e)).await;
+                let _ = client.fail(&fail_request(ctx, &a, &e)).await;
             }
         }
     }

@@ -413,6 +413,17 @@ CREATE INDEX nzb_grabs_day ON nzb_grabs(day);
     r#"
 ALTER TABLE jobs ADD COLUMN not_before INTEGER NOT NULL DEFAULT 0;
 "#,
+    // Which hoster accounts (anonymous fingerprints) reported a job's link
+    // down: it is re-checked by other accounts before being given up.
+    r#"
+ALTER TABLE workers ADD COLUMN source_account TEXT;
+CREATE TABLE job_unavailable_reports (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    account TEXT NOT NULL,
+    reported_at INTEGER NOT NULL,
+    PRIMARY KEY (job_id, account)
+);
+"#,
 ];
 
 mod external_nzb;
@@ -453,10 +464,30 @@ const MAX_TITLE_CHARS: usize = 200;
 /// Upper bound for a worker-supplied `retry_after_secs` (an untrusted value):
 /// a longer requested delay is clamped to one week.
 pub const MAX_RETRY_AFTER_SECS: u64 = 7 * 24 * 60 * 60;
-/// A link the worker confirmed unavailable (e.g. AllDebrid `LINK_DOWN`) gets
-/// at most this many attempts before the job is marked failed: a dead link
-/// reported twice, hours apart, is dead.
-pub const MAX_UNAVAILABLE_ATTEMPTS: i64 = 2;
+/// A link reported down (e.g. AllDebrid `LINK_DOWN`) by this many different
+/// hoster accounts is given up as unavailable.
+pub const UNAVAILABLE_CONFIRMATIONS: i64 = 3;
+/// After the second account confirms a link down, the last check waits at
+/// least this long.
+pub const UNAVAILABLE_LAST_CHECK_SECS: u64 = 24 * 60 * 60;
+/// An account that reported a link down is not handed that link again for
+/// this long (other accounts check it first). Past it the same account may
+/// re-check, so a network with a single account never gets stuck; the
+/// job's normal attempt budget still ends it.
+pub const UNAVAILABLE_SAME_ACCOUNT_SECS: i64 = 48 * 60 * 60;
+/// Error recorded on a link given up as unavailable.
+pub const LINK_UNAVAILABLE_ERROR: &str = "link unavailable: reported down by 3 different accounts";
+
+/// The account a worker checks hoster links with: its anonymous fingerprint
+/// when it sent a well-formed one, else one pseudo-account per worker.
+fn account_key(source_account: Option<&str>, worker_id: &str) -> String {
+    match source_account {
+        Some(a) if (8..=64).contains(&a.len()) && a.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            format!("ad:{}", a.to_ascii_lowercase())
+        }
+        _ => format!("worker:{worker_id}"),
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -1735,6 +1766,10 @@ impl Store {
         if n == 0 {
             Err(StoreError::NotFound)
         } else {
+            c.execute(
+                "DELETE FROM job_unavailable_reports WHERE job_id = ?1",
+                [id],
+            )?;
             Ok(())
         }
     }
@@ -1804,14 +1839,24 @@ impl Store {
                     [now],
                 )?
             }
-            BulkAction::Retry => tx.execute(
-                &format!(
-                    "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL,
-                        not_before = 0, updated_at = ?1
-                     WHERE {IN_BULK} AND state IN ('failed','cancelled')"
-                ),
-                [now],
-            )?,
+            BulkAction::Retry => {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM job_unavailable_reports
+                         WHERE job_id IN (SELECT id FROM jobs
+                                          WHERE {IN_BULK} AND state IN ('failed','cancelled'))"
+                    ),
+                    [],
+                )?;
+                tx.execute(
+                    &format!(
+                        "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL,
+                            not_before = 0, updated_at = ?1
+                         WHERE {IN_BULK} AND state IN ('failed','cancelled')"
+                    ),
+                    [now],
+                )?
+            }
             BulkAction::Priority(p) => tx.execute(
                 &format!("UPDATE jobs SET priority = ?1, updated_at = ?2 WHERE {IN_BULK}"),
                 params![p.clamp(-1000, 1000), now],
@@ -2056,6 +2101,15 @@ impl Store {
             (true, false) => "AND normalized_link LIKE 'https://nzbindex.com/download/%'",
             (false, false) => return Ok(None),
         };
+        let source_account: Option<String> = tx
+            .query_row(
+                "SELECT source_account FROM workers WHERE id = ?1",
+                [worker_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let account = account_key(source_account.as_deref(), worker_id);
         for only_new in [true, false] {
             let new_filter = if only_new {
                 format!("AND NOT {REPEATED}")
@@ -2072,13 +2126,24 @@ impl Store {
                            SELECT 1 FROM assignments old WHERE old.worker_id = ?3 AND old.job_id = jobs.id
                        ))
                        AND not_before <= ?4
+                       AND NOT EXISTS (
+                           SELECT 1 FROM job_unavailable_reports r
+                           WHERE r.job_id = jobs.id AND r.account = ?5 AND r.reported_at > ?6
+                       )
                        {new_filter} {compatible_source}
                      ORDER BY priority DESC, created_at ASC LIMIT 1"
                 );
                 let row: Option<(i64, i64, String, String, i64)> = tx
                     .query_row(
                         &sql,
-                        params![state, fresh_checkpoint, worker_id, now],
+                        params![
+                            state,
+                            fresh_checkpoint,
+                            worker_id,
+                            now,
+                            account,
+                            now - UNAVAILABLE_SAME_ACCOUNT_SECS
+                        ],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )
                     .optional()?;
@@ -2160,6 +2225,24 @@ impl Store {
             ClaimOutcome::Assigned(a) => Ok(Some(a)),
             ClaimOutcome::Empty | ClaimOutcome::Outdated { .. } => Ok(None),
         }
+    }
+
+    /// Remembers the anonymous hoster-account fingerprint a worker claims
+    /// with, so links it reported down go to other accounts first.
+    pub fn set_worker_source_account(
+        &self,
+        worker_id: &str,
+        source_account: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE workers SET source_account = ?2 WHERE id = ?1",
+            params![
+                worker_id,
+                source_account.map(|a| a.chars().take(64).collect::<String>())
+            ],
+        )?;
+        Ok(())
     }
 
     /// Claims a job if the queue is active and the worker meets
@@ -2990,31 +3073,64 @@ impl Store {
             "UPDATE assignments SET state = 'failed', ended_at = ?2 WHERE id = ?1",
             params![req.assignment_id, now],
         )?;
-        // A worker-reported delay (e.g. a hoster link confirmed down) defers
-        // the next attempt; it also marks the "unavailable" class, which gets
-        // a tighter attempt budget than transient errors.
-        let not_before = req
-            .retry_after_secs
-            .map_or(0, |s| now + s.min(MAX_RETRY_AFTER_SECS) as i64);
-        let delayed = not_before > 0;
+        // A worker-reported delay marks a hoster link reported down. Each
+        // report is recorded per account (anonymous fingerprint): the link is
+        // re-checked later by a different account, and given up once
+        // `UNAVAILABLE_CONFIRMATIONS` different accounts agree.
+        let mut delay = req.retry_after_secs.map(|s| s.min(MAX_RETRY_AFTER_SECS));
+        let mut confirmed_down = false;
+        if let Some(base) = delay
+            && req.retryable
+        {
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT source_account FROM workers WHERE id = ?1",
+                    [worker_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let account = account_key(
+                req.source_account.as_deref().or(stored.as_deref()),
+                worker_id,
+            );
+            tx.execute(
+                "INSERT INTO job_unavailable_reports (job_id, account, reported_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (job_id, account) DO UPDATE SET reported_at = excluded.reported_at",
+                params![job, account, now],
+            )?;
+            let accounts: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM job_unavailable_reports WHERE job_id = ?1",
+                [&job],
+                |r| r.get(0),
+            )?;
+            confirmed_down = accounts >= UNAVAILABLE_CONFIRMATIONS;
+            if accounts >= 2 {
+                // `base` is already clamped to MAX_RETRY_AFTER_SECS, which
+                // exceeds the last-check delay.
+                delay = Some(base.max(UNAVAILABLE_LAST_CHECK_SECS));
+            }
+        }
+        let err = if confirmed_down {
+            format!("{LINK_UNAVAILABLE_ERROR} (last: {err})")
+                .chars()
+                .take(500)
+                .collect()
+        } else {
+            err
+        };
+        let not_before = delay.map_or(0, |s| now + s as i64);
         tx.execute(
             "UPDATE jobs SET state = CASE
-                    WHEN NOT ?2 OR attempts >= max_attempts OR (?5 AND attempts >= ?6) THEN 'failed'
+                    WHEN NOT ?2 OR attempts >= max_attempts OR ?5 THEN 'failed'
                     ELSE 'retrying' END,
                 last_error = ?3, worker_id = NULL, updated_at = ?4,
                 not_before = CASE
-                    WHEN ?5 AND ?2 AND attempts < max_attempts AND attempts < ?6 THEN ?7
+                    WHEN ?2 AND attempts < max_attempts AND NOT ?5 THEN ?6
                     ELSE 0 END
              WHERE id = ?1",
-            params![
-                job,
-                req.retryable,
-                err,
-                now,
-                delayed,
-                MAX_UNAVAILABLE_ATTEMPTS,
-                not_before
-            ],
+            params![job, req.retryable, err, now, confirmed_down, not_before],
         )?;
         tx.execute(
             "UPDATE workers SET jobs_failed = jobs_failed + 1 WHERE id = ?1",

@@ -418,6 +418,7 @@ async fn claim(
     let outcome = st
         .store
         .run(move |s| {
+            s.set_worker_source_account(&id, r.source_account.as_deref())?;
             s.claim_for_worker(
                 &id,
                 n,

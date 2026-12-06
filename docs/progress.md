@@ -90,18 +90,41 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > tienen un tiempo de espera de 20 s. Test de regresión con un servidor que
 > rechaza lo que supere el límite (falla sin el arreglo: pico 7 de 6).
 
-> **Reintentos demorados de enlaces caídos (2026-12-06)** — **Simulado**: el
-> worker confirma `LINK_DOWN` con `link/unlock` y lo reporta como
-> `SourceError::Unavailable`; en `/fail` pide `retry_after_secs` de 6 h
-> (campo opcional del protocolo; workers/coordinadores antiguos siguen
-> funcionando). El coordinador guarda `not_before` (columna nueva
-> `jobs.not_before`; el valor que envía un worker se recorta a 7 días) y
-> `next_job` no sirve el trabajo hasta que venza; al segundo fallo «no
-> disponible» lo marca `failed`. El reintento manual/bulk borra la demora.
-> Pruebas: 3 de almacén (demora + límite de 2 intentos, recorte y
-> comportamiento sin el campo, migración sobre una base existente) y una E2E
-> del worker con el mock de AllDebrid (un `LINK_DOWN` queda demorado, el
-> trabajo vivo se completa y el muerto no se reintenta).
+> **Enlaces caídos: recomprobación con otras cuentas (2026-12-06)** — **Simulado**:
+> el worker confirma `LINK_DOWN` con `link/unlock` y lo reporta como
+> `SourceError::Unavailable`; en `/fail` pide `retry_after_secs` de 6 h y
+> envía `source_account`, una huella anónima de su clave de AllDebrid (hash
+> truncado, nunca la clave; también va en `/claim`). Los ids caducados de
+> AllDebrid (`DELAYED_INVALID_ID`, `STREAM_INVALID_GEN_ID`) siguen con
+> reintento inmediato. El coordinador guarda cada aviso por cuenta
+> (`job_unavailable_reports`) y `jobs.not_before` (recortado a 7 días):
+> - 1.ª cuenta que lo ve caído → se recomprueba a las 6 h con **otra** cuenta;
+> - 2.ª cuenta distinta → última comprobación a las 24 h con una tercera;
+> - 3.ª cuenta distinta → `failed` con «link unavailable: reported down by 3
+>   different accounts».
+>
+> La misma cuenta no recibe ese enlace durante 48 h; después puede volver a
+> probarlo (una red con una sola cuenta no se atasca; el límite de intentos
+> lo cierra). Workers sin huella cuentan como una cuenta por worker. El
+> reintento manual/bulk borra la demora y los avisos. Pruebas: almacén (tres
+> cuentas, una sola cuenta, workers antiguos, huella mal formada, recorte,
+> migración) y E2E del worker con el mock de AllDebrid.
+
+> **Reanudar tras reiniciar (2026-12-06)** — **Simulado**: una parada limpia
+> ya no devuelve el trabajo a la cola; al volver, el coordinador re-emite la
+> asignación activa más antigua del worker con un token nuevo (el viejo queda
+> invalidado) y el mismo intento, y el checkpoint local evita republicar
+> artículos confirmados (test E2E con reinicio a mitad de fichero, sin
+> duplicados).
+
+> **Checkpoints acotados y RAM de PAR2 según la máquina (2026-12-06)** —
+> **Simulado**: la base de checkpoints borra cada hora (en lotes) los trabajos
+> terminados hace más de 6 h y los a medias sin tocar en 72 h, y recupera
+> disco con `auto_vacuum=INCREMENTAL` (las bases existentes se convierten una
+> vez al abrir) más un checkpoint del WAL. El presupuesto de RAM de PAR2 por
+> defecto pasa a automático: 1/16 de la RAM total, entre 128 MiB y 1 GiB (el
+> valor antiguo de 128 MiB guardado en la configuración cuenta como
+> automático; un valor explícito distinto se respeta).
 
 > **TMDB, panel renovado y rondas de reintento (2026-12-03)** — **Simulado**:
 > - **TMDB en el coordinador** (`crates/coordinator/src/tmdb.rs`): clave v3 o
@@ -247,8 +270,10 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > - Pruebas (mocks): prefetch en el coordinador (sólo con exactamente una activa; nunca tres;
 >  claim sin el campo sin cambios), worker (el segundo enlace se resuelve antes de enviar el
 >  completado del primero; enlace prefetched muerto reemplazado; completado en segundo plano
->  esperado en el apagado). **Pendiente** compilar/ejecutar centralmente (medida en producción
->  tras el despliegue).
+>  esperado en el apagado). Un prefetch en curso se espera (nunca se aborta,
+>  para no dejar asignaciones huérfanas); los enlaces NZB no se resuelven con AllDebrid; el
+>  trabajo preparado se devuelve a la cola si el worker se para, se pausa o va a actualizarse.
+>  **Pendiente**: medida en producción tras el despliegue.
 
 ## Resumen por fase
 

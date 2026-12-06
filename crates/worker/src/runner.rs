@@ -380,6 +380,14 @@ impl WorkerContext {
     /// Which jobs this worker can fetch, from its configuration: `(NZBs,
     /// hoster links)`. NZBs need a Usenet source profile; hoster links an
     /// AllDebrid key.
+    /// Anonymous fingerprint of the AllDebrid account (a truncated hash of
+    /// the key, never the key) so the coordinator can have a link reported
+    /// down re-checked by a different account. `None` without a key.
+    pub fn source_account(&self) -> Option<String> {
+        let key = self.secrets.get(names::ALLDEBRID_API_KEY).ok()??;
+        Some(stable_id(&["reborn/alldebrid-account/v1", key.expose()]))
+    }
+
     pub fn source_capabilities(&self) -> (bool, bool) {
         let nzb = self.config.accepts_nzb_links() && self.config.source_profile().is_some();
         let hoster = self.config.accepts_hoster_links()
