@@ -98,6 +98,7 @@ pub struct State {
     pub bodies_served: AtomicU64,
     pub stat_commands: AtomicU64,
     pub group_commands: AtomicU64,
+    pub quits_received: AtomicU64,
 }
 
 pub struct MockNntp {
@@ -249,6 +250,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                 c
             }
         } else if upper == "QUIT" {
+            st.quits_received.fetch_add(1, Ordering::Relaxed);
             s.write_all(b"205 bye\r\n").await?;
             s.flush().await?;
             return Ok(());

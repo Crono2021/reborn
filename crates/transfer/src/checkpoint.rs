@@ -429,9 +429,16 @@ impl CheckpointStore {
     /// [`PRUNE_IN_PROGRESS_AFTER_SECS`]. Each job is deleted atomically, and
     /// pruning finishes with `PRAGMA incremental_vacuum` to shrink the file.
     pub fn prune(&self, now_secs: i64) -> Result<PruneStats, StoreError> {
+        self.prune_with_ids(now_secs).map(|(stats, _)| stats)
+    }
+
+    /// Like [`CheckpointStore::prune`], also returning the `job_id`s removed
+    /// so callers can clean up companion artifacts (e.g. cached NZB files).
+    pub fn prune_with_ids(&self, now_secs: i64) -> Result<(PruneStats, Vec<String>), StoreError> {
         let cutoff_completed = now_secs - PRUNE_COMPLETED_AFTER_SECS as i64;
         let cutoff_in_progress = now_secs - PRUNE_IN_PROGRESS_AFTER_SECS as i64;
         let mut stats = PruneStats::default();
+        let mut pruned_jobs = Vec::new();
         loop {
             // Bound the candidate scan and release the lock between jobs so
             // other checkpoint operations can proceed.
@@ -456,6 +463,7 @@ impl CheckpointStore {
             for job_id in prunable {
                 if self.prune_job(&job_id, cutoff_completed, cutoff_in_progress, &mut stats)? {
                     stats.jobs += 1;
+                    pruned_jobs.push(job_id);
                 }
             }
         }
@@ -466,7 +474,39 @@ impl CheckpointStore {
             // WAL stops growing) once they are checkpointed back.
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         }
-        Ok(stats)
+        Ok((stats, pruned_jobs))
+    }
+
+    /// Removes an empty `in_progress` file row (0 confirmed segments) that was
+    /// superseded by a new `file_id` (e.g. when the download server reports a
+    /// different size than provider metadata), so it does not keep its job from
+    /// being pruned at the short completed-job retention window.
+    pub fn delete_empty_in_progress_file(&self, file_id: &str) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let eligible = tx
+            .query_row(
+                "SELECT 1 FROM files
+                 WHERE file_id = ?1
+                   AND status = 'in_progress'
+                   AND confirmed_contiguous = 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM segments WHERE file_id = ?1 AND status = 'confirmed'
+                   )",
+                [file_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !eligible {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM segments WHERE file_id = ?1", [file_id])?;
+        tx.execute("DELETE FROM orphan_segments WHERE file_id = ?1", [file_id])?;
+        tx.execute("DELETE FROM par2_sets WHERE parent_file_id = ?1", [file_id])?;
+        tx.execute("DELETE FROM files WHERE file_id = ?1", [file_id])?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Records that the coordinator accepted this job's result, making its
@@ -1675,5 +1715,38 @@ mod tests {
             .prune(last_update(&s) + PRUNE_COMPLETED_AFTER_SECS as i64 + 1)
             .unwrap();
         assert_eq!(stats.jobs, 1);
+    }
+
+    #[test]
+    fn delete_empty_in_progress_file_unblocks_completed_job_prune() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        // Simulate a size-mismatch recovery: old_id stays at 0 confirmed
+        // segments, while new_id finishes and the job is delivered.
+        let mut old = rec2("f-old", "j-mismatch");
+        old.size = 1000;
+        s.get_or_create_file(&old).unwrap();
+
+        let mut new_rec = rec2("f-new", "j-mismatch");
+        new_rec.size = 1078;
+        s.get_or_create_file(&new_rec).unwrap();
+        s.plan_segment("f-new", &seg(0, "m_f_new@x")).unwrap();
+        s.confirm_segment("f-new", 0, 1).unwrap();
+        s.complete_file("f-new", "deadbeef").unwrap();
+        s.mark_job_delivered("j-mismatch", 0).unwrap();
+
+        let cutoff = last_update(&s) + PRUNE_COMPLETED_AFTER_SECS as i64 + 1;
+        // While f-old exists as in_progress, the job cannot be pruned at 6h.
+        let (stats_before, ids_before) = s.prune_with_ids(cutoff).unwrap();
+        assert_eq!(stats_before.jobs, 0);
+        assert!(ids_before.is_empty());
+
+        // Removing the empty superseded row unblocks the 6h prune.
+        assert!(s.delete_empty_in_progress_file("f-old").unwrap());
+        // Does not delete completed files.
+        assert!(!s.delete_empty_in_progress_file("f-new").unwrap());
+
+        let (stats_after, ids_after) = s.prune_with_ids(cutoff).unwrap();
+        assert_eq!(stats_after.jobs, 1);
+        assert_eq!(ids_after, vec!["j-mismatch".to_string()]);
     }
 }

@@ -1938,9 +1938,18 @@ impl Drop for OpenConn {
 /// Delay between the start of consecutive posters (30 connections ≈ 3 s).
 const POSTER_STAGGER: Duration = Duration::from_millis(100);
 
-/// Extra wait after the server says the account has too many connections:
-/// the sessions it still counts take a while to expire on its side.
-const CONNECTION_LIMIT_PAUSE: Duration = Duration::from_secs(10);
+/// Extra wait after the server says the account has too many connections;
+/// gives finishing posters or expiring sessions a moment to free a slot.
+const CONNECTION_LIMIT_PAUSE: Duration = Duration::from_secs(2);
+
+/// Maximum time spent sending `QUIT` when discarding a broken or stale socket.
+const DISCARD_QUIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn close_conn(conn: &mut Option<(NntpConnection, OpenConn)>) {
+    if let Some((c, _open)) = conn.take() {
+        let _ = tokio::time::timeout(DISCARD_QUIT_TIMEOUT, c.quit()).await;
+    }
+}
 
 /// Errors that can occur on the very first command of an idle pooled
 /// connection closed or expired by the server before `POST` received `340`.
@@ -2021,7 +2030,7 @@ async fn post_loop(
                 if conn.is_none()
                     && !retried_stale
                     && ctx.cfg.split.is_none()
-                    && let Some(c) = ctx.pool.take(&ctx.accounts[account])
+                    && let Some(c) = ctx.pool.take(&ctx.accounts[account]).await
                 {
                     conn = Some((c, OpenConn::new(&ctx.progress, None)));
                     reused = true;
@@ -2050,26 +2059,42 @@ async fn post_loop(
                             staggered = true;
                         }
                         Err(e) if e.is_account_problem() => return Err(e.into()),
-                        Err(e)
-                            if e.is_connection_limit()
-                                && ctx.progress.connections_open.load(Ordering::Relaxed) > 0 =>
-                        {
-                            // The account has no room for one more connection
-                            // (often sessions the server has not expired yet)
-                            // but others are posting: wait without using up
-                            // attempts. Once the others finish and close their
-                            // connections, this one gets in.
-                            tracing::debug!(error = %e, "account connection limit reached; waiting");
-                            ctx.pause(CONNECTION_LIMIT_PAUSE).await;
-                            ctx.backoff(attempt.max(1)).await;
-                            continue;
+                        Err(e) if e.is_connection_limit() => {
+                            // Allow reusing a warm connection returned to the
+                            // pool by a sibling poster on the next iteration,
+                            // even if this poster previously hit a stale socket.
+                            retried_stale = false;
+                            if ctx.cfg.split.is_none()
+                                && ctx.pool.idle_count(&ctx.accounts[account]) > 0
+                            {
+                                continue;
+                            }
+                            if ctx.progress.connections_open.load(Ordering::Relaxed) > 0 {
+                                // The account has no room for one more connection
+                                // (often sessions the server has not expired yet)
+                                // but others are posting: wait without using up
+                                // attempts. Once the others finish and return
+                                // their sockets to the pool, this one takes one.
+                                tracing::debug!(
+                                    error = %e,
+                                    "account connection limit reached; waiting"
+                                );
+                                ctx.pause(CONNECTION_LIMIT_PAUSE).await;
+                                ctx.backoff(attempt.max(1)).await;
+                                continue;
+                            }
+                            if attempt + 1 < ctx.cfg.max_post_attempts {
+                                tracing::warn!(error = %e, "NNTP connect failed, retrying");
+                                attempt += 1;
+                                ctx.pause(CONNECTION_LIMIT_PAUSE).await;
+                                ctx.backoff(attempt).await;
+                                continue;
+                            }
+                            return Err(e.into());
                         }
                         Err(e) if e.is_transient() && attempt + 1 < ctx.cfg.max_post_attempts => {
                             tracing::warn!(error = %e, "NNTP connect failed, retrying");
                             attempt += 1;
-                            if e.is_connection_limit() {
-                                ctx.pause(CONNECTION_LIMIT_PAUSE).await;
-                            }
                             ctx.backoff(attempt).await;
                             continue;
                         }
@@ -2089,16 +2114,16 @@ async fn post_loop(
                         }
                         Err(_) if reused && !retried_stale => {
                             // Server closed or expired an idle pooled socket:
-                            // discard and open a fresh connection once before
-                            // classifying the error.
-                            conn = None;
+                            // close cleanly and open a fresh connection once
+                            // before classifying the error.
+                            close_conn(&mut conn).await;
                             reused = false;
                             retried_stale = true;
                             continue;
                         }
                         Err(e) if e.is_account_problem() => return Err(e.into()),
                         Err(e) => {
-                            conn = None;
+                            close_conn(&mut conn).await;
                             reused = false;
                             attempt += 1;
                             if attempt >= ctx.cfg.max_post_attempts {
@@ -2140,7 +2165,7 @@ async fn post_loop(
                             segment = idx + 1,
                             "post outcome unknown; will reconcile with STAT"
                         );
-                        conn = None;
+                        close_conn(&mut conn).await;
                         check_first = true;
                         attempt += 1;
                         ctx.progress.post_retries.fetch_add(1, Ordering::Relaxed);
@@ -2158,7 +2183,7 @@ async fn post_loop(
                             error = %e,
                             "stale pooled NNTP connection; reconnecting"
                         );
-                        conn = None;
+                        close_conn(&mut conn).await;
                         reused = false;
                         retried_stale = true;
                     }
@@ -2166,7 +2191,7 @@ async fn post_loop(
                     Err(e) if e.is_transient() => {
                         reused = false;
                         tracing::warn!(segment = idx + 1, error = %e, "post failed, retrying");
-                        conn = None;
+                        close_conn(&mut conn).await;
                         attempt += 1;
                         ctx.progress.post_retries.fetch_add(1, Ordering::Relaxed);
                         if attempt >= ctx.cfg.max_post_attempts {
@@ -2201,9 +2226,7 @@ async fn post_loop(
     if let Some((c, _open)) = conn {
         if result.is_ok() && !ctx.stop.is_cancelled() && ctx.cfg.split.is_none() {
             let max_idle = ctx.account_limits.get(account).copied().unwrap_or(1);
-            if let Some(overflow) = ctx.pool.put(&ctx.accounts[account], c, max_idle) {
-                overflow.quit().await;
-            }
+            ctx.pool.put(&ctx.accounts[account], c, max_idle).await;
         } else {
             c.quit().await;
         }
