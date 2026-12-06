@@ -17,7 +17,6 @@ members = [
     "crates/worker",
     "crates/cli",
     "crates/protocol",
-    "crates/coordinator",
     "crates/indexers",
     "crates/updater",
 ]
@@ -80,8 +79,6 @@ mime_guess = "2"
 regex = "1.13"
 reborn-worker = { path = "crates/worker" }
 reborn-protocol = { path = "crates/protocol" }
-    reborn-coordinator = { path = "crates/coordinator" }
-    reborn-indexers = { path = "crates/indexers" }
     reborn-updater = { path = "crates/updater" }
     ring = "0.17"
     tempfile = "3"

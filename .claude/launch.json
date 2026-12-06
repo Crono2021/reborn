@@ -14,20 +14,6 @@
         "VITE_MOCK": "1"
       },
       "port": 1420
-    },
-    {
-      "name": "admin-dev",
-      "runtimeExecutable": "pnpm",
-      "runtimeArgs": [
-        "--dir",
-        "apps/admin",
-        "exec",
-        "vite",
-        "--port",
-        "5174",
-        "--strictPort"
-      ],
-      "port": 5174
     }
   ]
 }

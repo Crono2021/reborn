@@ -85,12 +85,9 @@ jobs:
             image:
               - "deploy/**"
               - "crates/**"
-              - "apps/admin/**"
               - "packages/**"
               - "Cargo.toml"
               - "Cargo.lock"
               - "pnpm-lock.yaml"
-      - if: steps.changes.outputs.image == 'true'
-        run: docker build -f deploy/Dockerfile --target coordinator -t reborn-coordinator:ci .
       - if: steps.changes.outputs.image == 'true'
         run: docker build -f deploy/Dockerfile --target worker -t reborn-worker:ci .

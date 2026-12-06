@@ -308,7 +308,7 @@ def verify_macos_tarball(path: Path) -> None:
         raise ReleaseError(
             f"macOS CLI tarball {path} contains AppleDouble metadata entries: {names}"
         )
-    expected = {"reborn", "reborn-coordinator"}
+    expected = {"reborn"}
     if set(names) != expected or len(names) != len(expected):
         raise ReleaseError(
             f"macOS CLI tarball {path} must contain exactly {sorted(expected)}, got {sorted(names)}"
@@ -363,11 +363,14 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def create_cli_tar_gz(dst: Path, reborn_bin: Path, coordinator_bin: Path) -> None:
-    """Create a clean, deterministic tar.gz containing reborn and reborn-coordinator."""
+def create_cli_tar_gz(dst: Path, reborn_bin: Path) -> None:
+    """Create a clean, deterministic tar.gz containing reborn.
+
+    The coordinator ships from its own repository (sl13-dev/reborn-coordinator).
+    """
     raw_buf = io.BytesIO()
     with tarfile.open(fileobj=raw_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
-        for name, src in (("reborn", reborn_bin), ("reborn-coordinator", coordinator_bin)):
+        for name, src in (("reborn", reborn_bin),):
             data = src.read_bytes()
             info = tarfile.TarInfo(name=name)
             info.size = len(data)
@@ -383,13 +386,10 @@ def create_cli_tar_gz(dst: Path, reborn_bin: Path, coordinator_bin: Path) -> Non
             gz.write(raw_buf.getvalue())
 
 
-def create_cli_zip(dst: Path, reborn_exe: Path, coordinator_exe: Path) -> None:
-    """Create a clean zip archive containing reborn.exe and reborn-coordinator.exe."""
+def create_cli_zip(dst: Path, reborn_exe: Path) -> None:
+    """Create a clean zip archive containing reborn.exe."""
     with zipfile.ZipFile(dst, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for name, src in (
-            ("reborn.exe", reborn_exe),
-            ("reborn-coordinator.exe", coordinator_exe),
-        ):
+        for name, src in (("reborn.exe", reborn_exe),):
             zi = zipfile.ZipInfo(filename=name, date_time=(1980, 1, 1, 0, 0, 0))
             zi.compress_type = zipfile.ZIP_DEFLATED
             zf.writestr(zi, src.read_bytes())
@@ -502,20 +502,14 @@ def assemble_release(
     version = read_repo_version(repo_root)
     release_tag = resolve_release_tag(version, github_ref, github_ref_name)
 
-    # 1. Validate required CLI + coordinator binaries.
+    # 1. Validate required CLI binaries (the coordinator has its own releases).
     cli_x64 = artifacts_dir / "reborn-x86_64-unknown-linux-gnu/reborn"
-    coord_x64 = artifacts_dir / "reborn-x86_64-unknown-linux-gnu/reborn-coordinator"
     cli_arm64 = artifacts_dir / "reborn-aarch64-unknown-linux-gnu/reborn"
-    coord_arm64 = artifacts_dir / "reborn-aarch64-unknown-linux-gnu/reborn-coordinator"
     cli_win = artifacts_dir / "reborn-x86_64-pc-windows-msvc/reborn.exe"
-    coord_win = artifacts_dir / "reborn-x86_64-pc-windows-msvc/reborn-coordinator.exe"
 
     verify_elf_header(cli_x64, EM_X86_64, "Linux x64 CLI binary")
-    verify_elf_header(coord_x64, EM_X86_64, "Linux x64 coordinator binary")
     verify_elf_header(cli_arm64, EM_AARCH64, "Linux arm64 CLI binary")
-    verify_elf_header(coord_arm64, EM_AARCH64, "Linux arm64 coordinator binary")
     verify_pe_header(cli_win, "Windows x64 CLI binary")
-    verify_pe_header(coord_win, "Windows x64 coordinator binary")
 
     verify_compiled_reborn_version(cli_x64, version)
 
@@ -605,9 +599,9 @@ def assemble_release(
     desktop_macos_x64_dmg = f"reborn-desktop_{version}_macos-x64.dmg"
     desktop_win_x64_nsis = f"reborn-desktop_{version}_windows-x64-setup.exe"
 
-    create_cli_tar_gz(output_dir / cli_linux_x64_name, cli_x64, coord_x64)
-    create_cli_tar_gz(output_dir / cli_linux_arm64_name, cli_arm64, coord_arm64)
-    create_cli_zip(output_dir / cli_win_x64_name, cli_win, coord_win)
+    create_cli_tar_gz(output_dir / cli_linux_x64_name, cli_x64)
+    create_cli_tar_gz(output_dir / cli_linux_arm64_name, cli_arm64)
+    create_cli_zip(output_dir / cli_win_x64_name, cli_win)
     shutil.copy2(macos_cli_arm64, output_dir / cli_macos_arm64_name)
     shutil.copy2(macos_cli_x64, output_dir / cli_macos_x64_name)
 
@@ -622,7 +616,7 @@ def assemble_release(
     # 7. Build latest.json pointing directly at the versioned release assets.
     #    - `targets`: direct executable/installer files (Desktop AppImage & NSIS;
     #      compatible with every updater since v0.1.15).
-    #    - `archives`: `.tar.gz`/`.zip` bundles for CLI & coordinator (consumed
+    #    - `archives`: `.tar.gz`/`.zip` CLI bundles (consumed
     #      by v0.1.18+ updaters; ignored by older updaters so they never
     #      overwrite a binary with an archive).
     base_url = f"https://github.com/{github_repo}/releases/download/{release_tag}"
@@ -661,15 +655,10 @@ def assemble_release(
 
     archive_specs: list[tuple[str, str, str]] = [
         ("linux-x86_64-cli", cli_linux_x64_name, "reborn"),
-        ("linux-x86_64-coordinator", cli_linux_x64_name, "reborn-coordinator"),
         ("linux-aarch64-cli", cli_linux_arm64_name, "reborn"),
-        ("linux-aarch64-coordinator", cli_linux_arm64_name, "reborn-coordinator"),
         ("windows-x86_64-cli", cli_win_x64_name, "reborn.exe"),
-        ("windows-x86_64-coordinator", cli_win_x64_name, "reborn-coordinator.exe"),
         ("macos-aarch64-cli", cli_macos_arm64_name, "reborn"),
-        ("macos-aarch64-coordinator", cli_macos_arm64_name, "reborn-coordinator"),
         ("macos-x86_64-cli", cli_macos_x64_name, "reborn"),
-        ("macos-x86_64-coordinator", cli_macos_x64_name, "reborn-coordinator"),
     ]
     for target_key, asset_name, member in archive_specs:
         digest = asset_sha(asset_name)
@@ -798,7 +787,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(
                 f"OK: assembled release {manifest['version']} "
-                f"(14 files, 3 direct + 10 archive updater targets, ed25519_signed={signed})"
+                f"(14 files, 3 direct + 5 archive updater targets, ed25519_signed={signed})"
             )
             return 0
         raise ReleaseError(f"unknown command: {args.command}")
