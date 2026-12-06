@@ -344,7 +344,7 @@ impl CheckpointStore {
             "INSERT INTO files (file_id, job_id, file_index, original_name, original_path, publish_name, size,
                 segment_size, total_segments, status, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'in_progress', ?10, ?10)
-             ON CONFLICT(file_id) DO NOTHING",
+             ON CONFLICT(file_id) DO UPDATE SET updated_at = excluded.updated_at",
             params![
                 rec.file_id,
                 rec.job_id,
@@ -390,6 +390,12 @@ impl CheckpointStore {
                 seed_hex,
                 now()
             ],
+        )?;
+        // A job being (re)started is live again: its files leave the
+        // retention window, so a concurrent prune stops before touching them.
+        conn.execute(
+            "UPDATE files SET updated_at = ?2 WHERE job_id = ?1",
+            params![job_id, now()],
         )?;
         // Backfill rows created before migration 3.
         conn.execute(
@@ -565,21 +571,20 @@ impl CheckpointStore {
                 stats.files += 1;
                 budget -= 1;
             }
-            tx.commit()?;
-            drop(conn);
-            let files_left: i64 = {
-                let conn = self.conn.lock().unwrap();
-                conn.query_row(
-                    "SELECT count(*) FROM files WHERE job_id = ?1",
-                    [job_id],
-                    |r| r.get(0),
-                )?
-            };
+            let files_left: i64 = tx.query_row(
+                "SELECT count(*) FROM files WHERE job_id = ?1",
+                [job_id],
+                |r| r.get(0),
+            )?;
             if files_left == 0 {
-                // The job is fully gone: its identity row can go too.
-                let conn = self.conn.lock().unwrap();
-                conn.execute("DELETE FROM job_identity WHERE job_id = ?1", [job_id])?;
-                conn.execute("DELETE FROM jobs_delivered WHERE job_id = ?1", [job_id])?;
+                // The job is fully gone: its identity and delivery rows go in
+                // the same transaction, so a resume never sees a half-pruned
+                // job.
+                tx.execute("DELETE FROM job_identity WHERE job_id = ?1", [job_id])?;
+                tx.execute("DELETE FROM jobs_delivered WHERE job_id = ?1", [job_id])?;
+            }
+            tx.commit()?;
+            if files_left == 0 {
                 return Ok(true);
             }
         }
@@ -1476,6 +1481,23 @@ mod tests {
             .unwrap();
         assert_eq!(stats.jobs, 1);
         assert_eq!(count(&s, "SELECT count(*) FROM jobs_delivered"), 0);
+    }
+
+    #[test]
+    fn restarting_a_job_takes_it_out_of_retention() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        s.get_or_create_file(&rec2("f1", "j1")).unwrap();
+        s.plan_segment("f1", &seg(0, "m0@x")).unwrap();
+        let old = reborn_core::now_unix() - PRUNE_IN_PROGRESS_AFTER_SECS as i64 - 100;
+        s.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE files SET updated_at = ?1", [old])
+            .unwrap();
+        // a resume starts the job again
+        s.job_identity("j1", &PosterIdentity::random()).unwrap();
+        assert_eq!(s.prune(reborn_core::now_unix()).unwrap().jobs, 0);
+        assert_eq!(s.segments("f1").unwrap().len(), 1);
     }
 
     #[test]

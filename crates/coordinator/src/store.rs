@@ -422,7 +422,7 @@ CREATE TABLE job_unavailable_reports (
     account TEXT NOT NULL,
     worker_id TEXT NOT NULL,
     reported_at INTEGER NOT NULL,
-    PRIMARY KEY (job_id, account)
+    PRIMARY KEY (job_id, account, worker_id)
 );
 "#,
 ];
@@ -3127,12 +3127,12 @@ impl Store {
             tx.execute(
                 "INSERT INTO job_unavailable_reports (job_id, account, worker_id, reported_at)
                  VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (job_id, account) DO UPDATE
-                 SET worker_id = excluded.worker_id, reported_at = excluded.reported_at",
+                 ON CONFLICT (job_id, account, worker_id) DO UPDATE
+                 SET reported_at = excluded.reported_at",
                 params![job, account, worker_id, now],
             )?;
             let (accounts, workers): (i64, i64) = tx.query_row(
-                "SELECT COUNT(*), COUNT(DISTINCT worker_id)
+                "SELECT COUNT(DISTINCT account), COUNT(DISTINCT worker_id)
                  FROM job_unavailable_reports WHERE job_id = ?1",
                 [&job],
                 |r| Ok((r.get(0)?, r.get(1)?)),

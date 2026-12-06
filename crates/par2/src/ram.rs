@@ -1,6 +1,7 @@
 //! Host RAM detection for the automatic PAR2 memory budget.
 //!
-//! [`default_ram_bytes`] picks `clamp(total RAM / 16, 128 MiB, 1 GiB)`.
+//! [`default_ram_bytes`] picks `clamp(total RAM / 16, 128 MiB, 1 GiB)` (never
+//! more than a quarter of a machine below 512 MiB).
 //! /16 is safe because PAR2 recovery data is the only large allocation the
 //! transfer engine makes besides `buffer_budget` (small segment buffers): the
 //! engine encodes at most one file at a time, so even a small host has the
@@ -109,14 +110,30 @@ fn parse_cgroup_limit(raw: &str) -> Option<u64> {
 /// cannot be detected.
 pub fn default_ram_bytes() -> u64 {
     let total = TOTAL_RAM_SOURCE.get().copied().unwrap_or(detect_total_ram)();
-    total
-        .map(|t| (t / AUTO_RAM_DIVISOR).clamp(AUTO_RAM_MIN_BYTES, AUTO_RAM_MAX_BYTES))
-        .unwrap_or(AUTO_RAM_MIN_BYTES)
+    total.map(budget_for).unwrap_or(AUTO_RAM_MIN_BYTES)
+}
+
+/// `clamp(total / 16, 128 MiB, 1 GiB)`, except that on a machine (or
+/// container) too small for the 128 MiB floor the budget never exceeds a
+/// quarter of its memory (PAR2 is then capped or skipped, not OOM-killed).
+fn budget_for(total: u64) -> u64 {
+    let floor = AUTO_RAM_MIN_BYTES.min(total / 4).max(1 << 20);
+    (total / AUTO_RAM_DIVISOR).clamp(floor, AUTO_RAM_MAX_BYTES.max(floor))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_scales_and_fits_small_containers() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(budget_for(64 * 1024 * MIB), 1024 * MIB, "capped at 1 GiB");
+        assert_eq!(budget_for(8 * 1024 * MIB), 512 * MIB);
+        assert_eq!(budget_for(1024 * MIB), 128 * MIB, "floor");
+        assert_eq!(budget_for(256 * MIB), 64 * MIB, "a quarter of a small box");
+        assert_eq!(budget_for(64 * MIB), 16 * MIB);
+    }
 
     #[test]
     fn cgroup_limit_parsing() {

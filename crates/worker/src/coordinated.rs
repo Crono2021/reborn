@@ -800,6 +800,9 @@ async fn run_inner(
         let avail = ctx.availability().await;
         if !avail.is_available() {
             release_prefetched(&client, prefetched).await;
+            // Parking tells the updater a restart is safe: deliver results
+            // still in flight first.
+            completions.wait_idle(None).await;
             ctx.nntp_pool.close_all().await;
             let _ = client.status(status_of(&avail), None).await;
             let _parked = ParkGuard::enter(&updates.parked);
@@ -853,7 +856,18 @@ async fn run_inner(
         // assignment), so wait for pending submissions first. The pipelined
         // path (prefetch) never gets here between jobs.
         completions.wait_idle(None).await;
+        // A stop or a staged update may have arrived while waiting.
+        if stop.is_cancelled()
+            || updates
+                .ready
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            continue;
+        }
         let (nzb, hoster) = ctx.source_capabilities();
+        // The lease is granted after the request leaves: measure from here.
+        let claim_sent = std::time::Instant::now();
         let claim = match client.claim(nzb, hoster, false, ctx.source_account()).await {
             Ok(c) => {
                 ctx.status.coordinator_ok();
@@ -915,7 +929,7 @@ async fn run_inner(
             continue;
         };
         tracing::info!(job = %a.job_id, attempt = a.attempt, "assignment received");
-        let lease = lease_clock(&a);
+        let lease = lease_clock(&a, claim_sent);
         *prefetched = run_one(
             &ctx,
             &client,
@@ -1161,6 +1175,7 @@ async fn prefetch_next(
 ) -> Option<Prefetched> {
     for _ in 0..2 {
         let (nzb, hoster) = ctx.source_capabilities();
+        let claim_sent = std::time::Instant::now();
         // Unreachable, busy or older coordinator (answers Empty): no
         // prefetch this time.
         let claim = client
@@ -1171,7 +1186,7 @@ async fn prefetch_next(
         tracing::info!(job = %a.job_id, attempt = a.attempt, "prefetching next assignment");
         let control = TransferControl::new();
         let stop_reason = Arc::new(std::sync::Mutex::new(None::<proto::StopReason>));
-        let lease = lease_clock(&a);
+        let lease = lease_clock(&a, claim_sent);
         let heartbeats = AbortOnDrop(spawn_heartbeats(
             Arc::clone(client),
             a.clone(),
@@ -1459,12 +1474,10 @@ fn lease_len(a: &proto::Assignment) -> Duration {
     Duration::from_secs((a.lease_expires_at - a.assigned_at).max(1) as u64)
 }
 
-/// A fresh lease clock for an assignment just received (its lease was
-/// granted no later than now).
-fn lease_clock(a: &proto::Assignment) -> LeaseClock {
-    Arc::new(std::sync::Mutex::new(
-        std::time::Instant::now() + lease_len(a),
-    ))
+/// A fresh lease clock for an assignment whose claim request left at
+/// `sent` (the coordinator granted the lease after that).
+fn lease_clock(a: &proto::Assignment, sent: std::time::Instant) -> LeaseClock {
+    Arc::new(std::sync::Mutex::new(sent + lease_len(a)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1508,8 +1521,15 @@ fn spawn_heartbeats(
             let until_unsafe = deadline()
                 .saturating_duration_since(std::time::Instant::now())
                 .saturating_sub(margin);
+            // An inherited (prefetch) lease may already be close to its
+            // safety margin: renew right away instead of sleeping up to it.
+            let nap = if first_beat && until_unsafe < wait {
+                Duration::ZERO
+            } else {
+                wait.min(until_unsafe)
+            };
             tokio::select! {
-                _ = tokio::time::sleep(wait.min(until_unsafe)) => {}
+                _ = tokio::time::sleep(nap) => {}
                 _ = stop.cancelled() => { control.cancel(); return; }
             }
             first_beat = false;
