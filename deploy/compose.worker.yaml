@@ -1,0 +1,42 @@
+# Worker de reborn con Docker Compose.
+# Guía paso a paso: docs/worker-docker.md
+#
+# Antes de arrancarlo, crea junto a este archivo la carpeta `secrets/` con:
+#   secrets/usenet     contraseña de tu cuenta Usenet (perfil `main`)
+#   secrets/alldebrid  clave de API de AllDebrid
+# El alta en el coordinador guarda su token en el volumen (/data/coordinator.token).
+
+services:
+  worker:
+    image: reborndocker/reborn-worker:${REBORN_TAG:-edge}
+    container_name: reborn-worker
+    restart: unless-stopped
+    volumes:
+      - reborn-worker:/data
+    environment:
+      REBORN_COORDINATOR_TOKEN_FILE: /data/coordinator.token
+      REBORN_USENET_MAIN_PASSWORD_FILE: /run/secrets/usenet
+      REBORN_ALLDEBRID_API_KEY_FILE: /run/secrets/alldebrid
+      # La imagen se actualiza con `docker compose pull`, no sola.
+      REBORN_NO_AUTO_UPDATE: "1"
+      REBORN_LOG: ${REBORN_LOG:-info}
+    secrets:
+      - usenet
+      - alldebrid
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  reborn-worker:
+    name: reborn-worker
+
+secrets:
+  usenet:
+    file: ./secrets/usenet
+  alldebrid:
+    file: ./secrets/alldebrid

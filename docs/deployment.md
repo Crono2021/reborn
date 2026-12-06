@@ -18,6 +18,8 @@ La imagen está publicada en Docker Hub para amd64 y arm64 como
 versión; `edge` y `sha-<commit>` en publicaciones manuales). Para usarla en vez
 de compilarla, haz `docker pull reborndocker/reborn-worker:latest` y sustituye
 `reborn-worker` por ese nombre en los comandos de abajo.
+Hay una guía paso a paso con Docker Compose, pensada para compartir con
+quien quiera colaborar: [Instalar un worker con Docker](worker-docker.md).
 
 ```sh
 docker build -f deploy/Dockerfile --target worker -t reborn-worker .
