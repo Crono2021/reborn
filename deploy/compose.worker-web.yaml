@@ -1,0 +1,32 @@
+# Interfaz web opcional del worker. Se usa junto a compose.worker.yaml:
+# guárdalo como `compose.web.yaml` y añade a `.env`:
+#   COMPOSE_FILE=compose.yaml:compose.web.yaml
+# Guía: docs/worker-docker.md («Interfaz web (opcional)»).
+#
+# `reborn web` hace el trabajo del worker y además sirve la interfaz, así que
+# sustituye al modo `worker`; no los arranques a la vez.
+# Necesita secrets/web-password (contraseña para entrar en la web).
+# El puerto se publica sólo en 127.0.0.1: desde otro equipo, usa un túnel SSH.
+
+services:
+  worker:
+    command:
+      - web
+      - --listen
+      - 0.0.0.0:8484
+      - --allowed-host
+      - localhost:${REBORN_WEB_PORT:-8484}
+      - --allowed-host
+      - 127.0.0.1:${REBORN_WEB_PORT:-8484}
+    ports:
+      - 127.0.0.1:${REBORN_WEB_PORT:-8484}:8484
+    environment:
+      REBORN_WEB_PASSWORD_FILE: /run/secrets/web-password
+      # El asistente web guarda Usenet en el perfil `destino`; la CLI, en `main`.
+      REBORN_USENET_DESTINO_PASSWORD_FILE: /run/secrets/usenet
+    secrets:
+      - web-password
+
+secrets:
+  web-password:
+    file: ./secrets/web-password

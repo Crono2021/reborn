@@ -5,6 +5,7 @@
 #   secrets/usenet     contraseña de tu cuenta Usenet (perfil `main`)
 #   secrets/alldebrid  clave de API de AllDebrid
 # El alta en el coordinador guarda su token en el volumen (/data/coordinator.token).
+# Interfaz web opcional: compose.worker-web.yaml.
 
 services:
   worker:
