@@ -108,8 +108,12 @@ const es = {
   },
   checker: {
     tab: "Comprobador",
-    help: "Añade una cuenta de Usenet con acceso de lectura a Omicron para comprobar que los artículos llegan a esa red. El comprobador descarga muestras de artículos y usa hasta 4 conexiones. La cuenta es opcional.",
+    help: "Añade una cuenta de Usenet de descarga con acceso de lectura a Omicron para comprobar que los artículos llegan a esa red. El comprobador descarga muestras de artículos y usa hasta 4 conexiones. La cuenta es opcional.",
+    notUpload: "Pon aquí una cuenta de descarga, no la de VIPerNews: esa es tu cuenta de subida.",
     test: "Guardar y probar conexión",
+    on: "Comprobando enlaces", onHint: "Con tu cuenta de descarga {{host}}",
+    off: "No compruebas enlaces", offHint: "Añade una cuenta de descarga en el comprobador",
+    notReady: "Falta la contraseña de la cuenta del comprobador",
   },
   err: {
     noKeyring: "Tu sistema no tiene llavero seguro: la clave sólo se recordará mientras la app esté abierta.",
@@ -300,8 +304,12 @@ const en: typeof es = {
   },
   checker: {
     tab: "Checker",
-    help: "Add a Usenet account with read access to Omicron to check whether articles reach that network. The checker downloads sample articles and uses up to 4 connections. The account is optional.",
+    help: "Add a Usenet download account with read access to Omicron to check whether articles reach that network. The checker downloads sample articles and uses up to 4 connections. The account is optional.",
+    notUpload: "Use a download account here, not VIPerNews: that is your upload account.",
     test: "Save and test connection",
+    on: "Checking links", onHint: "With your download account {{host}}",
+    off: "Not checking links", offHint: "Add a download account in the checker",
+    notReady: "The checker account is missing its password",
   },
   err: {
     noKeyring: "Your system has no secure keyring: the key is only kept while the app is open.",

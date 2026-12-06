@@ -19,6 +19,13 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > separación. Un cambio de protocolo aquí exige subir la etiqueta en
 > reborn-coordinator y publicar allí.
 
+> **Estado del comprobador en el panel (2026-12-06)** — **Implementado**: el
+> panel del colaborador muestra en verde «Comprobando enlaces» cuando hay una
+> cuenta de descarga en el comprobador con contraseña guardada y en rojo si
+> falta; al pulsarlo se abre la pestaña Comprobador, que avisa de que ahí va
+> una cuenta de descarga y no la de VIPerNews (subida). Revisado en la UI con
+> `VITE_MOCK=1`; sin probar en la app de escritorio real.
+
 > **Resumen horario en Telegram (D41, 2026-12-05)** — **Simulado**: el
 > coordinador envía cada hora en punto a un tema de un grupo el número de
 > contenidos, los TB subidos y el top 3 del ranking, con ganancias de la

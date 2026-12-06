@@ -1,5 +1,5 @@
 // The one screen: what the app is doing, one main button, and the network.
-import { AlertTriangle, ArrowDown, ArrowDownUp, ArrowUp, ChevronLeft, ChevronRight, Flag, Moon, Pause, Play, Plug, Radio, RotateCw, Search, Server, Settings2, Trophy, Users } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowDownUp, ArrowUp, ChevronLeft, ChevronRight, Flag, Moon, Pause, Play, Plug, Radio, RotateCw, Search, Server, Settings2, ShieldCheck, Trophy, Users } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card, Logo, Notice, ProgressBar } from "../components/ui";
@@ -256,6 +256,8 @@ export default function Dashboard({ ov, onSettings }: { ov: Overview; onSettings
         <Stat icon={<Plug size={15} />} label={t("dash.conns")} value={`${ov.connections_open}`} sub={t("dash.connsOf", { max: ov.connections_max })} />
       </div>
 
+      <CheckerStatus ov={ov} onSettings={() => onSettings("checker")} />
+
       <Accounts ov={ov} onSettings={() => onSettings("destination")} />
 
       <Community />
@@ -279,6 +281,34 @@ function Stat({ icon, label, value, sub, accent }: { icon: React.ReactNode; labe
 }
 
 const roleIcon = { download: ArrowDown, upload: ArrowUp, both: ArrowDownUp };
+
+/** Whether links are being checked with the dedicated download account:
+ *  green when it is set up, red when it is missing or has no password. */
+function CheckerStatus({ ov, onSettings }: { ov: Overview; onSettings: () => void }) {
+  const { t } = useTranslation();
+  const account = (ov.usenet_accounts ?? []).find((a) => a.role === "checker");
+  const on = !!account?.ready;
+  const hint = on ? t("checker.onHint", { host: account.host || account.name }) : account ? t("checker.notReady") : t("checker.offHint");
+  return (
+    <button
+      type="button"
+      onClick={onSettings}
+      title={hint}
+      data-checker={on ? "on" : "off"}
+      className={
+        "flex w-full items-center gap-2.5 rounded-2xl border px-4 py-3 text-left text-sm shadow-card transition-colors " +
+        (on
+          ? "border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-200"
+          : "border-red-200 bg-red-50 text-red-900 hover:bg-red-100 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-200")
+      }
+    >
+      <span aria-hidden className={"size-2.5 shrink-0 rounded-full " + (on ? "bg-emerald-500" : "bg-red-500")} />
+      <ShieldCheck size={16} className="shrink-0" />
+      <span className="font-medium">{t(on ? "checker.on" : "checker.off")}</span>
+      <span className="min-w-0 truncate text-xs opacity-80">{hint}</span>
+    </button>
+  );
+}
 
 /** Usenet accounts in use. Hidden with a single account. */
 function Accounts({ ov, onSettings }: { ov: Overview; onSettings: () => void }) {

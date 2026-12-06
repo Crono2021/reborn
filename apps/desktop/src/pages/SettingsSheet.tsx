@@ -32,8 +32,8 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
   const refs = { source: useRef<HTMLDivElement>(null), destination: useRef<HTMLDivElement>(null), token: useRef<HTMLDivElement>(null) };
 
   useEffect(() => {
-    if (open) setTab("general");
-  }, [open]);
+    if (open) setTab(focus === "checker" ? "checker" : "general");
+  }, [open, focus]);
 
   useEffect(() => {
     if (!open) return;
@@ -56,7 +56,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
   }, [open, ov.usage.uploaded_since_reset]);
 
   useEffect(() => {
-    if (open && focus && cfg && tab === "general") refs[focus].current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (open && focus && focus !== "checker" && cfg && tab === "general") refs[focus].current?.scrollIntoView({ behavior: "smooth", block: "start" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, focus, cfg]);
 
@@ -216,6 +216,7 @@ export default function SettingsSheet({ ov, open, focus, onClose, onRecheck }: {
       <div id="settings-panel-checker" role="tabpanel" aria-labelledby="settings-tab-checker" hidden={tab !== "checker"}>
         <Section title={t("accounts.title")} icon={<ShieldCheck size={16} />}>
           <p className="text-sm text-muted">{t("checker.help")}</p>
+          <Notice tone="warn">{t("checker.notUpload")}</Notice>
           <UsenetAccounts value={accounts} onChange={setAccounts} onTest={test} busy={busy} headless={headless} onRecheck={onRecheck} checker />
         </Section>
       </div>

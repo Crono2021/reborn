@@ -1,7 +1,7 @@
 // Turns backend error text into a short, human message plus where to fix it.
 // The original text is kept for a "details" disclosure, never shown first.
 
-export type FixTarget = "source" | "destination" | "token" | null;
+export type FixTarget = "source" | "destination" | "token" | "checker" | null;
 export interface Friendly {
   key: string;
   fix: FixTarget;
