@@ -727,7 +727,10 @@ async fn release_assignment(client: &CoordinatorClient, a: &proto::Assignment) {
 /// The coordinator's view of a failed run: whether it may be retried and,
 /// for a hoster link confirmed down, how long to wait first.
 fn fail_request(ctx: &WorkerContext, a: &proto::Assignment, e: &WorkerError) -> proto::FailRequest {
-    let retryable = !e.is_account_problem() && !e.is_permanent();
+    // Account/credential issues belong to this worker, not to the shared job:
+    // release it as retryable so another healthy worker can pick it up while
+    // this worker stops itself with ProviderRestricted.
+    let retryable = !e.is_permanent();
     // A confirmed dead hoster link is retried hours later, not immediately:
     // asking again now just burns the worker's time. Expired AllDebrid
     // generation/delayed ids share the class but only need a fresh resolve,
@@ -1666,5 +1669,37 @@ mod tests {
         assert!(error.contains("worker-id"));
         assert!(error.contains("[REDACTED]"));
         assert!(!error.contains(token.expose()));
+    }
+
+    #[test]
+    fn account_error_marks_fail_request_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(crate::secrets::MemorySecretStore::default());
+        let ctx = WorkerContext::open(
+            crate::config::Paths::under(dir.path()),
+            crate::config::WorkerConfig::default(),
+            secrets,
+        )
+        .unwrap();
+        let assignment = proto::Assignment {
+            assignment_id: "a1".into(),
+            job_id: "j1".into(),
+            link: "https://hoster.example/file".into(),
+            attempt: 1,
+            lease_token: "lease-tok".into(),
+            assigned_at: 1_700_000_000,
+            lease_expires_at: 1_700_000_600,
+            heartbeat_interval_secs: 30,
+            replica_generation: 0,
+        };
+        let account_err = WorkerError::AccountProblem("expired api key".into());
+        let req = fail_request(&ctx, &assignment, &account_err);
+        assert!(
+            req.retryable,
+            "worker-local account error must requeue job for healthy workers"
+        );
+        let perm_err = WorkerError::Source(SourceError::Gone("deleted".into()));
+        let req_perm = fail_request(&ctx, &assignment, &perm_err);
+        assert!(!req_perm.retryable);
     }
 }
