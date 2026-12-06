@@ -87,6 +87,7 @@ mod tests {
                 lease_token: a.lease_token,
                 error: "hoster down".into(),
                 retryable: true,
+                retry_after_secs: None,
             },
             now,
         )

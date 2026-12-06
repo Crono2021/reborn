@@ -718,6 +718,99 @@ async fn worker_reuses_binary_duplicate_from_different_link_without_posting() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_down_is_reported_with_delay_and_worker_moves_on() {
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let origin = HttpOrigin::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+    // a dead link (LINK_DOWN on infos AND unlock, i.e. confirmed) and a live one
+    ad.add_link(
+        "https://hoster.example/dead",
+        MockLink {
+            filename: "dead.bin".into(),
+            size: 1000,
+            download_urls: vec![],
+            delayed_polls: 0,
+            error: Some("LINK_DOWN".into()),
+        },
+    );
+    let size = 200_000u64;
+    let url = origin.add("live", FileSpec::new(size, 77));
+    ad.add_link(
+        "https://hoster.example/live",
+        MockLink {
+            filename: "live.bin".into(),
+            size,
+            download_urls: vec![url],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    c.store
+        .import_links(
+            "https://hoster.example/dead\nhttps://hoster.example/live",
+            0,
+            api::now(),
+        )
+        .unwrap();
+    let (w, _d) = worker(&c, &ad, &nntp, "w").await;
+    let stop = CancellationToken::new();
+    let client = Arc::new(coordinated::client_for(&w).unwrap());
+    let run = tokio::spawn(coordinated::run_loop(
+        Arc::clone(&w),
+        client,
+        stop.clone(),
+        timing(),
+        None,
+    ));
+
+    // The dead job is failed with a long delay, not retried immediately.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let j = c
+                .store
+                .list_jobs(None, None, 10, 0)
+                .unwrap()
+                .into_iter()
+                .find(|j| j.link.ends_with("/dead"))
+                .unwrap();
+            assert_ne!(j.state, "failed", "a first LINK_DOWN must not fail the job");
+            if j.state == "retrying" && j.not_before > api::now() {
+                assert!(
+                    j.not_before >= api::now() + 5 * 60 * 60,
+                    "the coordinator was asked for a multi-hour delay: {j:?}"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // AllDebrid was asked about the dead link once per claim (unlock confirms);
+    // the worker moved on and the live job completed while the dead one waits.
+    assert_eq!(ad.unlock_count("https://hoster.example/dead"), 1);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let jobs = c.store.list_jobs(None, None, 10, 0).unwrap();
+            if jobs
+                .iter()
+                .any(|j| j.link.ends_with("/live") && j.state == "completed")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // and the dead job was not retried while the worker kept polling
+    assert_eq!(ad.unlock_count("https://hoster.example/dead"), 1);
+    stop.cancel();
+    run.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn update_ready_drains_and_min_version_wakes_updater() {
     use std::sync::atomic::{AtomicBool, Ordering};

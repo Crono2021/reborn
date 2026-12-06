@@ -300,6 +300,8 @@ export interface Job {
   audio: string | null;
   /** Content already uploaded or being uploaded: waits until new content is done. */
   repeated: boolean;
+  /** Unix seconds before which a delayed retry is not handed out (0 = none). */
+  not_before: number;
   tmdb: TmdbView | null;
   /** Main file name reported by the worker. */
   display_title?: string;

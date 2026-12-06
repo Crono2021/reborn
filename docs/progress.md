@@ -90,6 +90,19 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > tienen un tiempo de espera de 20 s. Test de regresión con un servidor que
 > rechaza lo que supere el límite (falla sin el arreglo: pico 7 de 6).
 
+> **Reintentos demorados de enlaces caídos (2026-12-06)** — **Simulado**: el
+> worker confirma `LINK_DOWN` con `link/unlock` y lo reporta como
+> `SourceError::Unavailable`; en `/fail` pide `retry_after_secs` de 6 h
+> (campo opcional del protocolo; workers/coordinadores antiguos siguen
+> funcionando). El coordinador guarda `not_before` (columna nueva
+> `jobs.not_before`; el valor que envía un worker se recorta a 7 días) y
+> `next_job` no sirve el trabajo hasta que venza; al segundo fallo «no
+> disponible» lo marca `failed`. El reintento manual/bulk borra la demora.
+> Pruebas: 3 de almacén (demora + límite de 2 intentos, recorte y
+> comportamiento sin el campo, migración sobre una base existente) y una E2E
+> del worker con el mock de AllDebrid (un `LINK_DOWN` queda demorado, el
+> trabajo vivo se completa y el muerto no se reintenta).
+
 > **TMDB, panel renovado y rondas de reintento (2026-12-03)** — **Simulado**:
 > - **TMDB en el coordinador** (`crates/coordinator/src/tmdb.rs`): clave v3 o
 >   token v4 guardados como `Secret` desde Ajustes; título, año, sinopsis corta,

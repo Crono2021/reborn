@@ -477,6 +477,12 @@ pub struct FailRequest {
     /// Redacted, human-readable reason.
     pub error: String,
     pub retryable: bool,
+    /// When `retryable` and set: delay before the coordinator hands this job
+    /// out again (e.g. a hoster link confirmed down now may return later).
+    /// Absent on old workers; coordinators ignore it otherwise and clamp it
+    /// to a sane maximum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

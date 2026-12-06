@@ -19,7 +19,7 @@ use sha2::Digest;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const MIGRATIONS: &[&str] = &[
+pub const MIGRATIONS: &[&str] = &[
     r#"
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE jobs (
@@ -408,6 +408,11 @@ CREATE TABLE nzb_grabs (
 ) WITHOUT ROWID;
 CREATE INDEX nzb_grabs_day ON nzb_grabs(day);
 "#,
+    // A failed job whose worker asked to wait (e.g. a hoster link confirmed
+    // down) is not handed out again until this Unix timestamp. 0 = no delay.
+    r#"
+ALTER TABLE jobs ADD COLUMN not_before INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 mod external_nzb;
@@ -445,6 +450,13 @@ pub const ONLINE_LIMIT: usize = 100;
 pub const RECENT_LIMIT: usize = 8;
 /// Longest job title kept (characters).
 const MAX_TITLE_CHARS: usize = 200;
+/// Upper bound for a worker-supplied `retry_after_secs` (an untrusted value):
+/// a longer requested delay is clamped to one week.
+pub const MAX_RETRY_AFTER_SECS: u64 = 7 * 24 * 60 * 60;
+/// A link the worker confirmed unavailable (e.g. AllDebrid `LINK_DOWN`) gets
+/// at most this many attempts before the job is marked failed: a dead link
+/// reported twice, hours apart, is dead.
+pub const MAX_UNAVAILABLE_ATTEMPTS: i64 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -587,6 +599,9 @@ pub struct JobRow {
     /// Content already uploaded or being uploaded by another job: this job
     /// waits until the new content is done.
     pub repeated: bool,
+    /// Unix seconds before which a delayed retry is not handed out
+    /// (0 = no delay; e.g. a hoster link the worker confirmed down).
+    pub not_before: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -838,6 +853,7 @@ fn job_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         quality: r.get(20)?,
         audio: r.get(21)?,
         repeated: r.get(22)?,
+        not_before: r.get(23)?,
     })
 }
 
@@ -846,7 +862,7 @@ static JOB_COLS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "id, link, normalized_link, source_id, priority, state, attempts, max_attempts, last_error,
         worker_id, nzb_id, bytes_total, bytes_confirmed, created_at, updated_at, completed_at,
-        kind, tmdb_id, season, episode, quality, audio, {REPEATED}"
+        kind, tmdb_id, season, episode, quality, audio, {REPEATED}, not_before"
     )
 });
 
@@ -1711,7 +1727,8 @@ impl Store {
 
     fn retry_tx(c: &Connection, id: &str, now: i64) -> Result<(), StoreError> {
         let n = c.execute(
-            "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL, updated_at = ?2
+            "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL,
+                not_before = 0, updated_at = ?2
              WHERE id = ?1 AND state IN ('failed','cancelled')",
             params![id, now],
         )?;
@@ -1759,12 +1776,18 @@ impl Store {
                         OR id IN (SELECT job_id FROM assignments WHERE state = 'active')",
                     [],
                 )?;
-                tx.execute("DELETE FROM assignments WHERE job_id IN (SELECT id FROM bulk_ids)", [])?;
+                tx.execute(
+                    "DELETE FROM assignments WHERE job_id IN (SELECT id FROM bulk_ids)",
+                    [],
+                )?;
                 tx.execute(
                     "UPDATE catalog_files SET job_id = NULL WHERE job_id IN (SELECT id FROM bulk_ids)",
                     [],
                 )?;
-                tx.execute("UPDATE nzbs SET job_id = NULL WHERE job_id IN (SELECT id FROM bulk_ids)", [])?;
+                tx.execute(
+                    "UPDATE nzbs SET job_id = NULL WHERE job_id IN (SELECT id FROM bulk_ids)",
+                    [],
+                )?;
                 tx.execute(&format!("DELETE FROM jobs WHERE {IN_BULK}"), [])?
             }
             BulkAction::Cancel => {
@@ -1783,7 +1806,8 @@ impl Store {
             }
             BulkAction::Retry => tx.execute(
                 &format!(
-                    "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL, updated_at = ?1
+                    "UPDATE jobs SET state = 'pending', attempts = 0, last_error = NULL,
+                        not_before = 0, updated_at = ?1
                      WHERE {IN_BULK} AND state IN ('failed','cancelled')"
                 ),
                 [now],
@@ -2024,6 +2048,7 @@ impl Store {
         supports_nzb_source: bool,
         supports_hoster_source: bool,
         fresh_checkpoint: bool,
+        now: i64,
     ) -> Result<Option<(String, String, i64)>, StoreError> {
         let compatible_source = match (supports_nzb_source, supports_hoster_source) {
             (true, true) => "",
@@ -2046,13 +2071,16 @@ impl Store {
                        AND (?2 OR replica_generation = 0 OR NOT EXISTS (
                            SELECT 1 FROM assignments old WHERE old.worker_id = ?3 AND old.job_id = jobs.id
                        ))
+                       AND not_before <= ?4
                        {new_filter} {compatible_source}
                      ORDER BY priority DESC, created_at ASC LIMIT 1"
                 );
                 let row: Option<(i64, i64, String, String, i64)> = tx
-                    .query_row(&sql, params![state, fresh_checkpoint, worker_id], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                    })
+                    .query_row(
+                        &sql,
+                        params![state, fresh_checkpoint, worker_id, now],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
                     .optional()?;
                 // A link that failed waits until every pending one was tried:
                 // pending first, then retrying (each by priority and age).
@@ -2204,6 +2232,7 @@ impl Store {
             supports_nzb_source,
             supports_hoster_source,
             fresh_checkpoint,
+            now,
         )?;
         let Some((job_id, link, attempts)) = job else {
             tx.commit()?;
@@ -2891,10 +2920,29 @@ impl Store {
             "UPDATE assignments SET state = 'failed', ended_at = ?2 WHERE id = ?1",
             params![req.assignment_id, now],
         )?;
+        // A worker-reported delay (e.g. a hoster link confirmed down) defers
+        // the next attempt; it also marks the "unavailable" class, which gets
+        // a tighter attempt budget than transient errors.
+        let not_before = req
+            .retry_after_secs
+            .map_or(0, |s| now + s.min(MAX_RETRY_AFTER_SECS) as i64);
+        let delayed = not_before > 0;
         tx.execute(
-            "UPDATE jobs SET state = CASE WHEN ?2 AND attempts < max_attempts THEN 'retrying' ELSE 'failed' END,
-                last_error = ?3, worker_id = NULL, updated_at = ?4 WHERE id = ?1",
-            params![job, req.retryable, err, now],
+            "UPDATE jobs SET state = CASE
+                    WHEN NOT ?2 OR attempts >= max_attempts OR (?5 AND attempts >= ?6) THEN 'failed'
+                    ELSE 'retrying' END,
+                last_error = ?3, worker_id = NULL, updated_at = ?4,
+                not_before = CASE WHEN ?5 THEN ?7 ELSE 0 END
+             WHERE id = ?1",
+            params![
+                job,
+                req.retryable,
+                err,
+                now,
+                delayed,
+                MAX_UNAVAILABLE_ATTEMPTS,
+                not_before
+            ],
         )?;
         tx.execute(
             "UPDATE workers SET jobs_failed = jobs_failed + 1 WHERE id = ?1",

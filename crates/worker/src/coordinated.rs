@@ -13,6 +13,7 @@ use crate::schedule::Availability;
 use crate::secrets::names;
 use reborn_core::{ByteRate, Secret};
 use reborn_protocol as proto;
+use reborn_providers::SourceError;
 use reborn_transfer::TransferControl;
 use std::fs;
 use std::io::{self, Write};
@@ -21,6 +22,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+
+/// Delay the coordinator is asked to wait before re-assigning a job whose
+/// hoster link is confirmed unavailable (e.g. AllDebrid `LINK_DOWN` after
+/// `link/unlock`): a dead link reported twice, hours apart, is dead.
+pub const UNAVAILABLE_RETRY_SECS: u64 = 6 * 60 * 60;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoordError {
@@ -850,6 +856,14 @@ pub async fn run_loop_with_updates(
             }
             Err(e) => {
                 let retryable = !e.is_account_problem() && !e.is_permanent();
+                // A confirmed dead hoster link is retried hours later, not
+                // immediately: asking again now just burns the worker's time.
+                let retry_after_secs = match &e {
+                    WorkerError::Source(SourceError::Unavailable(_)) => {
+                        Some(UNAVAILABLE_RETRY_SECS)
+                    }
+                    _ => None,
+                };
                 if reason.is_none() {
                     let _ = client
                         .fail(&proto::FailRequest {
@@ -857,6 +871,7 @@ pub async fn run_loop_with_updates(
                             lease_token: a.lease_token.clone(),
                             error: reborn_core::redact(&e.to_string()),
                             retryable,
+                            retry_after_secs,
                         })
                         .await;
                 }

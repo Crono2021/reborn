@@ -224,6 +224,7 @@ fn attempts_are_bounded_and_failures_recorded() {
                 lease_token: a.lease_token,
                 error: "boom apikey=SECRET".into(),
                 retryable: true,
+                retry_after_secs: None,
             },
             T0 + i,
         )
@@ -920,4 +921,211 @@ fn binary_dedup_multifile_and_unavailable_nzb() {
         )
         .unwrap();
     assert_eq!(st, DuplicateStatus::Unique);
+}
+
+#[test]
+fn unavailable_link_retry_is_delayed_and_bounded() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links(
+        "https://hoster.example/dead\nhttps://hoster.example/live",
+        0,
+        T0,
+    )
+    .unwrap();
+    let (w, _) = worker(&s, "w");
+    // the live job must be claimable while the dead one waits
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    assert!(a.link.ends_with("/dead"), "pending jobs go first");
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: a.assignment_id,
+            lease_token: a.lease_token,
+            error: "link down".into(),
+            retryable: true,
+            retry_after_secs: Some(6 * 60 * 60),
+        },
+        T0 + 1,
+    )
+    .unwrap();
+    let j = s.job(&a.job_id).unwrap();
+    assert_eq!(j.state, "retrying");
+    assert_eq!(j.not_before, T0 + 1 + 6 * 60 * 60);
+    // not claimable before not_before
+    assert!(s.claim(&w, T0 + 2).unwrap().is_none());
+    // claimable afterwards (the live job goes first, the dead one after)
+    let b = s
+        .claim(&w, T0 + 1 + 6 * 60 * 60 + 1)
+        .unwrap()
+        .unwrap()
+        .assignment;
+    assert!(b.link.ends_with("/live"));
+    let c = s
+        .claim(&w, T0 + 1 + 6 * 60 * 60 + 2)
+        .unwrap()
+        .unwrap()
+        .assignment;
+    assert!(
+        c.link.ends_with("/dead"),
+        "delayed job claimable after not_before"
+    );
+    // second "unavailable" failure: the job is failed, not retrying
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: c.assignment_id,
+            lease_token: c.lease_token,
+            error: "link down".into(),
+            retryable: true,
+            retry_after_secs: Some(6 * 60 * 60),
+        },
+        T0 + 1 + 6 * 60 * 60 + 3,
+    )
+    .unwrap();
+    let j = s.job(&c.job_id).unwrap();
+    assert_eq!(j.state, "failed", "a dead link reported twice is dead");
+    assert_eq!(j.attempts, 2);
+    // the admin retry clears the delay and the attempt budget
+    s.retry_job(&c.job_id, T0 + 9).unwrap();
+    let j = s.job(&c.job_id).unwrap();
+    assert_eq!(j.state, "pending");
+    assert_eq!(j.not_before, 0);
+    assert!(s.claim(&w, T0 + 10).unwrap().is_some());
+}
+
+#[test]
+fn retry_after_is_clamped_and_absent_field_keeps_old_behaviour() {
+    let s = Store::open_in_memory(settings()).unwrap();
+    s.import_links("https://hoster.example/a", 0, T0).unwrap();
+    let (w, _) = worker(&s, "w");
+    // untrusted value: clamped to MAX_RETRY_AFTER_SECS
+    let a = s.claim(&w, T0).unwrap().unwrap().assignment;
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: a.assignment_id,
+            lease_token: a.lease_token,
+            error: "link down".into(),
+            retryable: true,
+            retry_after_secs: Some(365 * 24 * 60 * 60),
+        },
+        T0 + 1,
+    )
+    .unwrap();
+    let j = s.job(&a.job_id).unwrap();
+    assert_eq!(j.state, "retrying");
+    assert_eq!(
+        j.not_before,
+        T0 + 1 + MAX_RETRY_AFTER_SECS as i64,
+        "delay clamped to one week"
+    );
+    // clamped delay respected: not claimable, but the state still shows
+    assert!(s.claim(&w, T0 + 2).unwrap().is_none(), "week-long delay");
+    // no field at all: exactly the old behaviour (retrying, claimable at once)
+    let b = s
+        .claim(&w, T0 + 1 + MAX_RETRY_AFTER_SECS as i64 + 1)
+        .unwrap()
+        .unwrap()
+        .assignment;
+    assert_eq!(b.job_id, a.job_id);
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: b.assignment_id,
+            lease_token: b.lease_token,
+            error: "boom".into(),
+            retryable: true,
+            retry_after_secs: None,
+        },
+        T0 + 2 + MAX_RETRY_AFTER_SECS as i64,
+    )
+    .unwrap();
+    let j = s.job(&b.job_id).unwrap();
+    assert_eq!(j.state, "retrying");
+    assert_eq!(j.not_before, 0, "no delay without the field");
+    // a plain retryable failure keeps the old budget: still claimable
+    assert!(
+        s.claim(&w, T0 + 3 + MAX_RETRY_AFTER_SECS as i64)
+            .unwrap()
+            .is_some()
+    );
+    // a non-retryable failure is still final, delay or not
+    let c = s
+        .claim(&w, T0 + 4 + MAX_RETRY_AFTER_SECS as i64)
+        .unwrap()
+        .unwrap()
+        .assignment;
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: c.assignment_id,
+            lease_token: c.lease_token,
+            error: "gone".into(),
+            retryable: false,
+            retry_after_secs: Some(6 * 60 * 60),
+        },
+        T0 + 5 + MAX_RETRY_AFTER_SECS as i64,
+    )
+    .unwrap();
+    let j = s.job(&c.job_id).unwrap();
+    assert_eq!(j.state, "failed");
+    assert_eq!(j.not_before, 0, "no delay on a final failure");
+    assert!(
+        s.claim(&w, T0 + 6 + MAX_RETRY_AFTER_SECS as i64)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn migration_adds_not_before_to_an_existing_database() {
+    use rusqlite_migration::{M, Migrations};
+    // Build a database at the previous schema version, then open it with the
+    // current migrations: the `not_before` column must be added and usable.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("c.db");
+    {
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let prev = reborn_coordinator::store::MIGRATIONS;
+        let prev = &prev[..prev.len() - 1];
+        Migrations::new(prev.iter().map(|m| M::up(m)).collect())
+            .to_latest(&mut conn)
+            .unwrap();
+        // simulate data written by the previous version
+        conn.execute(
+            "INSERT INTO jobs (id, link, normalized_link, priority, state, attempts, max_attempts,
+                created_at, updated_at) VALUES ('j1', 'l', 'l', 0, 'failed', 9, 5, 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    // reopening applies the new migration on top
+    let s = Store::open(&db, settings()).unwrap();
+    let j = s.job("j1").unwrap();
+    assert_eq!(j.not_before, 0, "existing rows default to no delay");
+    // the column participates in the normal flow
+    let (w, _) = worker(&s, "w");
+    assert!(s.claim(&w, 2).unwrap().is_none(), "failed job");
+    s.retry_job("j1", 3).unwrap();
+    let a = s.claim(&w, 4).unwrap().unwrap().assignment;
+    assert_eq!(a.job_id, "j1");
+    s.fail(
+        &w,
+        &FailRequest {
+            assignment_id: a.assignment_id,
+            lease_token: a.lease_token,
+            error: "down".into(),
+            retryable: true,
+            retry_after_secs: Some(60),
+        },
+        5,
+    )
+    .unwrap();
+    assert_eq!(s.job("j1").unwrap().not_before, 65);
+    assert!(s.claim(&w, 6).unwrap().is_none(), "delay applies");
+    assert!(
+        s.claim(&w, 66).unwrap().is_some(),
+        "claimable after the delay"
+    );
 }
