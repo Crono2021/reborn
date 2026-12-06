@@ -644,6 +644,7 @@ pub async fn run_loop_with_updates(
     let mut last_claim_woken: Option<String> = None;
     loop {
         if stop.is_cancelled() {
+            ctx.nntp_pool.close_all().await;
             let _ = client
                 .status(proto::WorkerStatus::Paused, Some("worker stopped".into()))
                 .await;
@@ -656,12 +657,14 @@ pub async fn run_loop_with_updates(
         {
             // A verified update is staged: park safely without claiming
             // another job so the updater restarts immediately.
+            ctx.nntp_pool.close_all().await;
             let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(Duration::from_secs(1), &stop).await;
             continue;
         }
         let avail = ctx.availability().await;
         if !avail.is_available() {
+            ctx.nntp_pool.close_all().await;
             let _ = client.status(status_of(&avail), None).await;
             let _parked = ParkGuard::enter(&updates.parked);
             sleep_or_stop(timing.idle_poll, &stop).await;
@@ -674,6 +677,7 @@ pub async fn run_loop_with_updates(
                 c
             }
             Err(CoordError::Unauthorized) => {
+                ctx.nntp_pool.close_all().await;
                 ctx.status.record_error(
                     crate::status::ErrorKind::Coordinator,
                     &CoordError::Unauthorized.to_string(),
@@ -682,6 +686,7 @@ pub async fn run_loop_with_updates(
                 return Err(to_err(CoordError::Unauthorized));
             }
             Err(e) => {
+                ctx.nntp_pool.close_all().await;
                 tracing::warn!(error = %e, "coordinator unreachable");
                 ctx.status.coordinator_failed();
                 ctx.status.record_error(
@@ -718,6 +723,7 @@ pub async fn run_loop_with_updates(
         }
         apply_recommended(&ctx, &claim.recommended_limits);
         let Some(a) = claim.assignment else {
+            ctx.nntp_pool.close_all().await;
             let wait = Duration::from_secs(claim.retry_after_secs)
                 .clamp(timing.idle_poll, timing.max_idle_poll);
             let _parked = ParkGuard::enter(&updates.parked);
@@ -775,11 +781,7 @@ pub async fn run_loop_with_updates(
                 let req = proto::CompleteRequest {
                     assignment_id: a.assignment_id.clone(),
                     lease_token: a.lease_token.clone(),
-                    nzb_xml: r
-                        .outcome
-                        .nzb
-                        .to_xml()
-                        .map_err(|e| WorkerError::Other(e.to_string()))?,
+                    nzb_xml: r.nzb_xml,
                     files: r
                         .outcome
                         .files
@@ -877,6 +879,9 @@ pub async fn run_loop_with_updates(
         if let Some(c) = &current {
             *c.lock().await = None;
         }
+        if outcome.is_err() {
+            ctx.nntp_pool.close_all().await;
+        }
         outcome?;
     }
 }
@@ -919,13 +924,14 @@ impl crate::runner::DuplicateChecker for CoordinatorDuplicateChecker {
         if resp.status != proto::DuplicateStatus::NeedSamples {
             return false;
         }
-        // Phase 2: read 3 x 64 KiB windows per file in parallel and verify.
+        // Phase 2: read 3 x 64 KiB windows per file in parallel across files.
+        let sample_futs = inputs.iter().map(|f| {
+            crate::runner::compute_source_sample_hash(f.source.as_ref(), f.size, &self.control)
+        });
+        let samples = futures::future::join_all(sample_futs).await;
         let mut files = Vec::with_capacity(inputs.len());
-        for f in inputs {
-            let Some(sample_hash) =
-                crate::runner::compute_source_sample_hash(f.source.as_ref(), f.size, &self.control)
-                    .await
-            else {
+        for (f, sample_opt) in inputs.iter().zip(samples) {
+            let Some(sample_hash) = sample_opt else {
                 return false;
             };
             files.push(proto::DuplicateCheckFile {

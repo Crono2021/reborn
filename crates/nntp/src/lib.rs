@@ -400,22 +400,25 @@ impl NntpConnection {
         // From here on, any I/O failure is ambiguous: the server may have
         // received and accepted the full article.
         let send = async {
-            // Build the whole dot-stuffed article first and hand it to the
-            // socket in one write, instead of one `write_all` per line
-            // (~5,600 per 700 KiB article).
-            let mut buf = Vec::with_capacity(article.size() as usize + 1024);
-            article.write_dot_stuffed(&mut buf).await?;
+            // Stream zero-copy dot-stuffed slices directly into `BufStream`
+            // (256 KiB buffer) in `WRITE_PIECE` chunks — zero intermediate
+            // copy for yEnc bodies (which already escape leading dots).
+            let mut slices: Vec<&[u8]> = Vec::with_capacity(4);
+            article.visit_dot_stuffed_slices(|s| slices.push(s));
             // The timeout applies to each piece, not to the whole article: a
             // slow but moving upload (many connections sharing a thin link)
             // must not be mistaken for a dead connection.
-            for piece in buf.chunks(WRITE_PIECE) {
-                tokio::time::timeout(self.io_timeout, self.stream.write_all(piece))
-                    .await
-                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+            for slice in slices {
+                for piece in slice.chunks(WRITE_PIECE) {
+                    tokio::time::timeout(self.io_timeout, self.stream.write_all(piece))
+                        .await
+                        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+                }
             }
             tokio::time::timeout(self.io_timeout, self.stream.flush())
                 .await
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+            Ok::<(), std::io::Error>(())
         };
         if send.await.is_err() {
             return Err(NntpError::AmbiguousPost);

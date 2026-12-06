@@ -2,10 +2,10 @@
 
 use crate::checkpoint::Par2SetState;
 use crate::control::{Progress, TransferControl};
-use crate::engine::{Engine, FileInput, FileOutcome, TransferError};
+use crate::engine::{Engine, FileInput, FileOutcome, TransferError, total_segments};
 use crate::naming::{MANIFEST_FORMAT, Manifest, ManifestFile};
 use reborn_nzb::{Nzb, NzbFile, NzbState};
-use reborn_par2::Par2Config;
+use reborn_par2::{Par2Config, Par2Volume};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -25,6 +25,20 @@ pub struct JobOutcome {
 /// The NZB is only marked complete when every segment of every file (and any
 /// generated PAR 2.0 volumes) has been confirmed by the server.
 pub async fn transfer_job(
+    engine: &Engine,
+    job_id: &str,
+    files: Vec<FileInput>,
+    control: &TransferControl,
+    progress: &[Arc<Progress>],
+) -> Result<JobOutcome, TransferError> {
+    let result = transfer_job_inner(engine, job_id, files, control, progress).await;
+    if !engine.has_shared_pool() {
+        engine.pool.close_all().await;
+    }
+    result
+}
+
+async fn transfer_job_inner(
     engine: &Engine,
     job_id: &str,
     files: Vec<FileInput>,
@@ -74,16 +88,15 @@ pub async fn transfer_job(
         if !volumes.is_empty() {
             // The planned PAR2 set was already recorded atomically with the
             // parent file's completion in `complete_file_with_par2`.
-            for vol in volumes {
-                if control.is_cancelled() {
-                    return Err(TransferError::Cancelled);
-                }
-                let vid = format!("{parent_id}:r{resets}:par2:{}", vol.file_name);
-                let nzb_file = engine
-                    .transfer_par2_volume(vid, job_id, vol, control, Arc::clone(&progress[i]))
-                    .await?;
-                par2_files.push(nzb_file);
-            }
+            let items: Vec<(String, Par2Volume)> = volumes
+                .into_iter()
+                .map(|vol| {
+                    let vid = format!("{parent_id}:r{resets}:par2:{}", vol.file_name);
+                    (vid, vol)
+                })
+                .collect();
+            let posted = post_par2_volumes(engine, job_id, items, control, &progress[i]).await?;
+            par2_files.extend(posted);
             let pid = parent_id.clone();
             engine
                 .store
@@ -157,21 +170,12 @@ pub async fn transfer_job(
                                         .into(),
                                 ));
                             }
-                            for (vol, vid) in regenerated.into_iter().zip(regen_ids) {
-                                if control.is_cancelled() {
-                                    return Err(TransferError::Cancelled);
-                                }
-                                let nzb_file = engine
-                                    .transfer_par2_volume(
-                                        vid,
-                                        job_id,
-                                        vol,
-                                        control,
-                                        Arc::clone(&progress[i]),
-                                    )
+                            let items: Vec<(String, Par2Volume)> =
+                                regen_ids.into_iter().zip(regenerated).collect();
+                            let posted =
+                                post_par2_volumes(engine, job_id, items, control, &progress[i])
                                     .await?;
-                                par2_files.push(nzb_file);
-                            }
+                            par2_files.extend(posted);
                             let pid = parent_id.clone();
                             engine
                                 .store
@@ -216,4 +220,120 @@ pub async fn transfer_job(
         par2_files,
         warnings,
     })
+}
+
+/// Posts PAR 2.0 volumes over the engine's warm NNTP pool, scheduling volumes
+/// concurrently behind a `Semaphore(nntp_connections)` so small volumes never
+/// wait on slower siblings while total active posters strictly stay within the
+/// account's connection budget.
+async fn post_par2_volumes(
+    engine: &Engine,
+    job_id: &str,
+    items: Vec<(String, Par2Volume)>,
+    control: &TransferControl,
+    upload_sink: &Arc<Progress>,
+) -> Result<Vec<NzbFile>, TransferError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    // PAR2 volumes always run with `split = None` after the main file's
+    // download has already finished, so single-account engines can schedule
+    // them concurrently even on NZB jobs.
+    let can_schedule = engine.accounts.len() == 1 && engine.cfg.nntp_connections > 1;
+    if !can_schedule || items.len() == 1 {
+        let mut out = Vec::with_capacity(items.len());
+        for (vid, vol) in items {
+            if control.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
+            let nzb_file = engine
+                .transfer_par2_volume(vid, job_id, vol, control, Arc::clone(upload_sink))
+                .await?;
+            out.push(nzb_file);
+        }
+        return Ok(out);
+    }
+
+    use futures::stream::{FuturesUnordered, StreamExt};
+    let max_conns = engine.cfg.nntp_connections;
+    let seg_size = engine.cfg.segment_size;
+    let sem = Arc::new(tokio::sync::Semaphore::new(max_conns));
+    let batch_control = control.child();
+    let count = items.len();
+    let mut results: Vec<Option<NzbFile>> = vec![None; count];
+    let mut first_err: Option<TransferError> = None;
+    let mut in_flight = FuturesUnordered::new();
+
+    for (orig_idx, (vid, vol)) in items.into_iter().enumerate() {
+        if batch_control.is_cancelled() {
+            break;
+        }
+        let need = (total_segments(vol.len(), seg_size) as usize)
+            .min(max_conns)
+            .max(1) as u32;
+        // Acquire permits while draining completed siblings so freed permits
+        // are recycled immediately without wave barriers.
+        let permit = loop {
+            if let Ok(p) = Arc::clone(&sem).try_acquire_many_owned(need) {
+                break Some(p);
+            }
+            tokio::select! {
+                p = Arc::clone(&sem).acquire_many_owned(need) => {
+                    break p.ok();
+                }
+                done = in_flight.next(), if !in_flight.is_empty() => {
+                    if let Some((idx, res)) = done {
+                        match res {
+                            Ok(f) => results[idx] = Some(f),
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                                batch_control.cancel();
+                                break None;
+                            }
+                        }
+                    }
+                }
+                _ = batch_control.token().cancelled() => break None,
+            }
+        };
+        let Some(permit) = permit else {
+            break;
+        };
+        let ctl = batch_control.clone();
+        let sink = Arc::clone(upload_sink);
+        in_flight.push(async move {
+            let res = engine
+                .transfer_par2_volume(vid, job_id, vol, &ctl, sink)
+                .await;
+            drop(permit);
+            (orig_idx, res)
+        });
+    }
+
+    // Drain every started sibling cleanly so each one flushes its SQLite
+    // collector and sends QUIT cleanly on error/cancellation.
+    while let Some((idx, res)) = in_flight.next().await {
+        match res {
+            Ok(f) => results[idx] = Some(f),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                batch_control.cancel();
+            }
+        }
+    }
+
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    if control.is_cancelled() {
+        return Err(TransferError::Cancelled);
+    }
+    Ok(results
+        .into_iter()
+        .map(|o| o.expect("every PAR2 volume completed"))
+        .collect())
 }
