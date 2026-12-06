@@ -330,7 +330,7 @@ impl WorkerContext {
         Ok(provider)
     }
 
-    /// Resolves a hoster link (AllDebrid unlock) with the same retry policy
+    /// Resolves hoster metadata with the same retry policy
     /// as a normal run, without opening any Usenet socket. Used to prefetch
     /// the next assignment's link while the current job is still uploading.
     /// NZB-index links are resolved through Usenet at run time instead, so
@@ -573,8 +573,8 @@ impl WorkerContext {
         r
     }
 
-    /// Like [`Self::run_link_with_options`], but skips the link resolution
-    /// (the AllDebrid unlock) using a link resolved while a previous job was
+    /// Like [`Self::run_link_with_options`], but skips metadata resolution
+    /// using a link resolved while a previous job was
     /// still uploading. The caller checks staleness (resolved links expire)
     /// and falls back to [`Self::run_link_with_options`].
     #[allow(clippy::too_many_arguments)]

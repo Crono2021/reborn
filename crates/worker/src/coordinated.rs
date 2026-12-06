@@ -18,8 +18,8 @@ use reborn_transfer::{TransferControl, TransferError};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -975,7 +975,8 @@ async fn run_one(
     if let Some(c) = current {
         *c.lock().await = Some(Arc::clone(&observer));
     }
-    let hb = spawn_heartbeats(
+    let lease_visible = Arc::new(Mutex::new(true));
+    let heartbeats = AbortOnDrop(spawn_heartbeats(
         Arc::clone(client),
         a.clone(),
         lease,
@@ -985,7 +986,8 @@ async fn run_one(
         timing,
         stop.clone(),
         Arc::clone(&ctx.status),
-    );
+        Some(Arc::clone(&lease_visible)),
+    ));
     if ctx.config.par2.is_enabled() && !accepts_par2 {
         tracing::info!(
             job = %a.job_id,
@@ -1052,14 +1054,14 @@ async fn run_one(
             .await
         }
     };
-    // Fold what the prefetch task prepared back: one that never started is
-    // cancelled; one in flight is awaited (it is the claim + resolve the next
-    // iteration would do anyway, so waiting costs nothing).
+    // Cancel a prefetch that never started. A running prefetch can resolve
+    // in parallel with delivery of the completed job.
     pf_unneeded.cancel();
-    let prefetched = pf_task.await.unwrap_or(None);
-    hb.abort();
-    ctx.status.set_lease(None);
-    let reason = *stop_reason.lock().unwrap();
+    {
+        let mut visible = lease_visible.lock().unwrap();
+        *visible = false;
+        ctx.status.set_lease(None);
+    }
     let outcome: Result<(), WorkerError> = match result {
         Ok(r) => {
             let req = proto::CompleteRequest {
@@ -1114,9 +1116,13 @@ async fn run_one(
             completions
                 .submit(
                     Arc::clone(client),
-                    req,
-                    r.nzb_path.clone(),
-                    (ctx.store.clone(), r.job_id.clone()),
+                    Completion {
+                        request: req,
+                        nzb_path: r.nzb_path,
+                        store: ctx.store.clone(),
+                        job_id: r.job_id,
+                        heartbeats,
+                    },
                     timing,
                     stop.clone(),
                 )
@@ -1124,6 +1130,8 @@ async fn run_one(
             Ok(())
         }
         Err(e) => {
+            drop(heartbeats);
+            let reason = *stop_reason.lock().unwrap();
             // A graceful stop cancelled the transfer mid-job: keep the lease
             // so the restarted worker reclaims (resumes) this assignment
             // instead of requeueing it for another worker. Lease expiry
@@ -1150,6 +1158,7 @@ async fn run_one(
             }
         }
     };
+    let prefetched = pf_task.await.unwrap_or(None);
     if let Some(c) = current {
         *c.lock().await = None;
     }
@@ -1197,8 +1206,9 @@ async fn prefetch_next(
             timing,
             stop.clone(),
             Arc::clone(&ctx.status),
+            None,
         ));
-        // AllDebrid unlock only; NZB-index links have nothing to prepare.
+        // Fetch hoster metadata. NZB-index links need no preparation here.
         let resolved = tokio::select! {
             r = ctx.resolve_for_prefetch(&a.link, 5) => r,
             // Stopping: hand the job back without spending an attempt.
@@ -1238,6 +1248,14 @@ async fn prefetch_next(
     None
 }
 
+struct Completion {
+    request: proto::CompleteRequest,
+    nzb_path: PathBuf,
+    store: reborn_transfer::CheckpointStore,
+    job_id: String,
+    heartbeats: AbortOnDrop,
+}
+
 /// Background submission of `complete` results so the run loop can claim the
 /// next job immediately. Bounded: at most [`Completions::MAX_PENDING`]
 /// submissions in flight; the caller waits for a slot when full. Nothing is
@@ -1266,9 +1284,7 @@ impl Completions {
     async fn submit(
         &self,
         client: Arc<CoordinatorClient>,
-        req: proto::CompleteRequest,
-        nzb_path: std::path::PathBuf,
-        delivered: (reborn_transfer::CheckpointStore, String),
+        completion: Completion,
         timing: LoopTiming,
         stop: CancellationToken,
     ) {
@@ -1278,20 +1294,26 @@ impl Completions {
         pending.retain(|h| !h.is_finished());
         let handle = tokio::spawn(async move {
             let _permit = permit;
+            let Completion {
+                request,
+                nzb_path,
+                store,
+                job_id,
+                heartbeats,
+            } = completion;
             // Completion is idempotent on the coordinator: retry on errors.
-            let mut sent = false;
             for i in 0..5 {
-                match client.complete(&req).await {
+                match client.complete(&request).await {
                     Ok(()) => {
-                        sent = true;
+                        drop(heartbeats);
                         // Accepted: the local checkpoint may now be pruned
                         // at the short retention.
-                        let (store, job) = delivered;
                         let now = reborn_core::now_unix();
-                        if let Err(e) = store.run(move |s| s.mark_job_delivered(&job, now)).await {
+                        if let Err(e) = store.run(move |s| s.mark_job_delivered(&job_id, now)).await
+                        {
                             tracing::debug!(error = %e, "could not mark the job delivered");
                         }
-                        break;
+                        return;
                     }
                     Err(CoordError::Unauthorized) => break,
                     Err(e) => {
@@ -1302,9 +1324,7 @@ impl Completions {
                     }
                 }
             }
-            if !sent {
-                tracing::warn!(nzb = %nzb_path.display(), "result kept locally; coordinator did not accept it");
-            }
+            tracing::warn!(nzb = %nzb_path.display(), "result kept locally; coordinator did not accept it");
         });
         pending.push(handle);
     }
@@ -1491,9 +1511,18 @@ fn spawn_heartbeats(
     timing: LoopTiming,
     stop: CancellationToken,
     status: Arc<crate::status::RuntimeStatus>,
+    lease_visible: Option<Arc<Mutex<bool>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        status.set_lease(Some(a.lease_expires_at));
+        let report_lease = |expires| {
+            if let Some(visible) = &lease_visible {
+                let visible = visible.lock().unwrap();
+                if *visible {
+                    status.set_lease(Some(expires));
+                }
+            }
+        };
+        report_lease(a.lease_expires_at);
         let interval = Duration::from_secs(a.heartbeat_interval_secs).max(timing.min_heartbeat);
         // Lease length as granted by the coordinator; the deadline is tracked
         // on the local monotonic clock (no comparison between machine clocks)
@@ -1587,7 +1616,7 @@ fn spawn_heartbeats(
                 Ok(r) => {
                     *lease.lock().unwrap() = sent + lease_len;
                     status.coordinator_ok();
-                    status.set_lease(Some(r.lease_expires_at));
+                    report_lease(r.lease_expires_at);
                 }
                 Err(CoordError::Unauthorized) => {
                     // Token revoked: the coordinator already released the job.

@@ -1022,7 +1022,7 @@ async fn restart_mid_file_resumes_job_without_reposting_confirmed_articles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn prefetches_next_link_before_completion_is_submitted() {
+async fn submits_completion_while_the_prefetched_link_is_still_resolving() {
     let c = coordinator().await;
     let ad = AllDebridMock::start().await;
     let origin = HttpOrigin::start().await;
@@ -1055,7 +1055,8 @@ async fn prefetches_next_link_before_completion_is_submitted() {
             error: None,
         },
     );
-    let links = format!("{link1}\n{link2}\n");
+    let (prefetch_started, release_prefetch) = ad.block_infos(link2);
+    let links = format!("{link1},10\n{link2},0\n");
     assert_eq!(
         c.store.import_links(&links, 0, api::now()).unwrap().added,
         2
@@ -1072,21 +1073,19 @@ async fn prefetches_next_link_before_completion_is_submitted() {
         None,
     ));
 
-    // The second job's link must be resolved while the first job is still
-    // running (its completion not yet accepted by the coordinator).
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while ad.unlock_count(link2) < 1 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "prefetch did not resolve the second link in time"
-        );
-        let st = c.store.stats(api::now(), 300).unwrap();
-        assert!(
-            st.jobs_completed == 0,
-            "prefetch must happen before job 1 completes"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(10), prefetch_started)
+        .await
+        .expect("the worker requested the second link")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while c.store.stats(api::now(), 300).unwrap().jobs_completed != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the coordinator accepts the first result before the next link resolves");
+    assert_eq!(ad.unlock_count(link2), 0);
+    release_prefetch.send(()).unwrap();
     // Both jobs complete.
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {

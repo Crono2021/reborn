@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
 
 pub const MOCK_API_KEY: &str = "mock-test-key-not-real";
 
@@ -50,6 +51,7 @@ pub struct AdState {
     /// Error code `link/infos` reports for a link that `link/unlock` still
     /// unlocks (AllDebrid's infos check can say `LINK_DOWN` for live links).
     pub infos_errors: Mutex<HashMap<String, String>>,
+    infos_gates: Mutex<HashMap<String, InfoGate>>,
     pub magnets: Mutex<HashMap<String, MockMagnet>>,
     delayed: Mutex<HashMap<String, (String, u32)>>,
     pub requests: AtomicU64,
@@ -59,6 +61,11 @@ pub struct AdState {
     pub invalid_json_next: AtomicBool,
     /// Error code to return for every authenticated call (e.g. AUTH_BLOCKED).
     pub account_error: Mutex<Option<String>>,
+}
+
+struct InfoGate {
+    arrived: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
 }
 
 pub struct AllDebridMock {
@@ -122,6 +129,18 @@ impl AllDebridMock {
             .lock()
             .unwrap()
             .insert(hoster_link.to_string(), code.to_string());
+    }
+
+    /// Blocks the next infos request for this link until the test releases it.
+    pub fn block_infos(&self, hoster_link: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, wait_for_request) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        self.state
+            .infos_gates
+            .lock()
+            .unwrap()
+            .insert(hoster_link.to_string(), InfoGate { arrived, resume });
+        (wait_for_request, release)
     }
 
     pub fn add_redirector(&self, link: &str, targets: Vec<String>) {
@@ -224,6 +243,13 @@ async fn infos(State(st): State<Arc<AdState>>, headers: HeaderMap, body: Bytes) 
     let links = values(&f, "link[]");
     if links.is_empty() {
         return err("LINK_IS_MISSING", "No link was sent");
+    }
+    for link in &links {
+        let gate = st.infos_gates.lock().unwrap().remove(link);
+        if let Some(gate) = gate {
+            let _ = gate.arrived.send(());
+            let _ = gate.resume.await;
+        }
     }
     let map = st.links.lock().unwrap();
     let infos_errors = st.infos_errors.lock().unwrap();
