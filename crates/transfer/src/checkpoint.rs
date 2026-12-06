@@ -101,8 +101,35 @@ ALTER TABLE files ADD COLUMN media_info TEXT;
     // Fast 3-window content fingerprint (head/mid/tail 64 KiB + size).
     r#"
 ALTER TABLE files ADD COLUMN sample_hash TEXT;
+    // D40: retention — finished jobs are pruned (files, segments, par2_sets,
+    // orphan_segments, job_identity) and disk is reclaimed with incremental
+    // auto_vacuum.
+    r#"
+CREATE INDEX files_status_updated ON files(status, updated_at);
 "#,
 ];
+
+/// Retention: a job with only `complete` files is pruned once untouched this
+/// long. Completed files may be re-run to rebuild the NZB without re-posting,
+/// so they are kept long enough for prompt retries/coordinator reconciles.
+pub const PRUNE_COMPLETED_AFTER_SECS: u64 = 6 * 3600;
+/// Retention: a job with any `in_progress` file is pruned only once untouched
+/// this long, so a worker restart can still resume it.
+pub const PRUNE_IN_PROGRESS_AFTER_SECS: u64 = 72 * 3600;
+/// Max rows deleted per transaction inside [`CheckpointStore::prune`], so
+/// concurrent posting writes never wait on a long-held write lock.
+const PRUNE_BATCH_ROWS: usize = 5_000;
+/// Max jobs considered per prune batch.
+const PRUNE_BATCH_JOBS: usize = 8;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneStats {
+    pub jobs: u64,
+    pub files: u64,
+    pub segments: u64,
+    pub orphan_segments: u64,
+    pub par2_sets: u64,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -253,7 +280,22 @@ impl CheckpointStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        // New DBs: enable incremental auto-vacuum BEFORE creating tables (the
+        // mode is only recordable in an empty database). Existing DBs in
+        // another mode are converted once; VACUUM rebuilds the file and may
+        // take a few seconds, acceptable at startup.
+        let schema_rows = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
+            r.get::<_, i64>(0)
+        })?;
+        let incremental = conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
+            .map(|v| v == 2)?;
+        if !incremental || schema_rows == 0 {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+            if schema_rows > 0 {
+                conn.execute("VACUUM", [])?;
+            }
+        }
         let migrations = Migrations::new(MIGRATIONS.iter().map(|m| M::up(m)).collect());
         migrations.to_latest(&mut conn)?;
         Ok(Self {
@@ -352,6 +394,143 @@ impl CheckpointStore {
             message_id_domain,
             obfuscation_seed,
         })
+    }
+
+    /// Deletes checkpoint rows of finished jobs and reclaims their disk space.
+    ///
+    /// A job is pruned when all its files are `complete` and it has been
+    /// untouched for [`PRUNE_COMPLETED_AFTER_SECS`], or when it still has
+    /// `in_progress` files but has been untouched for
+    /// [`PRUNE_IN_PROGRESS_AFTER_SECS`]. Deletion runs in small transactions
+    /// so concurrent posting writes never wait on a long-held write lock, and
+    /// finishes with `PRAGMA incremental_vacuum` to shrink the file.
+    pub fn prune(&self, now_secs: i64) -> Result<PruneStats, StoreError> {
+        let cutoff_completed = now_secs - PRUNE_COMPLETED_AFTER_SECS as i64;
+        let cutoff_in_progress = now_secs - PRUNE_IN_PROGRESS_AFTER_SECS as i64;
+        let mut stats = PruneStats::default();
+        loop {
+            // Pick a few prunable jobs, then delete at most PRUNE_BATCH_ROWS
+            // rows per transaction so concurrent posting writes never wait
+            // long on the SQLite write lock.
+            let prunable: Vec<String> = {
+                let conn = self.conn.lock().unwrap();
+                let mut st = conn.prepare_cached(
+                    "SELECT f.job_id FROM files f GROUP BY f.job_id
+                     HAVING (max(f.updated_at) < ?1 AND sum(f.status = 'complete') = count(*))
+                         OR max(f.updated_at) < ?2
+                     LIMIT ?3",
+                )?;
+                st.query_map(
+                    params![
+                        cutoff_completed,
+                        cutoff_in_progress,
+                        PRUNE_BATCH_JOBS as i64
+                    ],
+                    |r| r.get::<_, String>(0),
+                )?
+                .collect::<Result<_, _>>()?
+            };
+            if prunable.is_empty() {
+                break;
+            }
+            for job_id in prunable {
+                if self.prune_job(&job_id, &mut stats)? {
+                    stats.jobs += 1;
+                }
+            }
+            // Continue until a pass finds nothing prunable; each pass picks a
+            // fresh batch (jobs sliced over several transactions reappear
+            // until all their files are gone).
+        }
+        if stats.jobs > 0 || stats.files > 0 {
+            let conn = self.conn.lock().unwrap();
+            conn.execute_batch("PRAGMA incremental_vacuum;")?;
+        }
+        Ok(stats)
+    }
+
+    /// Deletes all rows of one prunable job in transactions of at most
+    /// [`PRUNE_BATCH_ROWS`] rows. Returns `true` if the job is fully gone.
+    fn prune_job(&self, job_id: &str, stats: &mut PruneStats) -> Result<bool, StoreError> {
+        loop {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            let mut budget = PRUNE_BATCH_ROWS;
+            // Slice the (usually dominating) segment rows first.
+            let segs = tx.execute(
+                "DELETE FROM segments WHERE rowid IN (
+                     SELECT s.rowid FROM segments s
+                     JOIN files f ON f.file_id = s.file_id
+                     WHERE f.job_id = ?1 LIMIT ?2)",
+                params![job_id, budget as i64],
+            )?;
+            stats.segments += segs as u64;
+            budget -= segs;
+            if budget == 0 {
+                tx.commit()?;
+                continue;
+            }
+            // Remaining rows for this job: orphan segments, par2 sets and the
+            // file rows themselves, sliced per file. A file row is deleted
+            // only once all its orphan/par2 rows are gone, so a crash
+            // mid-prune never leaves unreachable rows behind.
+            loop {
+                let file_id: Option<String> = tx
+                    .query_row(
+                        "SELECT file_id FROM files WHERE job_id = ?1 LIMIT 1",
+                        [job_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(file_id) = file_id else { break };
+                let orphans = tx.execute(
+                    "DELETE FROM orphan_segments WHERE rowid IN (
+                         SELECT rowid FROM orphan_segments WHERE file_id = ?1 LIMIT ?2)",
+                    params![file_id, budget as i64],
+                )?;
+                stats.orphan_segments += orphans as u64;
+                budget -= orphans;
+                if budget == 0 {
+                    break;
+                }
+                let par2 = tx.execute(
+                    "DELETE FROM par2_sets WHERE rowid IN (
+                         SELECT rowid FROM par2_sets WHERE parent_file_id = ?1 LIMIT ?2)",
+                    params![file_id, budget as i64],
+                )?;
+                stats.par2_sets += par2 as u64;
+                budget -= par2;
+                let par2_left: i64 = tx.query_row(
+                    "SELECT count(*) FROM par2_sets WHERE parent_file_id = ?1",
+                    [&file_id],
+                    |r| r.get(0),
+                )?;
+                if par2_left > 0 || budget == 0 {
+                    break;
+                }
+                tx.execute("DELETE FROM files WHERE file_id = ?1", [&file_id])?;
+                stats.files += 1;
+                budget -= 1;
+            }
+            tx.commit()?;
+            drop(conn);
+            let files_left: i64 = {
+                let conn = self.conn.lock().unwrap();
+                conn.query_row(
+                    "SELECT count(*) FROM files WHERE job_id = ?1",
+                    [job_id],
+                    |r| r.get(0),
+                )?
+            };
+            if files_left == 0 {
+                // The job is fully gone: its identity row can go too.
+                self.conn
+                    .lock()
+                    .unwrap()
+                    .execute("DELETE FROM job_identity WHERE job_id = ?1", [job_id])?;
+                return Ok(true);
+            }
+        }
     }
 
     pub fn file(&self, file_id: &str) -> Result<Option<FileRecord>, StoreError> {
@@ -1142,5 +1321,238 @@ mod tests {
             s.par2_set("episodeA1", 0).unwrap().unwrap().state,
             Par2SetState::Complete
         );
+    }
+
+    fn rec2(file_id: &str, job_id: &str) -> FileRecord {
+        let mut r = rec();
+        r.file_id = file_id.into();
+        r.job_id = job_id.into();
+        r.total_segments = 1;
+        r.size = 1000;
+        r
+    }
+
+    fn complete_file_simple(s: &CheckpointStore, file_id: &str) {
+        s.get_or_create_file(&rec2(file_id, "j1")).unwrap();
+        s.plan_segment(file_id, &seg(0, &format!("m_{file_id}@x")))
+            .unwrap();
+        s.confirm_segment(file_id, 0, 1).unwrap();
+        s.complete_file(file_id, "abc").unwrap();
+    }
+
+    fn count(s: &CheckpointStore, sql: &str) -> i64 {
+        let conn = s.conn.lock().unwrap();
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn prune_completed_job_after_retention() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        complete_file_simple(&s, "f1");
+        let t = reborn_core::now_unix();
+        // Younger than the completed cutoff: kept.
+        let early = t + PRUNE_COMPLETED_AFTER_SECS as i64;
+        assert_eq!(s.prune(early).unwrap().jobs, 0);
+        assert!(s.file("f1").unwrap().is_some());
+        // Past the cutoff: pruned.
+        let late = early + 1;
+        let stats = s.prune(late).unwrap();
+        assert_eq!(stats.jobs, 1);
+        assert_eq!(stats.files, 1);
+        assert_eq!(stats.segments, 1);
+        assert!(s.file("f1").unwrap().is_none());
+        assert_eq!(count(&s, "SELECT count(*) FROM job_identity"), 0);
+        assert_eq!(count(&s, "SELECT count(*) FROM segments"), 0);
+    }
+
+    #[test]
+    fn prune_keeps_jobs_with_in_progress_files_under_72h() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        s.get_or_create_file(&rec2("f1", "j1")).unwrap();
+        s.plan_segment("f1", &seg(0, "m0@x")).unwrap();
+        let t = reborn_core::now_unix();
+        // in_progress: kept past the 6 h completed cutoff.
+        let six_h = t + PRUNE_COMPLETED_AFTER_SECS as i64;
+        assert_eq!(s.prune(six_h).unwrap().jobs, 0);
+        // Still kept just before 72 h.
+        let just_under_72h = t + PRUNE_IN_PROGRESS_AFTER_SECS as i64;
+        assert_eq!(s.prune(just_under_72h).unwrap().jobs, 0);
+        // Pruned past 72 h.
+        let stats = s.prune(just_under_72h + 1).unwrap();
+        assert_eq!(stats.jobs, 1);
+        assert!(s.file("f1").unwrap().is_none());
+    }
+
+    #[test]
+    fn prune_mixed_complete_and_in_progress_job_kept() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        complete_file_simple(&s, "f1");
+        s.get_or_create_file(&rec2("f2", "j1")).unwrap();
+        s.plan_segment("f2", &seg(0, "m2@x")).unwrap();
+        let t = reborn_core::now_unix();
+        // Past the completed cutoff, still under 72 h: mixed job kept whole.
+        let now = t + PRUNE_COMPLETED_AFTER_SECS as i64 + 1;
+        assert_eq!(s.prune(now).unwrap().jobs, 0);
+        assert!(s.file("f1").unwrap().is_some());
+        assert!(s.file("f2").unwrap().is_some());
+    }
+
+    #[test]
+    fn prune_removes_related_rows_and_keeps_other_jobs() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        // Job A: complete parent with a PAR2 set and an orphaned segment row.
+        complete_file_simple(&s, "fa");
+        s.record_par2_set(
+            "fa",
+            0,
+            &Par2SetRecord {
+                volume_file_ids: vec!["fa_v1".into()],
+                state: Par2SetState::Complete,
+                capped: false,
+                redundancy_percent: 5,
+                max_ram_bytes: 128 << 20,
+            },
+        )
+        .unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO orphan_segments (file_id, idx, message_id, status, reason, created_at)
+                 VALUES ('fa', 0, 'orphan@x', 'planned', 'test', ?1)",
+                [reborn_core::now_unix()],
+            )
+            .unwrap();
+        // Job B: also complete, must stay untouched.
+        let mut rb = rec2("fb", "jB");
+        rb.job_id = "jB".into();
+        s.get_or_create_file(&rb).unwrap();
+        s.plan_segment("fb", &seg(0, "mb@x")).unwrap();
+        s.confirm_segment("fb", 0, 1).unwrap();
+        s.complete_file("fb", "def").unwrap();
+
+        let t = reborn_core::now_unix();
+        // Move only job A past the cutoff by backdating its updated_at.
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE files SET updated_at = ?1 WHERE file_id = 'fa'",
+                [t - PRUNE_COMPLETED_AFTER_SECS as i64 - 1],
+            )
+            .unwrap();
+        let stats = s.prune(t).unwrap();
+        assert_eq!(stats.jobs, 1);
+        assert_eq!(stats.orphan_segments, 1);
+        assert_eq!(stats.par2_sets, 1);
+        assert!(s.file("fa").unwrap().is_none());
+        assert!(s.par2_set("fa", 0).unwrap().is_none());
+        assert_eq!(count(&s, "SELECT count(*) FROM orphan_segments"), 0);
+        // Job B untouched.
+        assert_eq!(s.file("fb").unwrap().unwrap().status, FileStatus::Complete);
+        assert_eq!(s.segments("fb").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn prune_batches_over_many_rows() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        // Many jobs, each with segments well over one batch: prune must loop
+        // in small transactions and still finish with everything deleted.
+        let t = reborn_core::now_unix();
+        for j in 0..12 {
+            let job = format!("j{j}");
+            for f in 0..3 {
+                let fid = format!("f{j}_{f}");
+                let mut r = rec2(&fid, &job);
+                r.total_segments = 400;
+                s.get_or_create_file(&r).unwrap();
+                for i in 0..400u64 {
+                    s.plan_segment(&fid, &seg(i, &format!("m{j}_{f}_{i}@x")))
+                        .unwrap();
+                }
+                for i in 0..400u64 {
+                    s.confirm_segment(&fid, i, 1).unwrap();
+                }
+                s.complete_file(&fid, "abc").unwrap();
+            }
+        }
+        let now = t + PRUNE_COMPLETED_AFTER_SECS as i64 + 1;
+        let stats = s.prune(now).unwrap();
+        assert_eq!(stats.jobs, 12);
+        assert_eq!(stats.files, 36);
+        assert_eq!(stats.segments, 14_400);
+        assert_eq!(count(&s, "SELECT count(*) FROM files"), 0);
+        assert_eq!(count(&s, "SELECT count(*) FROM segments"), 0);
+    }
+
+    #[test]
+    fn prune_shrinks_file_with_incremental_vacuum() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cp.db");
+        let s = CheckpointStore::open(&p).unwrap();
+        let t = reborn_core::now_unix();
+        for f in 0..40 {
+            let fid = format!("f{f}");
+            let mut r = rec2(&fid, "jbig");
+            r.total_segments = 300;
+            s.get_or_create_file(&r).unwrap();
+            for i in 0..300u64 {
+                s.plan_segment(&fid, &seg(i, &format!("m{f}_{i}@x")))
+                    .unwrap();
+            }
+            for i in 0..300u64 {
+                s.confirm_segment(&fid, i, 1).unwrap();
+            }
+            s.complete_file(&fid, "abc").unwrap();
+        }
+        let before = p.metadata().unwrap().len();
+        let stats = s.prune(t + PRUNE_COMPLETED_AFTER_SECS as i64 + 1).unwrap();
+        assert_eq!(stats.jobs, 1);
+        let after = p.metadata().unwrap().len();
+        assert!(
+            after < before,
+            "file must shrink after prune + incremental vacuum: {before} -> {after}"
+        );
+        // And the DB is still usable.
+        complete_file_simple(&s, "fnew");
+        assert!(s.file("fnew").unwrap().is_some());
+    }
+
+    #[test]
+    fn existing_db_without_incremental_autovacuum_is_converted() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cp.db");
+        // Create a DB in full (non-incremental) auto_vacuum mode with data.
+        {
+            let conn = Connection::open(&p).unwrap();
+            conn.pragma_update(None, "auto_vacuum", "FULL").unwrap();
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+                 INSERT INTO t VALUES (1, 'hello');",
+            )
+            .unwrap();
+        }
+        let s = CheckpointStore::open(&p).unwrap();
+        let mode: i64 = s
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 2, "auto_vacuum must be INCREMENTAL (2)");
+        // Data survived the conversion (plus migrations' new tables).
+        let v: String = s
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT v FROM t WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, "hello");
+        // Prune works on the converted DB.
+        complete_file_simple(&s, "f1");
+        let stats = s
+            .prune(reborn_core::now_unix() + PRUNE_COMPLETED_AFTER_SECS as i64 + 1)
+            .unwrap();
+        assert_eq!(stats.jobs, 1);
     }
 }

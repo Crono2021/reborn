@@ -647,6 +647,7 @@ pub async fn run_loop_with_updates(
         crate::replica::run(&replica_ctx, &replica_client, &replica_stop).await;
     }));
     let _poller = AbortOnDrop(poller);
+    let _retention = AbortOnDrop(crate::retention::spawn(&ctx, &stop));
     let mut last_claim_woken: Option<String> = None;
     loop {
         if stop.is_cancelled() {
