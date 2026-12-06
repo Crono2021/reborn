@@ -9,8 +9,9 @@
 //!   posted, so after any crash we know which IDs may exist on the server.
 //! * `confirmed_contiguous = k` means segments `0..k` are confirmed and
 //!   `sha_state` / `crc_state` describe exactly the bytes of those segments.
-//! * Segments are never deleted; if the source changed, rows are moved to
-//!   `orphan_segments` (they may still exist on Usenet).
+//! * While a checkpoint is retained, changing its source moves segment rows
+//!   to `orphan_segments` (they may still exist on Usenet). Retention removes
+//!   the whole checkpoint in a single transaction.
 
 use reborn_core::Sha256State;
 use reborn_obfuscate::ObfuscationSeed;
@@ -133,9 +134,6 @@ pub const PRUNE_COMPLETED_AFTER_SECS: u64 = 6 * 3600;
 /// Retention: a job with any `in_progress` file is pruned only once untouched
 /// this long, so a worker restart can still resume it.
 pub const PRUNE_IN_PROGRESS_AFTER_SECS: u64 = 72 * 3600;
-/// Max rows deleted per transaction inside [`CheckpointStore::prune`], so
-/// concurrent posting writes never wait on a long-held write lock.
-const PRUNE_BATCH_ROWS: usize = 5_000;
 /// Max jobs considered per prune batch.
 const PRUNE_BATCH_JOBS: usize = 8;
 
@@ -428,17 +426,15 @@ impl CheckpointStore {
     /// A job is pruned when all its files are `complete` and it has been
     /// untouched for [`PRUNE_COMPLETED_AFTER_SECS`], or when it still has
     /// `in_progress` files but has been untouched for
-    /// [`PRUNE_IN_PROGRESS_AFTER_SECS`]. Deletion runs in small transactions
-    /// so concurrent posting writes never wait on a long-held write lock, and
-    /// finishes with `PRAGMA incremental_vacuum` to shrink the file.
+    /// [`PRUNE_IN_PROGRESS_AFTER_SECS`]. Each job is deleted atomically, and
+    /// pruning finishes with `PRAGMA incremental_vacuum` to shrink the file.
     pub fn prune(&self, now_secs: i64) -> Result<PruneStats, StoreError> {
         let cutoff_completed = now_secs - PRUNE_COMPLETED_AFTER_SECS as i64;
         let cutoff_in_progress = now_secs - PRUNE_IN_PROGRESS_AFTER_SECS as i64;
         let mut stats = PruneStats::default();
         loop {
-            // Pick a few prunable jobs, then delete at most PRUNE_BATCH_ROWS
-            // rows per transaction so concurrent posting writes never wait
-            // long on the SQLite write lock.
+            // Bound the candidate scan and release the lock between jobs so
+            // other checkpoint operations can proceed.
             let prunable: Vec<String> = {
                 let conn = self.conn.lock().unwrap();
                 let mut st = conn.prepare_cached(&format!(
@@ -462,9 +458,6 @@ impl CheckpointStore {
                     stats.jobs += 1;
                 }
             }
-            // Continue until a pass finds nothing prunable; each pass picks a
-            // fresh batch (jobs sliced over several transactions reappear
-            // until all their files are gone).
         }
         if stats.jobs > 0 || stats.files > 0 {
             let conn = self.conn.lock().unwrap();
@@ -487,10 +480,9 @@ impl CheckpointStore {
         Ok(())
     }
 
-    /// Deletes all rows of one prunable job in transactions of at most
-    /// [`PRUNE_BATCH_ROWS`] rows. Each transaction re-checks that the job is
-    /// still prunable (a resume may have touched it since the scan). Returns
-    /// `true` if the job is fully gone.
+    /// Re-checks eligibility and removes one job in the same transaction.
+    /// A resume can refresh the checkpoint before this transaction, or start
+    /// over after it commits. It never inherits a partially deleted checkpoint.
     fn prune_job(
         &self,
         job_id: &str,
@@ -498,96 +490,42 @@ impl CheckpointStore {
         cutoff_in_progress: i64,
         stats: &mut PruneStats,
     ) -> Result<bool, StoreError> {
-        loop {
-            let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let still_prunable = tx
-                .query_row(
-                    &format!(
-                        "SELECT 1 FROM files f WHERE f.job_id = ?3 GROUP BY f.job_id {PRUNABLE_HAVING}"
-                    ),
-                    params![cutoff_completed, cutoff_in_progress, job_id],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if !still_prunable {
-                return Ok(false);
-            }
-            let mut budget = PRUNE_BATCH_ROWS;
-            // Slice the (usually dominating) segment rows first.
-            let segs = tx.execute(
-                "DELETE FROM segments WHERE rowid IN (
-                     SELECT s.rowid FROM segments s
-                     JOIN files f ON f.file_id = s.file_id
-                     WHERE f.job_id = ?1 LIMIT ?2)",
-                params![job_id, budget as i64],
-            )?;
-            stats.segments += segs as u64;
-            budget -= segs;
-            if budget == 0 {
-                tx.commit()?;
-                continue;
-            }
-            // Remaining rows for this job: orphan segments, par2 sets and the
-            // file rows themselves, sliced per file. A file row is deleted
-            // only once all its orphan/par2 rows are gone, so a crash
-            // mid-prune never leaves unreachable rows behind.
-            loop {
-                let file_id: Option<String> = tx
-                    .query_row(
-                        "SELECT file_id FROM files WHERE job_id = ?1 LIMIT 1",
-                        [job_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let Some(file_id) = file_id else { break };
-                let orphans = tx.execute(
-                    "DELETE FROM orphan_segments WHERE rowid IN (
-                         SELECT rowid FROM orphan_segments WHERE file_id = ?1 LIMIT ?2)",
-                    params![file_id, budget as i64],
-                )?;
-                stats.orphan_segments += orphans as u64;
-                budget -= orphans;
-                if budget == 0 {
-                    break;
-                }
-                let par2 = tx.execute(
-                    "DELETE FROM par2_sets WHERE rowid IN (
-                         SELECT rowid FROM par2_sets WHERE parent_file_id = ?1 LIMIT ?2)",
-                    params![file_id, budget as i64],
-                )?;
-                stats.par2_sets += par2 as u64;
-                budget -= par2;
-                let par2_left: i64 = tx.query_row(
-                    "SELECT count(*) FROM par2_sets WHERE parent_file_id = ?1",
-                    [&file_id],
-                    |r| r.get(0),
-                )?;
-                if par2_left > 0 || budget == 0 {
-                    break;
-                }
-                tx.execute("DELETE FROM files WHERE file_id = ?1", [&file_id])?;
-                stats.files += 1;
-                budget -= 1;
-            }
-            let files_left: i64 = tx.query_row(
-                "SELECT count(*) FROM files WHERE job_id = ?1",
-                [job_id],
-                |r| r.get(0),
-            )?;
-            if files_left == 0 {
-                // The job is fully gone: its identity and delivery rows go in
-                // the same transaction, so a resume never sees a half-pruned
-                // job.
-                tx.execute("DELETE FROM job_identity WHERE job_id = ?1", [job_id])?;
-                tx.execute("DELETE FROM jobs_delivered WHERE job_id = ?1", [job_id])?;
-            }
-            tx.commit()?;
-            if files_left == 0 {
-                return Ok(true);
-            }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let still_prunable = tx
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM files f WHERE f.job_id = ?3 GROUP BY f.job_id {PRUNABLE_HAVING}"
+                ),
+                params![cutoff_completed, cutoff_in_progress, job_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !still_prunable {
+            return Ok(false);
         }
+        let segments = tx.execute(
+            "DELETE FROM segments WHERE file_id IN (SELECT file_id FROM files WHERE job_id = ?1)",
+            [job_id],
+        )?;
+        let orphans = tx.execute(
+            "DELETE FROM orphan_segments WHERE file_id IN (SELECT file_id FROM files WHERE job_id = ?1)",
+            [job_id],
+        )?;
+        let par2 = tx.execute(
+            "DELETE FROM par2_sets WHERE parent_file_id IN (SELECT file_id FROM files WHERE job_id = ?1)",
+            [job_id],
+        )?;
+        let files = tx.execute("DELETE FROM files WHERE job_id = ?1", [job_id])?;
+        tx.execute("DELETE FROM job_identity WHERE job_id = ?1", [job_id])?;
+        tx.execute("DELETE FROM jobs_delivered WHERE job_id = ?1", [job_id])?;
+        tx.commit()?;
+        stats.segments += segments as u64;
+        stats.orphan_segments += orphans as u64;
+        stats.par2_sets += par2 as u64;
+        stats.files += files as u64;
+        Ok(true)
     }
 
     pub fn file(&self, file_id: &str) -> Result<Option<FileRecord>, StoreError> {
@@ -1573,10 +1511,9 @@ mod tests {
     }
 
     #[test]
-    fn prune_batches_over_many_rows() {
+    fn prune_scans_more_than_one_batch_of_jobs() {
         let s = CheckpointStore::open_in_memory().unwrap();
-        // Many jobs, each with segments well over one batch: prune must loop
-        // in small transactions and still finish with everything deleted.
+        // More than one scan batch of jobs must be removed in a single run.
         for j in 0..12 {
             let job = format!("j{j}");
             for f in 0..3 {
@@ -1604,6 +1541,32 @@ mod tests {
         assert_eq!(stats.segments, 14_400);
         assert_eq!(count(&s, "SELECT count(*) FROM files"), 0);
         assert_eq!(count(&s, "SELECT count(*) FROM segments"), 0);
+    }
+
+    #[test]
+    fn failed_prune_preserves_all_segments_of_a_large_checkpoint() {
+        let s = CheckpointStore::open_in_memory().unwrap();
+        let mut file = rec2("f1", "j1");
+        file.total_segments = 5_001;
+        s.get_or_create_file(&file).unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "WITH RECURSIVE sequence(i) AS (
+                     SELECT 0 UNION ALL SELECT i + 1 FROM sequence WHERE i < 5000
+                 )
+                 INSERT INTO segments (file_id, idx, message_id, offset, len, crc32, status, updated_at)
+                 SELECT 'f1', i, 'test-' || i || '@x', i, 1, 0, 'planned', 0 FROM sequence;
+                 CREATE TRIGGER reject_file_prune BEFORE DELETE ON files
+                 BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+            )
+            .unwrap();
+
+        let expired = last_update(&s) + PRUNE_IN_PROGRESS_AFTER_SECS as i64 + 1;
+        assert!(s.prune(expired).is_err());
+        assert!(s.file("f1").unwrap().is_some());
+        assert_eq!(s.segments("f1").unwrap().len(), 5_001);
     }
 
     #[test]

@@ -118,13 +118,14 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 > duplicados).
 
 > **Checkpoints acotados y RAM de PAR2 según la máquina (2026-12-06)** —
-> **Simulado**: la base de checkpoints borra cada hora (en lotes) los trabajos
-> terminados hace más de 6 h y los a medias sin tocar en 72 h, y recupera
-> disco con `auto_vacuum=INCREMENTAL` (las bases existentes se convierten una
-> vez al abrir) más un checkpoint del WAL. El presupuesto de RAM de PAR2 por
-> defecto pasa a automático: 1/16 de la RAM total, entre 128 MiB y 1 GiB (el
-> valor antiguo de 128 MiB guardado en la configuración cuenta como
-> automático; un valor explícito distinto se respeta).
+> **Simulado**: cada hora se eliminan los checkpoints de trabajos terminados
+> y entregados con más de 6 h de inactividad, y cualquier checkpoint con más
+> de 72 h sin cambios. Cada trabajo se borra en una sola transacción. SQLite
+> recupera disco con `auto_vacuum=INCREMENTAL` (las bases existentes se
+> convierten al abrirlas) y un checkpoint del WAL. El presupuesto automático
+> de PAR2 usa 1/16 de la RAM entre 128 MiB y 1 GiB. Por debajo de 512 MiB el
+> mínimo se reduce a un cuarto de la RAM, con un suelo de 1 MiB. El valor
+> antiguo de 128 MiB guardado en la configuración activa el cálculo automático.
 
 > **TMDB, panel renovado y rondas de reintento (2026-12-03)** — **Simulado**:
 > - **TMDB en el coordinador** (`crates/coordinator/src/tmdb.rs`): clave v3 o
