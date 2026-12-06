@@ -210,6 +210,113 @@ fn lease_expiry_requeues_and_fences_old_worker() {
     );
 }
 
+// A worker whose assignment is still active (restart before lease expiry)
+// must reclaim (resume) that same assignment on its next claim instead of
+// getting Empty: the job keeps its attempts counter and fenced old token.
+#[test]
+fn claim_resumes_the_workers_active_assignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("c.db");
+    let s = Store::open(&db_path, settings()).unwrap();
+    s.import_links("https://hoster.example/r\nhttps://hoster.example/s", 0, T0)
+        .unwrap();
+    let (w1, _) = worker(&s, "w1");
+    let (w2, _) = worker(&s, "w2");
+    let a1 = s.claim(&w1, T0).unwrap().unwrap().assignment;
+
+    // Restart: w1 claims again while its lease is still active.
+    let resumed = s.claim(&w1, T0 + 10).unwrap().unwrap().assignment;
+    assert_eq!(resumed.job_id, a1.job_id, "same job re-issued");
+    assert_eq!(
+        resumed.assignment_id, a1.assignment_id,
+        "same assignment re-issued"
+    );
+    assert_eq!(
+        resumed.attempt, a1.attempt,
+        "resume keeps attempts unchanged"
+    );
+    assert_ne!(resumed.lease_token, a1.lease_token, "lease token rotated");
+    assert!(resumed.lease_expires_at > a1.lease_expires_at);
+
+    // Fencing: the old token is rejected everywhere.
+    assert!(matches!(
+        s.heartbeat(
+            &w1,
+            &a1.assignment_id,
+            &a1.lease_token,
+            &ProgressReport::default(),
+            None,
+            T0 + 11
+        ),
+        Err(StoreError::LeaseInvalid)
+    ));
+    let nzb_dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        s.complete(
+            &w1,
+            &complete_req(&a1, &"a".repeat(64)),
+            nzb_dir.path(),
+            T0 + 11
+        ),
+        Err(StoreError::LeaseInvalid)
+    ));
+    assert!(matches!(
+        s.fail(
+            &w1,
+            &FailRequest {
+                assignment_id: a1.assignment_id.clone(),
+                lease_token: a1.lease_token,
+                error: "stale".into(),
+                retryable: true,
+            },
+            T0 + 11
+        ),
+        Err(StoreError::LeaseInvalid)
+    ));
+
+    // Another worker cannot touch the held job; it may only take the other
+    // pending link (checked right after).
+    let other = s.claim(&w2, T0 + 12).unwrap().map(|c| c.assignment);
+    assert_ne!(
+        other.as_ref().map(|a| a.job_id.as_str()),
+        Some(a1.job_id.as_str()),
+        "job resumed by w1"
+    );
+
+    // Attempts unchanged on the job row, and a "resumed" event was recorded.
+    assert_eq!(s.job(&resumed.job_id).unwrap().attempts, 1);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let resumed_events: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE job_id = ?1 AND kind = 'resumed'",
+            [&resumed.job_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(resumed_events, 1);
+
+    // A worker without active assignments still gets a fresh job (the claim
+    // above): exactly the other pending link, never w1's resumed job.
+    let b = other.expect("w2 has no active assignment, so it gets the pending job");
+    assert_ne!(b.job_id, a1.job_id);
+
+    // An expired assignment is not re-issued: w1's lease lapses, so its next
+    // claim must take the normal path — a fresh assignment with a new id and
+    // a bumped attempt, never a resume of the expired one.
+    assert_eq!(s.reap_expired(T0 + 111).unwrap(), 1);
+    assert_eq!(s.job(&a1.job_id).unwrap().state, "retrying");
+    let fresh = s.claim(&w1, T0 + 112).unwrap().unwrap().assignment;
+    assert_ne!(
+        fresh.assignment_id, a1.assignment_id,
+        "expired assignment requeued as a fresh assignment"
+    );
+    assert_eq!(
+        fresh.job_id, a1.job_id,
+        "the requeued job is claimable again"
+    );
+    assert_eq!(fresh.attempt, 2, "a requeue after expiry is a new attempt");
+}
+
 #[test]
 fn attempts_are_bounded_and_failures_recorded() {
     let s = Store::open_in_memory(settings()).unwrap();

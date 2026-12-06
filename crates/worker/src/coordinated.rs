@@ -855,6 +855,14 @@ pub async fn run_loop_with_updates(
                 Ok(())
             }
             Err(e) => {
+                // A graceful stop cancelled the transfer mid-job: keep the
+                // lease so the restarted worker reclaims (resumes) this
+                // assignment instead of requeueing it for another worker.
+                // Lease expiry requeues it if the worker never comes back.
+                // Any error while the worker is stopping is a consequence of
+                // the stop (the transfer, the download or the link resolution
+                // was cancelled), so the job is kept for the restart.
+                let stopped_by_shutdown = reason.is_none() && stop.is_cancelled();
                 let retryable = !e.is_account_problem() && !e.is_permanent();
                 // A confirmed dead hoster link is retried hours later, not
                 // immediately: asking again now just burns the worker's time.
@@ -864,7 +872,7 @@ pub async fn run_loop_with_updates(
                     }
                     _ => None,
                 };
-                if reason.is_none() {
+                if reason.is_none() && !stopped_by_shutdown {
                     let _ = client
                         .fail(&proto::FailRequest {
                             assignment_id: a.assignment_id.clone(),

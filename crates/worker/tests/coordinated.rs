@@ -889,3 +889,127 @@ async fn update_ready_drains_and_min_version_wakes_updater() {
     stop.cancel();
     run.await.unwrap().unwrap();
 }
+
+// A graceful stop mid-file must leave the lease intact (no `fail` call), and
+// the restarted worker must reclaim the same assignment and resume from the
+// local checkpoint without re-posting already-confirmed segments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_mid_file_resumes_job_without_reposting_confirmed_articles() {
+    use std::sync::atomic::Ordering;
+
+    let c = coordinator().await;
+    let ad = AllDebridMock::start().await;
+    let origin = HttpOrigin::start().await;
+    let nntp = MockNntp::start(MockNntpConfig::default()).await;
+
+    // Large enough that the stop reliably lands mid-file (the 4 MiB buffer
+    // budget backpressures posting; 2000 segments cannot finish in one poll).
+    let file_size = 200_000_000u64;
+    let url = origin.add("movie", FileSpec::new(file_size, 31337));
+    let link = "https://hoster.example/restart-movie";
+    ad.add_link(
+        &link,
+        MockLink {
+            filename: "movie.bin".into(),
+            size: file_size,
+            download_urls: vec![url],
+            delayed_polls: 0,
+            error: None,
+        },
+    );
+    assert_eq!(c.store.import_links(link, 0, api::now()).unwrap().added, 1);
+
+    let (w, _dir) = worker(&c, &ad, &nntp, "restart-worker").await;
+    let stop = CancellationToken::new();
+    let client = Arc::new(coordinated::client_for(&w).unwrap());
+    let run = tokio::spawn(coordinated::run_loop(
+        Arc::clone(&w),
+        Arc::clone(&client),
+        stop.clone(),
+        timing(),
+        None,
+    ));
+
+    // Wait until the job is uploading with some confirmed progress.
+    let job_id = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let jobs = c.store.list_jobs(None, None, 10, 0).unwrap();
+            let j = jobs.iter().find(|j| j.link == link).unwrap();
+            if j.state == "running" && j.bytes_confirmed > 0 && j.bytes_confirmed < j.bytes_total {
+                return j.id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("job must be uploading before the stop");
+
+    let confirmed_before = c
+        .store
+        .list_jobs(None, None, 10, 0)
+        .unwrap()
+        .iter()
+        .find(|j| j.id == job_id)
+        .unwrap()
+        .bytes_confirmed;
+    assert!(confirmed_before > 0, "segments confirmed before the stop");
+    run.await.unwrap().unwrap();
+    let stopped = nntp.state.posts_received.load(Ordering::Relaxed);
+    assert!(stopped > 0, "articles were posted before the stop");
+    assert_eq!(nntp.state.duplicates_rejected.load(Ordering::Relaxed), 0);
+
+    // No `fail` call: the job must still be held by this worker (running,
+    // not requeued to retrying/failed) with an unbumped attempts counter.
+    let j = c
+        .store
+        .list_jobs(None, None, 10, 0)
+        .unwrap()
+        .iter()
+        .find(|j| j.id == job_id)
+        .unwrap()
+        .clone();
+    assert_eq!(j.state, "running", "graceful stop must keep the lease");
+    assert_eq!(j.attempts, 1, "no fail() → attempts unchanged");
+    assert!(
+        j.worker_id.as_deref().is_some(),
+        "job stays assigned to this worker"
+    );
+
+    // Restart: a new loop with the same worker identity and checkpoint paths.
+    let stop2 = CancellationToken::new();
+    let client2 = Arc::new(coordinated::client_for(&w).unwrap());
+    let run2 = tokio::spawn(coordinated::run_loop(
+        Arc::clone(&w),
+        client2,
+        stop2.clone(),
+        timing(),
+        None,
+    ));
+
+    // The same job must complete.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let j = c.store.job(&job_id).unwrap();
+            if j.state == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("restarted worker must finish the job");
+    stop2.cancel();
+    run2.await.unwrap().unwrap();
+
+    // No duplicate Message-IDs for already-confirmed segments.
+    assert_eq!(
+        nntp.state.duplicates_rejected.load(Ordering::Relaxed),
+        0,
+        "resume must not repost confirmed segments"
+    );
+    let jobs = c.store.list_jobs(None, None, 10, 0).unwrap();
+    let j = jobs.iter().find(|j| j.id == job_id).unwrap();
+    assert_eq!(j.state, "completed");
+    assert_eq!(j.attempts, 1, "resume never bumped attempts");
+}
+

@@ -234,7 +234,7 @@ Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real
 | 2. PoC del motor | **Simulado**: streaming → yEnc → NNTP → NZB → reconstrucción con SHA-256 idéntico; memoria acotada hasta 100 GB |
 | 3. Proveedores | AllDebrid **Simulado**; NNTP+TLS **Simulado**; llavero del SO **Implementado** (no probado con el llavero real para no tocar el del usuario); checkpoints **Simulado** |
 | 4. Motor completo | concurrencia, backpressure, pausa/reanudación, limitadores en caliente, nombres aleatorios, descansos/cuotas/horarios **Simulado** |
-| 5. Coordinador | cola, leases, heartbeats, reaper, deduplicación, catálogo, NZB, auth **Simulado** (incluida concurrencia de 50 workers) |
+| 5. Coordinador | cola, leases, heartbeats, reaper, reanudación del trabajo en curso tras reinicio del worker (mismo assignment, token rotado, `resumed`), deduplicación, catálogo, NZB, auth **Simulado** (incluida concurrencia de 50 workers) |
 | 6. Búsqueda | catálogo interno + Newznab **Simulado**; validación real **Bloqueado** (sin indexador, no bloquea el MVP) |
 | 7. Escritorio (Tauri) | **Implementado**: asistente, inicio, transferencias, NZB, colaborar, ajustes, bandeja, es/en; UI verificada en navegador con IPC simulado; `.app` de macOS compilado y arrancado |
 | 8. Panel admin | **Implementado** y verificado en navegador contra el coordinador real local (login, importación, tokens, móvil) |

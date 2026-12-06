@@ -2224,7 +2224,64 @@ impl Store {
             |r| r.get(0),
         )?;
         if busy > 0 {
-            return Ok(ClaimOutcome::Empty);
+            // A restart (or crash before lease expiry) must resume, not
+            // requeue: re-issue the worker's oldest active assignment with a
+            // fresh lease token (fencing the old one) and an extended lease.
+            // `attempts` stays unchanged — this is a resume, not a retry.
+            let a = tx
+                .query_row(
+                    "SELECT a.id, a.job_id, a.attempt, j.link, j.replica_generation, a.assigned_at
+                     FROM assignments a JOIN jobs j ON j.id = a.job_id
+                     WHERE a.worker_id = ?1 AND a.state = 'active' AND a.expires_at > ?2
+                     ORDER BY a.assigned_at ASC, a.id ASC LIMIT 1",
+                    params![worker_id, now],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, i64>(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((assignment_id, job_id, attempt, link, replica_generation, assigned_at)) = a
+            {
+                let lease_token = format!("lse_{}", random_token());
+                let expires = now + self.settings.lease_secs;
+                tx.execute(
+                    "UPDATE assignments SET lease_token_hash = ?2, expires_at = ?3 WHERE id = ?1",
+                    params![assignment_id, hash_token(&lease_token), expires],
+                )?;
+                tx.execute(
+                    "UPDATE workers SET status = 'transferring', status_detail = NULL WHERE id = ?1",
+                    [worker_id],
+                )?;
+                Self::event(
+                    &tx,
+                    now,
+                    Some(&job_id),
+                    Some(worker_id),
+                    "resumed",
+                    Some(&format!("attempt {attempt}")),
+                );
+                tx.commit()?;
+                return Ok(ClaimOutcome::Assigned(ClaimedAssignment {
+                    assignment: reborn_protocol::Assignment {
+                        job_id,
+                        assignment_id,
+                        lease_token,
+                        attempt: attempt as u32,
+                        link,
+                        assigned_at,
+                        lease_expires_at: expires,
+                        heartbeat_interval_secs: self.settings.heartbeat_secs,
+                        replica_generation: replica_generation as u32,
+                    },
+                }));
+            }
         }
         let job = Self::next_job(
             &tx,
@@ -3554,10 +3611,15 @@ mod claim_capability_tests {
 
         store.set_queue_paused(false).unwrap();
         store.import_links("https://example.com/a", 0, 120).unwrap();
-        assert!(store.claim(&worker, 130).unwrap().is_some());
+        let first = store.claim(&worker, 130).unwrap().unwrap().assignment;
         assert_eq!(status(&store).0, "transferring");
-        // A claim while a job is still leased must not hide "transferring".
-        assert!(store.claim(&worker, 140).unwrap().is_none());
+        // A claim while the job is still leased no longer returns Empty: the
+        // worker is resuming after a restart, so the same assignment is
+        // re-issued with a rotated lease token and "transferring" is kept.
+        let resumed = store.claim(&worker, 140).unwrap().unwrap().assignment;
+        assert_eq!(resumed.job_id, first.job_id);
+        assert_eq!(resumed.assignment_id, first.assignment_id);
+        assert_ne!(resumed.lease_token, first.lease_token);
         assert_eq!(status(&store).0, "transferring");
     }
 

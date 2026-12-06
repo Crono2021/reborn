@@ -76,6 +76,11 @@ impl WorkerError {
             _ => false,
         }
     }
+
+    /// The run was cancelled by its control token (e.g. graceful shutdown).
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, WorkerError::Transfer(TransferError::Cancelled))
+    }
 }
 
 /// Test hooks: point AllDebrid at a mock and relax the network policy.
