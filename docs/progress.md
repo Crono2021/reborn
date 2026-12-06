@@ -5,14 +5,19 @@
 Leyenda: **Implementado** · **Simulado** (probado con mocks) · **Validado real**
 (probado con servicios reales) · **Pendiente** · **Bloqueado**.
 
-> **Coordinador en su propio repositorio (2026-12-06)** — **Implementado** en
-> local, **pendiente** de publicar: `crates/coordinator` y `apps/admin` pasan a
-> `sl13-dev/reborn-coordinator`, que usa por git los crates compartidos de
-> aquí fijados a una etiqueta (`v0.1.20`) y compila y publica sólo para Linux
-> (x86_64 y aarch64), con su propio `latest.json` firmado. Las pruebas de
-> extremo a extremo del worker contra el coordinador real se mueven allí; las
-> de la CLI usan `reborn_testkit::coordinator_mock`. Las releases de la
-> herramienta dejan de incluir el coordinador.
+> **Coordinador en su propio repositorio (2026-12-06)** — **Validado real**:
+> `crates/coordinator` y `apps/admin` viven en `sl13-dev/reborn-coordinator`
+> (público), que usa por git los crates compartidos de aquí fijados a una
+> etiqueta (`v0.1.20`) y compila y publica sólo para Linux (x86_64 y aarch64).
+> Su `v0.1.22` es la primera release firmada (Ed25519, clave pública embebida)
+> y es la que corre en la VPS; el catálogo del panel vuelve a mostrar las
+> películas. Las pruebas de extremo a extremo del worker contra el coordinador
+> real se mueven allí; las de la CLI usan `reborn_testkit::coordinator_mock`.
+> Las releases de la herramienta dejan de incluir el coordinador.
+> **Pendiente**: ver una autoactualización firmada real del coordinador (de la
+> `v0.1.22` a la siguiente) y la primera release de la herramienta tras la
+> separación. Un cambio de protocolo aquí exige subir la etiqueta en
+> reborn-coordinator y publicar allí.
 
 > **Resumen horario en Telegram (D41, 2026-12-05)** — **Simulado**: el
 > coordinador envía cada hora en punto a un tema de un grupo el número de
