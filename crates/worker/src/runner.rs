@@ -775,6 +775,7 @@ impl WorkerContext {
                         // new size gives a new file id, so the file starts
                         // over cleanly, like the reset above.
                         let mut changed = false;
+                        let mut superseded_file_ids = Vec::new();
                         for (i, size) in sizes.iter_mut().enumerate() {
                             if size.is_some_and(|s| complete.contains(&file_id_of(i, s))) {
                                 continue;
@@ -788,9 +789,23 @@ impl WorkerContext {
                                     actual,
                                     "announced size differs from the download server; using the server's"
                                 );
+                                if let Some(old_size) = *size {
+                                    superseded_file_ids.push(file_id_of(i, old_size));
+                                }
                                 *size = Some(actual);
                                 changed = true;
                             }
+                        }
+                        if !superseded_file_ids.is_empty() {
+                            let _ = self
+                                .store
+                                .run(move |s| {
+                                    for old_id in superseded_file_ids {
+                                        let _ = s.delete_empty_in_progress_file(&old_id)?;
+                                    }
+                                    Ok(())
+                                })
+                                .await;
                         }
                         if changed && let Some(o) = &observer {
                             *o.files.lock().unwrap() = resolved
