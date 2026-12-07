@@ -227,6 +227,7 @@ pub struct Engine {
     /// (including PAR2 volumes) and across jobs when shared by the caller.
     pub pool: Arc<NntpPool>,
     shared_pool: bool,
+    conn_gate: Option<Arc<Semaphore>>,
 }
 
 /// How a file is posted: a data file from a source, or an in-memory PAR2
@@ -236,6 +237,7 @@ struct FileMode {
     allow_par2: bool,
     upload_sink: Option<Arc<Progress>>,
     on_prefetch: Option<crate::job::OnFinalize>,
+    on_read_done: Option<crate::job::OnFinalize>,
 }
 
 impl FileMode {
@@ -244,6 +246,7 @@ impl FileMode {
         allow_par2: true,
         upload_sink: None,
         on_prefetch: None,
+        on_read_done: None,
     };
 }
 
@@ -304,6 +307,7 @@ struct Ctx {
     account_limits: Vec<usize>,
     poster_accounts: Vec<usize>,
     pool: Arc<NntpPool>,
+    conn_gate: Option<Arc<Semaphore>>,
     store: CheckpointStore,
     limits: Arc<Limits>,
     control: TransferControl,
@@ -413,6 +417,7 @@ impl Engine {
             limits,
             pool: Arc::new(NntpPool::new()),
             shared_pool: false,
+            conn_gate: None,
         })
     }
 
@@ -421,6 +426,13 @@ impl Engine {
     pub fn with_pool(mut self, pool: Arc<NntpPool>) -> Self {
         self.pool = pool;
         self.shared_pool = true;
+        self
+    }
+
+    /// Bounds concurrent posting for jobs using the same account and pool.
+    /// Jobs with a connection split use the split's own connection tokens.
+    pub fn with_connection_gate(mut self, gate: Arc<Semaphore>) -> Self {
+        self.conn_gate = Some(gate);
         self
     }
 
@@ -437,7 +449,7 @@ impl Engine {
         control: &TransferControl,
         progress: Arc<Progress>,
     ) -> Result<FileOutcome, TransferError> {
-        self.transfer_file_inner(input, FileMode::DATA, control, progress)
+        self.transfer_file_with_prefetch(input, control, progress, None)
             .await
     }
 
@@ -452,10 +464,25 @@ impl Engine {
         progress: Arc<Progress>,
         on_prefetch: Option<crate::job::OnFinalize>,
     ) -> Result<FileOutcome, TransferError> {
+        self.transfer_file_with_hooks(input, control, progress, on_prefetch, None)
+            .await
+    }
+
+    /// Fires `on_read_done` after the source has been consumed and all
+    /// segments have been queued, before waiting for posting or PAR2.
+    pub async fn transfer_file_with_hooks(
+        &self,
+        input: FileInput,
+        control: &TransferControl,
+        progress: Arc<Progress>,
+        on_prefetch: Option<crate::job::OnFinalize>,
+        on_read_done: Option<crate::job::OnFinalize>,
+    ) -> Result<FileOutcome, TransferError> {
         self.transfer_file_inner(
             input,
             FileMode {
                 on_prefetch,
+                on_read_done,
                 ..FileMode::DATA
             },
             control,
@@ -497,6 +524,7 @@ impl Engine {
                     allow_par2: false,
                     upload_sink: Some(upload_sink),
                     on_prefetch: None,
+                    on_read_done: None,
                 },
                 control,
                 par2_progress,
@@ -822,6 +850,7 @@ impl Engine {
             allow_par2,
             upload_sink,
             on_prefetch,
+            on_read_done,
         } = mode;
         // Acquiring the job's identity refreshes retention before loading
         // any checkpoint rows that the transfer will use.
@@ -915,6 +944,11 @@ impl Engine {
             account_limits: self.accounts.iter().map(|a| a.connections).collect(),
             poster_accounts: poster_accounts(&self.accounts),
             pool: Arc::clone(&self.pool),
+            conn_gate: if self.cfg.split.is_none() {
+                self.conn_gate.clone()
+            } else {
+                None
+            },
             store: self.store.clone(),
             limits: Arc::clone(&self.limits),
             control: control.clone(),
@@ -1005,6 +1039,7 @@ impl Engine {
                     ev_tx.clone(),
                     budget,
                     on_prefetch,
+                    on_read_done,
                 )
                 .await;
                 if let Err(e) = &r
@@ -1426,6 +1461,7 @@ async fn read_loop(
     ev_tx: mpsc::UnboundedSender<Event>,
     budget: Arc<Semaphore>,
     mut on_prefetch: Option<crate::job::OnFinalize>,
+    on_read_done: Option<crate::job::OnFinalize>,
 ) -> Result<
     (
         String,
@@ -1877,8 +1913,15 @@ async fn read_loop(
         }
     }
     flush_planned(ctx, &mut pending_plan, &job_tx).await?;
-    drop(job_tx);
-    drop(par2_tx);
+    // Keep the senders until the source is validated when a caller is
+    // waiting for a tail handoff. Otherwise let the consumers finish now.
+    let tail_senders = if on_read_done.is_some() {
+        Some((job_tx, par2_tx))
+    } else {
+        drop(job_tx);
+        drop(par2_tx);
+        None
+    };
 
     // The source must not contain more data than announced.
     let extra = if !leftover.is_empty() {
@@ -1900,6 +1943,11 @@ async fn read_loop(
             got: pos,
         });
     }
+    drop(opened);
+    if let Some(cb) = on_read_done {
+        cb();
+    }
+    drop(tail_senders);
     let (par2_volumes, par2_skipped) = match par2_handle {
         Some(h) => match h.await {
             Ok(Ok(vols)) => (vols, par2_skipped),
@@ -2029,21 +2077,34 @@ fn is_duplicate_rejection(e: &NntpError) -> bool {
 
 /// Counts an open NNTP connection in [`Progress::connections_open`] for as
 /// long as it lives.
-/// With a split it also holds one of the account's connection tokens, so
-/// the token is only returned once the socket is gone (it is declared after
-/// the connection in the tuple, and dropped after it).
-struct OpenConn(Arc<Progress>, #[allow(dead_code)] Option<LimitPermit>);
+/// Declared after the socket in the tuple so the permits are released after
+/// the socket is dropped, closed, or returned to the pool.
+struct OpenConn {
+    progress: Arc<Progress>,
+    _split_permit: Option<LimitPermit>,
+    _gate_permit: Option<OwnedSemaphorePermit>,
+}
 
 impl OpenConn {
-    fn new(p: &Arc<Progress>, token: Option<LimitPermit>) -> Self {
+    fn new(
+        p: &Arc<Progress>,
+        split_permit: Option<LimitPermit>,
+        gate_permit: Option<OwnedSemaphorePermit>,
+    ) -> Self {
         p.connections_open.fetch_add(1, Ordering::Relaxed);
-        Self(Arc::clone(p), token)
+        Self {
+            progress: Arc::clone(p),
+            _split_permit: split_permit,
+            _gate_permit: gate_permit,
+        }
     }
 }
 
 impl Drop for OpenConn {
     fn drop(&mut self) {
-        self.0.connections_open.fetch_sub(1, Ordering::Relaxed);
+        self.progress
+            .connections_open
+            .fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -2106,10 +2167,32 @@ async fn post_loop(
             };
             let waited = std::time::Instant::now();
             let job = {
-                let mut rx = jobs.lock().await;
-                tokio::select! {
-                    j = rx.recv() => j,
-                    _ = ctx.stop.cancelled() => None,
+                let mut rx = match jobs.try_lock() {
+                    Ok(rx) => rx,
+                    Err(_) => {
+                        if ctx.conn_gate.is_some() {
+                            return_conn(ctx, account, conn.take()).await;
+                            reused = false;
+                        }
+                        jobs.lock().await
+                    }
+                };
+                match rx.try_recv() {
+                    Ok(job) => Some(job),
+                    Err(mpsc::error::TryRecvError::Disconnected) => None,
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        // Other posters may already have dequeued work and
+                        // be waiting for this connection, including in the
+                        // other job. Return it before waiting on an empty queue.
+                        if ctx.conn_gate.is_some() {
+                            return_conn(ctx, account, conn.take()).await;
+                            reused = false;
+                        }
+                        tokio::select! {
+                            j = rx.recv() => j,
+                            _ = ctx.stop.cancelled() => None,
+                        }
+                    }
                 }
             };
             let Some(job) = job else { return Ok(()) };
@@ -2139,15 +2222,30 @@ async fn post_loop(
                 if ctx.stop.is_cancelled() {
                     return Ok(());
                 }
+                let gate_permit = if conn.is_none() {
+                    match &ctx.conn_gate {
+                        None => None,
+                        Some(gate) => Some(tokio::select! {
+                            permit = Arc::clone(gate).acquire_owned() => permit.map_err(|_| {
+                                TransferError::Internal("connection gate closed".into())
+                            })?,
+                            _ = ctx.stop.cancelled() => return Ok(()),
+                        }),
+                    }
+                } else {
+                    None
+                };
+                // A gated poster must reuse a pooled socket when available:
+                // idle sockets also count toward the server's live limit.
                 if conn.is_none()
-                    && !retried_stale
                     && ctx.cfg.split.is_none()
+                    && (!retried_stale || gate_permit.is_some())
                     && let Some(c) = ctx.pool.take(&ctx.accounts[account]).await
                 {
-                    conn = Some((c, OpenConn::new(&ctx.progress, None)));
+                    conn = Some((c, OpenConn::new(&ctx.progress, None, gate_permit)));
                     reused = true;
-                }
-                if conn.is_none() {
+                    retried_stale = false;
+                } else if conn.is_none() {
                     if !staggered && !cold_stagger.is_zero() {
                         staggered = true;
                         tokio::select! {
@@ -2164,9 +2262,12 @@ async fn post_loop(
                             _ = ctx.stop.cancelled() => return Ok(()),
                         }),
                     };
-                    match NntpConnection::connect_for_posting(&ctx.accounts[account]).await {
-                        Ok(c) => {
-                            conn = Some((c, OpenConn::new(&ctx.progress, token)));
+                    let connection = NntpConnection::connect_for_posting(&ctx.accounts[account])
+                        .await
+                        .map(|c| (c, OpenConn::new(&ctx.progress, token, gate_permit)));
+                    match connection {
+                        Ok(open) => {
+                            conn = Some(open);
                             reused = false;
                             staggered = true;
                         }
@@ -2335,13 +2436,17 @@ async fn post_loop(
         }
     }
     .await;
-    if let Some((c, _open)) = conn {
-        if result.is_ok() && !ctx.stop.is_cancelled() && ctx.cfg.split.is_none() {
-            let max_idle = ctx.account_limits.get(account).copied().unwrap_or(1);
-            ctx.pool.put(&ctx.accounts[account], c, max_idle).await;
-        } else {
-            c.quit().await;
-        }
+    if result.is_ok() && !ctx.stop.is_cancelled() && ctx.cfg.split.is_none() {
+        return_conn(ctx, account, conn).await;
+    } else if let Some((c, _open)) = conn {
+        c.quit().await;
     }
     result
+}
+
+async fn return_conn(ctx: &Ctx, account: usize, conn: Option<(NntpConnection, OpenConn)>) {
+    if let Some((c, _open)) = conn {
+        let max_idle = ctx.account_limits.get(account).copied().unwrap_or(1);
+        ctx.pool.put(&ctx.accounts[account], c, max_idle).await;
+    }
 }

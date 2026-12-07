@@ -13,8 +13,9 @@ use reborn_transfer::engine::FileInput;
 use reborn_transfer::verify::download_file;
 use reborn_transfer::*;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 const SEG: u64 = 100_000;
 
@@ -164,6 +165,110 @@ async fn transfers_and_reconstructs_identical_bytes() {
     assert!(out.files[0].record.publish_name.ends_with(".mkv"));
     assert!(!xml.contains("movie"), "NZB leaks the original name");
     assert!(m.state.max_concurrent_connections.load(Ordering::SeqCst) <= 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connection_gate_caps_concurrent_connections_across_overlapping_jobs() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 9 * SEG + 17;
+    origin.add("a.bin", FileSpec::new(size, 14));
+    origin.add("b.bin", FileSpec::new(size, 28));
+    let pool = Arc::new(NntpPool::new());
+    let gate = Arc::new(Semaphore::new(4));
+    let scenario = |name, job_id: &'static str| {
+        let mut f = input(&origin, name, size, job_id);
+        f.job_id = job_id.into();
+        let mut cfg = engine_cfg();
+        // Three buffered segments per reader exercise posters waiting for
+        // permits while other posters are waiting on an empty queue.
+        cfg.buffer_budget = 680 * 1024;
+        let e = Engine::new(
+            cfg,
+            nntp_cfg(&m),
+            CheckpointStore::open_in_memory().unwrap(),
+            Arc::new(Limits::new(ByteRate::UNLIMITED, ByteRate(3_000_000))),
+        )
+        .unwrap()
+        .with_pool(Arc::clone(&pool))
+        .with_connection_gate(Arc::clone(&gate));
+        async move {
+            transfer_job(
+                &e,
+                job_id,
+                vec![f],
+                &TransferControl::new(),
+                &[Arc::new(Progress::default())],
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(scenario("a.bin", "job-a"), scenario("b.bin", "job-b"))
+    })
+    .await
+    .expect("overlap must drain without starving either job");
+    assert_eq!(gate.available_permits(), 4);
+    pool.close_all().await;
+    assert!(m.state.max_concurrent_connections.load(Ordering::SeqCst) <= 4);
+    for (out, seed) in [(a, 14), (b, 28)] {
+        assert_eq!(
+            roundtrip_sha(&m, &out.nzb.to_xml().unwrap()).await,
+            vec![synthetic::sha256_hex(seed, size)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn on_tail_fires_before_par2_finishes() {
+    let origin = HttpOrigin::start().await;
+    let m = MockNntp::start(MockNntpConfig::default()).await;
+    let size = 3 * SEG + 23;
+    origin.add("file.bin", FileSpec::new(size, 33));
+    let store = CheckpointStore::open_in_memory().unwrap();
+    let cfg = EngineConfig {
+        par2: Par2Config {
+            redundancy_percent: 50,
+            ..Par2Config::default()
+        },
+        ..engine_cfg()
+    };
+    let e = Engine::new(
+        cfg,
+        nntp_cfg(&m),
+        store.clone(),
+        Arc::new(Limits::unlimited()),
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    for expected in [1, 2] {
+        let p = Arc::new(Progress::default());
+        let store = store.clone();
+        let progress = Arc::clone(&p);
+        let count = Arc::clone(&calls);
+        let out = transfer_job_with_hooks(
+            &e,
+            "job-1",
+            vec![input(&origin, "file.bin", size, "tail-file")],
+            &TransferControl::new(),
+            &[p],
+            JobHooks {
+                on_tail: Some(Arc::new(move || {
+                    if expected == 1 {
+                        assert_eq!(progress.bytes_downloaded.load(Ordering::Relaxed), size);
+                        assert!(store.par2_set("tail-file", 0).unwrap().is_none());
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
+                })),
+                ..JobHooks::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!out.par2_files.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), expected);
+    }
 }
 
 #[tokio::test]

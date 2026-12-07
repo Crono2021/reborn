@@ -207,6 +207,8 @@ pub struct WorkerContext {
     /// Persistent pool of authenticated NNTP posting connections shared across
     /// files and consecutive jobs.
     pub nntp_pool: Arc<reborn_transfer::NntpPool>,
+    /// Connection budget shared by the foreground coordinated job and its tail.
+    upload_gate: std::sync::Mutex<Option<(usize, Arc<tokio::sync::Semaphore>)>>,
     /// Cached AllDebrid client (reuses HTTP/TLS keep-alive pool across jobs).
     alldebrid_cache: std::sync::Mutex<Option<(String, Option<String>, AllDebridProvider)>>,
 }
@@ -220,10 +222,10 @@ pub struct RunObserver {
     pub files: std::sync::Mutex<Vec<(String, Option<u64>)>>,
     /// True while waiting for a free transfer slot.
     pub queued: std::sync::atomic::AtomicBool,
-    /// Fired by the transfer once every data file is posted and only PAR2 /
-    /// finalization work remains. The run loop uses it to prefetch the next
-    /// job's link (no Usenet sockets) while the tail of this one uploads.
+    /// Signals that the run loop can prefetch the next job's link.
     pub on_finalize: Option<reborn_transfer::job::OnFinalize>,
+    /// Signals that the last data file has been read and queued for posting.
+    pub on_tail: Option<reborn_transfer::job::OnFinalize>,
 }
 
 impl RunObserver {
@@ -303,6 +305,7 @@ impl WorkerContext {
             replica: Arc::default(),
             status: Arc::default(),
             nntp_pool: Arc::new(reborn_transfer::NntpPool::new()),
+            upload_gate: std::sync::Mutex::new(None),
             alldebrid_cache: std::sync::Mutex::new(None),
         })
     }
@@ -478,7 +481,16 @@ impl WorkerContext {
         })
     }
 
-    fn engine(&self, plan: &AccountPlan, par2_allowed: bool) -> Result<Engine, WorkerError> {
+    pub(crate) fn can_overlap(&self, link: &str) -> bool {
+        !is_nzb_index_link(link) && self.config.upload_profiles().len() == 1
+    }
+
+    fn engine(
+        &self,
+        plan: &AccountPlan,
+        par2_allowed: bool,
+        coordinated: bool,
+    ) -> Result<Engine, WorkerError> {
         let mut cfg = EngineConfig {
             segment_size: plan.segment_size,
             buffer_budget: self.config.limits.buffer_budget.0,
@@ -501,13 +513,25 @@ impl WorkerContext {
                 cfg.buffer_budget = recommended;
             }
         }
-        Ok(Engine::with_accounts(
+        let mut engine = Engine::with_accounts(
             cfg,
             plan.accounts.clone(),
             self.store.clone(),
             Arc::clone(&self.limits),
         )?
-        .with_pool(Arc::clone(&self.nntp_pool)))
+        .with_pool(Arc::clone(&self.nntp_pool));
+        if coordinated
+            && plan.split.is_none()
+            && let [account] = plan.accounts.as_slice()
+        {
+            let count = account.connections;
+            let mut gate = self.upload_gate.lock().unwrap();
+            if gate.as_ref().is_none_or(|(size, _)| *size != count) {
+                *gate = Some((count, Arc::new(tokio::sync::Semaphore::new(count))));
+            }
+            engine = engine.with_connection_gate(Arc::clone(&gate.as_ref().unwrap().1));
+        }
+        Ok(engine)
     }
 
     pub fn output_dir(&self) -> PathBuf {
@@ -534,8 +558,17 @@ impl WorkerContext {
         observer: Option<Arc<RunObserver>>,
         max_attempts: u32,
     ) -> Result<JobResult, WorkerError> {
-        self.run_link_with_options(link, control, observer, max_attempts, true, None, None)
-            .await
+        self.run_link_with_options(
+            link,
+            control,
+            observer,
+            max_attempts,
+            true,
+            None,
+            None,
+            false,
+        )
+        .await
     }
 
     /// Same as [`Self::run_link`], allowing coordinated runs to disable PAR2
@@ -551,6 +584,7 @@ impl WorkerContext {
         par2_allowed: bool,
         replica_generation: Option<(&str, u32)>,
         dup_checker: Option<Arc<dyn DuplicateChecker>>,
+        coordinated: bool,
     ) -> Result<JobResult, WorkerError> {
         let r = self
             .run_link_inner(
@@ -562,6 +596,7 @@ impl WorkerContext {
                 par2_allowed,
                 replica_generation,
                 dup_checker,
+                coordinated,
             )
             .await;
         match &r {
@@ -599,6 +634,7 @@ impl WorkerContext {
                 par2_allowed,
                 replica_generation,
                 dup_checker,
+                true,
             )
             .await;
         match &r {
@@ -621,14 +657,20 @@ impl WorkerContext {
         par2_allowed: bool,
         replica_generation: Option<(&str, u32)>,
         dup_checker: Option<Arc<dyn DuplicateChecker>>,
+        coordinated: bool,
     ) -> Result<JobResult, WorkerError> {
         // Respect the simultaneous-transfer limit (queued until a slot frees).
-        if let Some(o) = &observer {
-            o.queued.store(true, Ordering::Relaxed);
-        }
-        let _slot = tokio::select! {
-            p = Arc::clone(&self.job_slots).acquire_owned() => p.map_err(|_| WorkerError::Other("worker shutting down".into()))?,
-            _ = control.token().cancelled() => return Err(WorkerError::Transfer(TransferError::Cancelled)),
+        // The coordinated loop admits one foreground job and one gated tail.
+        let _slot = if coordinated && self.can_overlap(link) {
+            None
+        } else {
+            if let Some(o) = &observer {
+                o.queued.store(true, Ordering::Relaxed);
+            }
+            Some(tokio::select! {
+                p = Arc::clone(&self.job_slots).acquire_owned() => p.map_err(|_| WorkerError::Other("worker shutting down".into()))?,
+                _ = control.token().cancelled() => return Err(WorkerError::Transfer(TransferError::Cancelled)),
+            })
         };
         let _transfer = tokio::select! {
             guard = self.replica.begin_transfer() => guard,
@@ -643,7 +685,7 @@ impl WorkerContext {
             .filter(|url| url.starts_with(NZBINDEX_DOWNLOAD));
         // Which accounts post and fetch (see `plan_accounts`).
         let plan = self.plan_accounts(nzb_link.is_some())?;
-        let engine = self.engine(&plan, par2_allowed)?;
+        let engine = self.engine(&plan, par2_allowed, coordinated)?;
         let (source, resolved) = if let Some(pre) = prefetched.filter(|_| nzb_link.is_none()) {
             // Resolved while a previous job was still uploading: reuse it.
             let provider = self.alldebrid()?;
@@ -728,13 +770,16 @@ impl WorkerContext {
                 {
                     return Err(WorkerError::Transfer(TransferError::Cancelled));
                 }
-                match transfer_job_with_observer(
+                match transfer_job_with_hooks(
                     &engine,
                     &job_id,
                     inputs,
                     control,
                     &progress,
-                    observer.as_ref().and_then(|o| o.on_finalize.as_ref()),
+                    JobHooks {
+                        on_prefetch: observer.as_ref().and_then(|o| o.on_finalize.clone()),
+                        on_tail: observer.as_ref().and_then(|o| o.on_tail.clone()),
+                    },
                 )
                 .await
                 {
