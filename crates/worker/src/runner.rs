@@ -1154,10 +1154,21 @@ impl WorkerContext {
         enum ItemSlot {
             Direct(SourceFile, Arc<dyn ByteSource>),
             SingleSevenZip(crate::sevenz::VolumeSlice),
-            SplitGroup(String),
+            SplitSevenZip(String),
+            SingleZip(crate::sevenz::VolumeSlice),
+            SplitZip(String),
+            RarGroup(String),
         }
         let mut slots: Vec<ItemSlot> = Vec::new();
-        let mut split_groups: std::collections::HashMap<
+        let mut split_7z_groups: std::collections::HashMap<
+            String,
+            Vec<(u32, crate::sevenz::VolumeSlice)>,
+        > = std::collections::HashMap::new();
+        let mut split_zip_groups: std::collections::HashMap<
+            String,
+            Vec<(u32, crate::sevenz::VolumeSlice)>,
+        > = std::collections::HashMap::new();
+        let mut rar_groups: std::collections::HashMap<
             String,
             Vec<(u32, crate::sevenz::VolumeSlice)>,
         > = std::collections::HashMap::new();
@@ -1169,7 +1180,7 @@ impl WorkerContext {
                 continue;
             }
             // Skip junk `.bin` files unless their magic bytes identify a real
-            // 7-Zip archive or video container (obfuscated `.bin` uploads).
+            // archive (7z/RAR/ZIP) or video container (obfuscated `.bin` uploads).
             if is_bin(&item.name) && !looks_like_archive_or_media(&item.head_bytes) {
                 continue;
             }
@@ -1177,8 +1188,8 @@ impl WorkerContext {
             let dyn_src: Arc<dyn ByteSource> = nzb_src.clone();
 
             if let Some((group_key, vol_num)) = crate::sevenz::split_7z_volume(&item.name) {
-                let is_new = !split_groups.contains_key(&group_key);
-                split_groups.entry(group_key.clone()).or_default().push((
+                let is_new = !split_7z_groups.contains_key(&group_key);
+                split_7z_groups.entry(group_key.clone()).or_default().push((
                     vol_num,
                     crate::sevenz::VolumeSlice {
                         source: dyn_src,
@@ -1193,7 +1204,7 @@ impl WorkerContext {
                     },
                 ));
                 if is_new {
-                    slots.push(ItemSlot::SplitGroup(group_key));
+                    slots.push(ItemSlot::SplitSevenZip(group_key));
                 }
             } else if crate::sevenz::is_7z_archive(&item.name, &item.head_bytes) {
                 slots.push(ItemSlot::SingleSevenZip(crate::sevenz::VolumeSlice {
@@ -1203,6 +1214,56 @@ impl WorkerContext {
                     size: item.size,
                     head_cache: item.head_bytes,
                 }));
+            } else if let Some((group_key, vol_num)) = crate::zip::split_zip_volume(&item.name) {
+                let is_new = !split_zip_groups.contains_key(&group_key);
+                split_zip_groups
+                    .entry(group_key.clone())
+                    .or_default()
+                    .push((
+                        vol_num,
+                        crate::sevenz::VolumeSlice {
+                            source: dyn_src,
+                            nzb: Some(nzb_src),
+                            offset: 0,
+                            size: item.size,
+                            head_cache: if vol_num == 1 {
+                                item.head_bytes
+                            } else {
+                                Vec::new()
+                            },
+                        },
+                    ));
+                if is_new {
+                    slots.push(ItemSlot::SplitZip(group_key));
+                }
+            } else if crate::zip::is_zip_archive(&item.name, &item.head_bytes) {
+                slots.push(ItemSlot::SingleZip(crate::sevenz::VolumeSlice {
+                    source: dyn_src,
+                    nzb: Some(nzb_src),
+                    offset: 0,
+                    size: item.size,
+                    head_cache: item.head_bytes,
+                }));
+            } else if let Some((group_key, vol_order)) = crate::rar::rar_volume_key(&item.name)
+                .or_else(|| {
+                    crate::rar::is_rar_magic(&item.head_bytes)
+                        .then(|| ("\0obfuscated-rar".to_string(), 0))
+                })
+            {
+                let is_new = !rar_groups.contains_key(&group_key);
+                rar_groups.entry(group_key.clone()).or_default().push((
+                    vol_order,
+                    crate::sevenz::VolumeSlice {
+                        source: dyn_src,
+                        nzb: Some(nzb_src),
+                        offset: 0,
+                        size: item.size,
+                        head_cache: item.head_bytes,
+                    },
+                ));
+                if is_new {
+                    slots.push(ItemSlot::RarGroup(group_key));
+                }
             } else {
                 slots.push(ItemSlot::Direct(
                     SourceFile {
@@ -1238,8 +1299,8 @@ impl WorkerContext {
                         sources.push(entry.source);
                     }
                 }
-                ItemSlot::SplitGroup(key) => {
-                    let mut vols = split_groups.remove(&key).unwrap_or_default();
+                ItemSlot::SplitSevenZip(key) => {
+                    let mut vols = split_7z_groups.remove(&key).unwrap_or_default();
                     vols.sort_by_key(|(n, _)| *n);
                     for (idx, (num, _)) in vols.iter().enumerate() {
                         let expected = (idx as u32) + 1;
@@ -1253,6 +1314,58 @@ impl WorkerContext {
                     let concat = Arc::new(crate::sevenz::ConcatByteSource::new(slices)?);
                     let archive =
                         crate::sevenz::SevenZipArchive::open(concat, password.as_deref()).await?;
+                    for entry in archive.entries {
+                        files.push(SourceFile {
+                            name: entry.name,
+                            path: entry.path,
+                            size: Some(entry.size),
+                            source_file_id: None,
+                        });
+                        sources.push(entry.source);
+                    }
+                }
+                ItemSlot::SingleZip(vol) => {
+                    let concat = Arc::new(crate::sevenz::ConcatByteSource::new(vec![vol])?);
+                    let archive = crate::zip::ZipArchive::open(concat).await?;
+                    for entry in archive.entries {
+                        files.push(SourceFile {
+                            name: entry.name,
+                            path: entry.path,
+                            size: Some(entry.size),
+                            source_file_id: None,
+                        });
+                        sources.push(entry.source);
+                    }
+                }
+                ItemSlot::SplitZip(key) => {
+                    let mut vols = split_zip_groups.remove(&key).unwrap_or_default();
+                    vols.sort_by_key(|(n, _)| *n);
+                    for (idx, (num, _)) in vols.iter().enumerate() {
+                        let expected = (idx as u32) + 1;
+                        if *num != expected {
+                            return Err(SourceError::Gone(format!(
+                                "incomplete split zip archive '{key}': expected volume {expected:03}, found {num:03}"
+                            )));
+                        }
+                    }
+                    let slices: Vec<_> = vols.into_iter().map(|(_, s)| s).collect();
+                    let concat = Arc::new(crate::sevenz::ConcatByteSource::new(slices)?);
+                    let archive = crate::zip::ZipArchive::open(concat).await?;
+                    for entry in archive.entries {
+                        files.push(SourceFile {
+                            name: entry.name,
+                            path: entry.path,
+                            size: Some(entry.size),
+                            source_file_id: None,
+                        });
+                        sources.push(entry.source);
+                    }
+                }
+                ItemSlot::RarGroup(key) => {
+                    let mut vols = rar_groups.remove(&key).unwrap_or_default();
+                    vols.sort_by_key(|(order, _)| *order);
+                    let slices: Vec<_> = vols.into_iter().map(|(_, s)| s).collect();
+                    let archive = crate::rar::RarArchive::open(slices, password.as_deref()).await?;
                     for entry in archive.entries {
                         files.push(SourceFile {
                             name: entry.name,
@@ -1394,11 +1507,13 @@ fn is_bin(name: &str) -> bool {
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("bin"))
 }
 
-/// True when leading decoded bytes identify a 7-Zip archive or common video
-/// container (MKV/WebM, MP4/MOV, AVI), preventing obfuscated `.bin` uploads
-/// from being silently dropped.
+/// True when leading decoded bytes identify a supported archive (7z/RAR/ZIP) or
+/// common video container (MKV/WebM, MP4/MOV, AVI), preventing obfuscated
+/// `.bin` uploads from being silently dropped.
 fn looks_like_archive_or_media(head: &[u8]) -> bool {
     head.starts_with(&crate::sevenz::SEVENZ_MAGIC)
+        || crate::rar::is_rar_magic(head)
+        || head.starts_with(&crate::zip::ZIP_LOCAL_MAGIC)
         || head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
         || (head.len() >= 8 && &head[4..8] == b"ftyp")
         || (head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"AVI ")

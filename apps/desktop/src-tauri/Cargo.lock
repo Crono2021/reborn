@@ -3508,6 +3508,7 @@ dependencies = [
  "crc32fast",
  "data-encoding",
  "directories",
+ "flate2",
  "futures",
  "jiff 1.0.3",
  "keyring",

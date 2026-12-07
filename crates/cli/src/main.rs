@@ -71,7 +71,7 @@ enum Cmd {
         /// Maximum RAM for streaming PAR 2.0 recovery buffers (e.g. "128 MiB").
         #[arg(long)]
         par2_max_ram: Option<ByteSize>,
-        /// Optional password for encrypted .7z / .7z.001..NNN NZB sources
+        /// Optional password for encrypted .7z / .rar NZB sources
         /// (read automatically from <meta type="password"> or {{password}} when omitted).
         #[arg(
             long,
@@ -114,7 +114,7 @@ enum Cmd {
         /// Download at most this many MB per file (ignored with --full).
         #[arg(long, default_value_t = 512)]
         limit_mb: u64,
-        /// Optional password for encrypted .7z / .7z.001..NNN NZB sources.
+        /// Optional password for encrypted .7z / .rar NZB sources.
         #[arg(
             long,
             env = "REBORN_ARCHIVE_PASSWORD",

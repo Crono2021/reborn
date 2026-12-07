@@ -8,6 +8,7 @@
 pub mod config;
 pub mod coordinated;
 pub mod nzb_source;
+pub mod rar;
 pub mod replica;
 pub mod retention;
 pub mod runner;
@@ -16,6 +17,7 @@ pub mod secrets;
 pub mod service;
 pub mod sevenz;
 pub mod status;
+pub mod zip;
 
 pub use config::{Paths, UsenetProfile, WorkerConfig};
 pub use runner::{WorkerContext, WorkerError};
