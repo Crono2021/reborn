@@ -14,6 +14,7 @@ pub mod runner;
 pub mod schedule;
 pub mod secrets;
 pub mod service;
+pub mod sevenz;
 pub mod status;
 
 pub use config::{Paths, UsenetProfile, WorkerConfig};
