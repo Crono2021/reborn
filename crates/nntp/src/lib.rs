@@ -246,6 +246,16 @@ impl NntpConnection {
     /// Connects, reads the greeting, authenticates (if credentials given)
     /// and queries CAPABILITIES.
     pub async fn connect(cfg: &NntpConfig) -> Result<Self, NntpError> {
+        Self::connect_inner(cfg, true).await
+    }
+
+    /// Connects and authenticates for data posting, skipping the optional
+    /// `CAPABILITIES` round-trip to save one RTT per cold connection.
+    pub async fn connect_for_posting(cfg: &NntpConfig) -> Result<Self, NntpError> {
+        Self::connect_inner(cfg, false).await
+    }
+
+    async fn connect_inner(cfg: &NntpConfig, fetch_capabilities: bool) -> Result<Self, NntpError> {
         if !cfg.tls && !cfg.is_loopback() && !cfg.allow_insecure_plaintext {
             return Err(NntpError::InsecurePlaintext);
         }
@@ -308,18 +318,20 @@ impl NntpConnection {
         if let (Some(user), Some(pass)) = (&cfg.username, &cfg.password) {
             conn.authenticate(user, pass).await?;
         }
-        conn.info.capabilities = match conn.capabilities().await {
-            Ok(caps) => caps,
-            // Legacy servers that do not implement RFC 3977 CAPABILITIES reply
-            // with 500/501/503 on a clean, synchronized connection. Network,
-            // timeout, protocol or service-refusal errors must propagate so we
-            // never hand back a dead or desynchronized socket.
-            Err(NntpError::Unexpected {
-                code: 500 | 501 | 503,
-                ..
-            }) => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        if fetch_capabilities {
+            conn.info.capabilities = match conn.capabilities().await {
+                Ok(caps) => caps,
+                // Legacy servers that do not implement RFC 3977 CAPABILITIES reply
+                // with 500/501/503 on a clean, synchronized connection. Network,
+                // timeout, protocol or service-refusal errors must propagate so we
+                // never hand back a dead or desynchronized socket.
+                Err(NntpError::Unexpected {
+                    code: 500 | 501 | 503,
+                    ..
+                }) => Vec::new(),
+                Err(e) => return Err(e),
+            };
+        }
         Ok(conn)
     }
 
